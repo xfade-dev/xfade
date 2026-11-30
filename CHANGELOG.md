@@ -2,6 +2,14 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## v0.15.1 — 2026-11-30
+
+### Dynamic Model Map Sync, Latest Model Catalog & Qwen/MiniMax/GLM-Direct Presets
+- **feat(core,model-map)**: Update `builtin_templates()` to the latest model generation (`claude-*-5.5`, `gpt-6.2-*`, `gpt-6-luna`, `gemini-4-*`, `deepseek-v4-*`, `glm-5.3*`, `kimi-k3.1-pro`/`k2.5`, `qwen3.8-*`, `MiniMax-M3*`), add `qwen` and `minimax` vendor detection, and upgrade `match_preferred_in_catalog` / `match_tier_in_catalog` to prefer higher semantic/date versions over shorter older model names.
+- **feat(core,model-map)**: Add `sync_model_map_templates` and `reset_custom_templates` supporting both OpenRouter `/api/v1/models` catalog derivation and remote `model_map_templates.json` manifest sync into `~/.config/xfade/model_map_templates.json`.
+- **feat(cli,tui,gui)**: Add `xfade model-map sync [--url <URL>] [--dry-run] [--reset]`, `[s]` sync shortcut inside the TUI template picker, `sync_model_map_templates` Tauri command, and **Sync Latest** button in `ModelMapEditor`.
+- **feat(core,presets)**: Update `google-ai-studio` and Gemini default fallbacks/fixtures from `gemini-2.5-pro` to `gemini-4-hydrogen`, and add `glm-direct`, `qwen`, and `minimax` built-in presets for OpenAI-compatible tools (`Codex` with `wire_api: "chat"`, `OpenCode`, `Pi`, `OhMyPi`, `Aider`, `Cline`, `Hermes`, `OpenClaw`).
+
 ## v0.15.0 — 2026-11-27
 
 ### Model Map Templates, Probe Auto-Mapping & Profile Switching
