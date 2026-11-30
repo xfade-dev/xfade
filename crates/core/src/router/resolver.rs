@@ -147,6 +147,36 @@ impl DbRouteResolver {
     }
 }
 
+fn is_compatible_global_tier_target(tool: &str, upstream_model: &str) -> bool {
+    let m = upstream_model.trim().to_ascii_lowercase();
+    let bare = m.rsplit('/').next().unwrap_or(&m);
+    match tool.trim().to_ascii_lowercase().as_str() {
+        "codex" => {
+            bare.starts_with("gpt")
+                || bare.starts_with("o1")
+                || bare.starts_with("o3")
+                || bare.starts_with("o4")
+                || bare.contains("codex")
+        }
+        "agy" => bare.starts_with("gemini"),
+        _ => true,
+    }
+}
+
+fn tool_alias_pair(tool: &str) -> (&str, Option<&'static str>) {
+    match tool.trim().to_ascii_lowercase().as_str() {
+        "claude" => (tool, Some("claude-code")),
+        "claude-code" => (tool, Some("claude")),
+        "opencode" => (tool, Some("open-code")),
+        "open-code" => (tool, Some("opencode")),
+        "omp" => (tool, Some("oh-my-pi")),
+        "oh-my-pi" => (tool, Some("omp")),
+        "openclaw" => (tool, Some("open-claw")),
+        "open-claw" => (tool, Some("openclaw")),
+        _ => (tool, None),
+    }
+}
+
 impl RouteResolver for DbRouteResolver {
     fn resolve(&self, ctx: &RouteRequestContext) -> Result<ResolvedRoute> {
         let tool = ctx.tool.trim();
@@ -220,22 +250,36 @@ impl RouteResolver for DbRouteResolver {
             }
         }
 
-        // 3. Tier matrix (tool -> '*')
+        // 3. Tier matrix (tool -> alias -> '*')
         if candidates.is_empty() {
             if let Some(tier) = norm.inferred_tier {
                 let mut fallback_global = false;
+                let (primary_tool, alt_tool) = tool_alias_pair(tool);
                 let mut rows: Vec<_> = self
                     .db
-                    .list_tier_routes(Some(tool))?
+                    .list_tier_routes(Some(primary_tool))?
                     .into_iter()
                     .filter(|r| r.tier == tier)
                     .collect();
+                if rows.is_empty() {
+                    if let Some(alt) = alt_tool {
+                        rows = self
+                            .db
+                            .list_tier_routes(Some(alt))?
+                            .into_iter()
+                            .filter(|r| r.tier == tier)
+                            .collect();
+                    }
+                }
                 if rows.is_empty() && tool != "*" {
                     rows = self
                         .db
                         .list_tier_routes(Some("*"))?
                         .into_iter()
-                        .filter(|r| r.tier == tier)
+                        .filter(|r| {
+                            r.tier == tier
+                                && is_compatible_global_tier_target(tool, &r.upstream_model)
+                        })
                         .collect();
                     if !rows.is_empty() {
                         fallback_global = true;
@@ -467,5 +511,69 @@ mod tests {
         assert_eq!(red.len(), 1);
         assert_eq!(red[0].client_model, "claude-opus-4");
         assert_eq!(red[0].covered_by_tier, Tier::Flagship);
+    }
+
+    #[test]
+    fn resolver_blocks_incompatible_global_wildcard_for_codex_and_agy() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("r.db")).unwrap());
+        db.upsert_tier_route(
+            "*",
+            Tier::Balanced,
+            "devops",
+            "claude-sonnet-5-5",
+            None,
+            None,
+            RouteSource::Manual,
+        )
+        .unwrap();
+        db.upsert_tier_route(
+            "*",
+            Tier::Fast,
+            "devops",
+            "claude-haiku-5-5",
+            None,
+            None,
+            RouteSource::Manual,
+        )
+        .unwrap();
+
+        let resolver = DbRouteResolver::new(db, vec!["devops".into()], HashSet::new());
+
+        // codex gpt-5 must NOT be rewritten to claude-sonnet-5-5 via tool='*'
+        let codex_res = resolver
+            .resolve(&RouteRequestContext {
+                tool: "codex".into(),
+                raw_model: "gpt-5".into(),
+                session_key: None,
+                is_turn_boundary: true,
+            })
+            .unwrap();
+        assert_eq!(codex_res.matched_layer, MatchLayer::Passthrough);
+        assert!(codex_res.candidates.is_empty());
+
+        // agy gemini-4-hydrogen must NOT be rewritten to claude-sonnet-5-5 via tool='*'
+        let agy_res = resolver
+            .resolve(&RouteRequestContext {
+                tool: "agy".into(),
+                raw_model: "gemini-4-hydrogen".into(),
+                session_key: None,
+                is_turn_boundary: true,
+            })
+            .unwrap();
+        assert_eq!(agy_res.matched_layer, MatchLayer::Passthrough);
+        assert!(agy_res.candidates.is_empty());
+
+        // claude / claude-code MUST still match tool='*'
+        let claude_res = resolver
+            .resolve(&RouteRequestContext {
+                tool: "claude".into(),
+                raw_model: "claude-sonnet-5-5".into(),
+                session_key: None,
+                is_turn_boundary: true,
+            })
+            .unwrap();
+        assert!(matches!(claude_res.matched_layer, MatchLayer::Tier { .. }));
+        assert_eq!(claude_res.candidates[0].upstream_model, "claude-sonnet-5-5");
     }
 }

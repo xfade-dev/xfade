@@ -157,9 +157,18 @@ fn infer_claude_tier(s: &str) -> Option<Tier> {
 }
 
 fn infer_openai_tier(s: &str) -> Option<Tier> {
-    if s.contains("nano") {
+    let is_openai = s.starts_with("gpt")
+        || s.starts_with("o1")
+        || s.starts_with("o3")
+        || s.starts_with("o4")
+        || s.contains("codex")
+        || s.contains("chatgpt");
+    if !is_openai {
+        return None;
+    }
+    if s.contains("-nano") || s.ends_with("nano") {
         Some(Tier::Aux)
-    } else if s.contains("mini") {
+    } else if s.contains("-mini") || s.ends_with("mini") {
         Some(Tier::Fast)
     } else if s.starts_with("o1")
         || s.starts_with("o3")
@@ -428,6 +437,18 @@ mod tests {
             normalize_model("codex", "gpt-5-mini").inferred_tier,
             Some(Tier::Fast)
         );
+        assert_eq!(
+            normalize_model("codex", "o4-mini").inferred_tier,
+            Some(Tier::Fast)
+        );
+
+        // P0-1: 'gemini' contains substring 'mini' and must NEVER match OpenAI mini -> Fast
+        assert_eq!(normalize_model("agy", "gemini-4-argon").inferred_tier, None);
+        assert_eq!(
+            normalize_model("agy", "gemini-5-random").inferred_tier,
+            None
+        );
+        assert_eq!(normalize_model("*", "gemini-4-argon").inferred_tier, None);
 
         // multi-vendor tool recognizes all
         assert_eq!(
