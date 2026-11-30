@@ -2,12 +2,13 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## v0.15.2 — 2026-11-30
 
-### Versioned Alias Normalization, Claude Family Fallback & Replace Safety
+### Versioned Alias Normalization, Claude Family Fallback, Replace Safety & Test Daemon Isolation
 - **feat(core,model-alias)**: Add `crates/core/src/model_alias.rs` (`normalize_client_model`, `client_model_family`, `resolve_client_mappings`) and wire it into `proxy/forward.rs` so versioned client models like `claude-sonnet-5-5` and `claude-sonnet-5-5[1m]` resolve in priority order: exact match → normalized (`[1m]` stripped) → Claude family fallback (`opus` / `sonnet` / `haiku`).
 - **fix(core,db)**: Guard `apply_model_mappings_batch(..., replace=true)` against wiping all `model_mappings` when 0 valid rules are provided.
 - **fix(tui,model-map)**: Block Replace apply in `model_map_template_apply` when 0 rules are resolved (guiding users to press `p` to probe or switch to Merge), and distinguish `[not probed]` vs `[unmatched]` in the template preview UI.
+- **fix(core,test,daemon)**: Guard `daemon::restart()`, `load()`, `unload_job()`, and `unload()` against non-default `HOME` / `XFADE_DATA_DIR` and `XFADE_TEST_SKIP_LAUNCHCTL`, and set `XFADE_TEST_SKIP_SPAWN=1` / `XFADE_TEST_NO_DAEMON_RESTART=1` across CLI integration test helpers so `cargo test` never hijacks or unloads the active `ai.xfade.serve` daemon.
 
 ## v0.15.1 — 2026-11-30
 
