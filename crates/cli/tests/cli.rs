@@ -6,6 +6,7 @@ use std::fs;
 fn xfade(home: &std::path::Path) -> Command {
     let mut cmd = Command::cargo_bin("xfade").unwrap();
     cmd.env("HOME", home)
+        .env("XFADE_CONFIG_DIR", home.join(".config"))
         .env("XFADE_DATA_DIR", home.join(".xfade-data"))
         .env("XFADE_SECRETS", "file")
         .env("XFADE_TEST_SKIP_SPAWN", "1")

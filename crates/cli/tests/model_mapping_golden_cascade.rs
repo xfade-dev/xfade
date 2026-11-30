@@ -393,6 +393,7 @@ fn test_cli_model_map_commands_e2e() {
             .args(args)
             .env("HOME", &home)
             .env("XFADE_HOME", &home)
+            .env("XFADE_CONFIG_DIR", home.join(".config"))
             .env("XFADE_DATA_DIR", &data)
             .env("XFADE_TEST_SKIP_SPAWN", "1")
             .env("XFADE_TEST_NO_DAEMON_RESTART", "1")

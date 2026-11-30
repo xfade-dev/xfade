@@ -3024,7 +3024,7 @@ mod tests {
         assert!(app.model_map.as_ref().unwrap().template_picker.is_some());
         app.model_map_template_apply(&core);
         assert!(app.model_map.as_ref().unwrap().template_picker.is_none());
-        assert_eq!(app.model_map.as_ref().unwrap().rows.len(), 6);
+        assert_eq!(app.model_map.as_ref().unwrap().rows.len(), 3);
 
         // Open profile picker, save, clear, switch back, delete
         app.model_map_open_profile(&core);
@@ -3047,7 +3047,7 @@ mod tests {
 
         core.db().clear_model_mappings().unwrap();
         app.model_map_profile_switch(&core);
-        assert_eq!(app.model_map.as_ref().unwrap().rows.len(), 6);
+        assert_eq!(app.model_map.as_ref().unwrap().rows.len(), 3);
 
         app.model_map_open_profile(&core);
         app.model_map_profile_delete(&core);

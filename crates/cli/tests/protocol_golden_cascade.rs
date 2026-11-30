@@ -283,6 +283,7 @@ fn test_cli_heterogeneous_protocol_management_and_status() {
     let xfade = |args: &[&str]| {
         let mut cmd = Command::cargo_bin("xfade").unwrap();
         cmd.env("HOME", home.path())
+            .env("XFADE_CONFIG_DIR", home.path().join(".config"))
             .env("XFADE_DATA_DIR", home.path().join(".xfade-data"))
             .env("XFADE_SECRETS", "file")
             .env("XFADE_TEST_SKIP_SPAWN", "1")
