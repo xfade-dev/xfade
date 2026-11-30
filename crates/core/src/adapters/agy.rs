@@ -183,17 +183,18 @@ mod tests {
         let orig = ad.capture_original_state().unwrap().unwrap();
 
         let mut p = Provider::new("relay", ToolKind::Agy, Some("https://gw.example/".into()));
-        p.extra = json!({"model": "gemini-2.5-pro"});
+        p.extra = json!({"model": "gemini-4-hydrogen"});
         ad.apply(&p, Some("sk-secret")).unwrap();
 
         let doc = load_json_or_empty(&path).unwrap();
         assert_eq!(doc["modelProvider"], "gemini");
-        assert_eq!(doc["model"], "gemini-2.5-pro");
+        assert_eq!(doc["model"], "gemini-4-hydrogen");
         assert_eq!(doc["notifications"], true);
-        let model_name = doc["customModelsConfig"]["customModels"]["gemini-2.5-pro"]["modelName"]
+        let model_name = doc["customModelsConfig"]["customModels"]["gemini-4-hydrogen"]
+            ["modelName"]
             .as_str()
             .unwrap();
-        assert_eq!(model_name, "gemini-2.5-pro");
+        assert_eq!(model_name, "gemini-4-hydrogen");
         assert!(!model_name.contains("://"));
         // Secret must never be written to settings.json
         assert!(!std::fs::read_to_string(&path)
@@ -202,7 +203,7 @@ mod tests {
 
         let (imported, key) = ad.read_current().unwrap().unwrap();
         assert!(imported.base_url.is_none());
-        assert_eq!(imported.extra["model"], "gemini-2.5-pro");
+        assert_eq!(imported.extra["model"], "gemini-4-hydrogen");
         assert!(key.is_none());
 
         let mut official = Provider::new("official", ToolKind::Agy, None);

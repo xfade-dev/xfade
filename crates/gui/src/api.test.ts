@@ -20,6 +20,7 @@ import {
   removeModelMapping,
   setModelsMerge,
   listModelMapTemplates,
+  syncModelMapTemplates,
   previewModelMapTemplate,
   applyModelMapTemplate,
   listModelMapProfiles,
@@ -78,6 +79,7 @@ describe("api", () => {
     expect(await removeModelMapping("sonnet", "ds")).toBe("remove_model_mapping");
     expect(await setModelsMerge(true)).toBe("set_models_merge");
     expect(await listModelMapTemplates()).toBe("list_model_map_templates");
+    expect(await syncModelMapTemplates()).toBe("sync_model_map_templates");
     expect(await previewModelMapTemplate("claude-code-standard", "ds", true)).toBe(
       "preview_model_map_template"
     );

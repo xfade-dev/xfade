@@ -1,6 +1,7 @@
 use crate::dto::{
     AddProviderInput, ConfigDto, ConfigInput, ModelMapDto, ModelMapProfileDto, ModelMapTemplateDto,
-    ModelMappingDto, PresetDto, ProxyStatus, RoutesDto, TemplatePreviewDto, UpdateProviderInput,
+    ModelMappingDto, PresetDto, ProxyStatus, RoutesDto, TemplatePreviewDto, TemplateSyncDto,
+    UpdateProviderInput,
 };
 use crate::state::AppState;
 use std::collections::BTreeMap;
@@ -557,6 +558,26 @@ pub async fn list_model_map_templates() -> CmdResult<Vec<ModelMapTemplateDto>> {
             rule_count: t.rules.len(),
         })
         .collect())
+}
+
+#[tauri::command]
+pub async fn sync_model_map_templates(
+    url: Option<String>,
+    dry_run: Option<bool>,
+) -> CmdResult<TemplateSyncDto> {
+    let res = xfade_core::model_map_templates::sync_model_map_templates(
+        url.as_deref(),
+        dry_run.unwrap_or(false),
+    )
+    .await
+    .map_err(err)?;
+    Ok(TemplateSyncDto {
+        source_url: res.source_url,
+        source_kind: res.source_kind,
+        templates_updated: res.templates_updated,
+        models_inspected: res.models_inspected,
+        output_path: res.output_path,
+    })
 }
 
 #[tauri::command]

@@ -104,6 +104,15 @@ pub struct TemplatePreviewDto {
 }
 
 #[derive(Serialize)]
+pub struct TemplateSyncDto {
+    pub source_url: String,
+    pub source_kind: xfade_core::model_map_templates::TemplateSyncSource,
+    pub templates_updated: usize,
+    pub models_inspected: usize,
+    pub output_path: String,
+}
+
+#[derive(Serialize)]
 pub struct ModelMapProfileDto {
     pub name: String,
     pub description: String,

@@ -305,6 +305,7 @@ fn event_loop(
                     KeyCode::Right => app.model_map_template_cycle_provider(true),
                     KeyCode::Char(' ') => app.model_map_template_toggle_mode(),
                     KeyCode::Char('p') => start_model_probes(core, &mut app, &model_probe_tx),
+                    KeyCode::Char('s') => app.model_map_template_sync(),
                     KeyCode::Enter => app.model_map_template_apply(core),
                     _ => {}
                 }

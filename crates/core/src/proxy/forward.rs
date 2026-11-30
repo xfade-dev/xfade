@@ -1584,7 +1584,7 @@ async fn failover_loop(
                 .model_override
                 .as_deref()
                 .or(model.as_deref())
-                .unwrap_or("gemini-2.5-pro");
+                .unwrap_or("gemini-4-hydrogen");
             let action = if is_stream {
                 "streamGenerateContent?alt=sse"
             } else {

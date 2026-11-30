@@ -474,7 +474,7 @@ mod tests {
     #[test]
     fn agy_plan_uses_inline_settings_and_env_without_touching_disk() {
         let mut p = Provider::new("relay", ToolKind::Agy, Some("https://gw.example/".into()));
-        p.extra = json!({"model": "gemini-2.5-pro"});
+        p.extra = json!({"model": "gemini-4-hydrogen"});
         let plan = launch_plan(&p, Some("sk-agy")).unwrap();
         assert_eq!(
             plan.env(),
@@ -490,15 +490,15 @@ mod tests {
         assert_eq!(args[0], "--settings");
         let parsed: serde_json::Value = serde_json::from_str(&args[1]).unwrap();
         assert_eq!(parsed["modelProvider"], "gemini");
-        assert_eq!(parsed["model"], "gemini-2.5-pro");
-        let model_name = parsed["customModelsConfig"]["customModels"]["gemini-2.5-pro"]
+        assert_eq!(parsed["model"], "gemini-4-hydrogen");
+        let model_name = parsed["customModelsConfig"]["customModels"]["gemini-4-hydrogen"]
             ["modelName"]
             .as_str()
             .unwrap();
-        assert_eq!(model_name, "gemini-2.5-pro");
+        assert_eq!(model_name, "gemini-4-hydrogen");
         assert!(!model_name.contains("://"));
         assert_eq!(args[2], "--model");
-        assert_eq!(args[3], "gemini-2.5-pro");
+        assert_eq!(args[3], "gemini-4-hydrogen");
 
         let official = Provider::new("official", ToolKind::Agy, None);
         let off_plan = launch_plan(&official, None).unwrap();

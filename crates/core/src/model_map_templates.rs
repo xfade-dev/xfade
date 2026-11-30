@@ -46,7 +46,7 @@ pub enum ApplyMode {
 }
 
 /// Single alias rule inside a [`ModelMapTemplate`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TemplateAliasRule {
     pub client_alias: String,
     pub tier: ModelTier,
@@ -57,7 +57,7 @@ pub struct TemplateAliasRule {
 }
 
 /// Built-in or user-defined model mapping template.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelMapTemplate {
     pub id: String,
     pub name: String,
@@ -122,31 +122,37 @@ pub fn find_template(id: &str) -> Option<ModelMapTemplate> {
 
 pub fn builtin_templates() -> Vec<ModelMapTemplate> {
     let opus_vendors: &[(&str, &str)] = &[
-        ("anthropic", "claude-opus-4-1"),
-        ("openrouter", "anthropic/claude-opus-4"),
-        ("deepseek", "deepseek-reasoner"),
-        ("glm", "glm-4.5"),
-        ("kimi", "kimi-k2-thinking"),
-        ("openai", "o3"),
-        ("gemini", "gemini-2.5-pro"),
+        ("anthropic", "claude-opus-5.5"),
+        ("openrouter", "anthropic/claude-opus-5.5"),
+        ("deepseek", "deepseek-v4-pro"),
+        ("glm", "glm-5.3"),
+        ("kimi", "kimi-k3.1-pro"),
+        ("openai", "gpt-6.2-astra"),
+        ("gemini", "gemini-4-carbon"),
+        ("qwen", "qwen3.8-max"),
+        ("minimax", "MiniMax-M3"),
     ];
     let sonnet_vendors: &[(&str, &str)] = &[
-        ("anthropic", "claude-sonnet-4-5"),
-        ("openrouter", "anthropic/claude-sonnet-4"),
-        ("deepseek", "deepseek-chat"),
-        ("glm", "glm-4.5"),
-        ("kimi", "kimi-k2-0711-preview"),
-        ("openai", "gpt-5"),
-        ("gemini", "gemini-2.5-pro"),
+        ("anthropic", "claude-sonnet-5.5"),
+        ("openrouter", "anthropic/claude-sonnet-5.5"),
+        ("deepseek", "deepseek-v4.1-flash"),
+        ("glm", "glm-5.3"),
+        ("kimi", "kimi-k2.5"),
+        ("openai", "gpt-6.2-sol"),
+        ("gemini", "gemini-4-hydrogen"),
+        ("qwen", "qwen-max"),
+        ("minimax", "MiniMax-M3"),
     ];
     let haiku_vendors: &[(&str, &str)] = &[
-        ("anthropic", "claude-haiku-4-5"),
-        ("openrouter", "anthropic/claude-haiku-4-5"),
-        ("deepseek", "deepseek-chat"),
-        ("glm", "glm-4.5-air"),
-        ("kimi", "kimi-k2-turbo-preview"),
-        ("openai", "gpt-5-mini"),
-        ("gemini", "gemini-2.5-flash"),
+        ("anthropic", "claude-haiku-5.5"),
+        ("openrouter", "anthropic/claude-haiku-5.5"),
+        ("deepseek", "deepseek-v4.1-flash"),
+        ("glm", "glm-5.3-flash"),
+        ("kimi", "kimi-k2.5"),
+        ("openai", "gpt-6-luna"),
+        ("gemini", "gemini-4-carbon"),
+        ("qwen", "qwen3.8-flash"),
+        ("minimax", "MiniMax-M3.1-Flash"),
     ];
 
     vec![
@@ -160,37 +166,71 @@ pub fn builtin_templates() -> Vec<ModelMapTemplate> {
                 rule(
                     "claude-opus-4",
                     ModelTier::Flagship,
-                    &["claude-opus-4", "claude-opus"],
+                    &[
+                        "claude-opus-5.5",
+                        "claude-opus-5",
+                        "claude-opus-4",
+                        "claude-opus",
+                    ],
                     opus_vendors,
                 ),
                 rule(
                     "opus",
                     ModelTier::Flagship,
-                    &["claude-opus-4", "claude-opus"],
+                    &[
+                        "claude-opus-5.5",
+                        "claude-opus-5",
+                        "claude-opus-4",
+                        "claude-opus",
+                    ],
                     opus_vendors,
                 ),
                 rule(
                     "claude-sonnet-4",
                     ModelTier::Balanced,
-                    &["claude-sonnet-4", "claude-3-7-sonnet", "claude-sonnet"],
+                    &[
+                        "claude-sonnet-5.5",
+                        "claude-sonnet-5",
+                        "claude-sonnet-4",
+                        "claude-3-7-sonnet",
+                        "claude-sonnet",
+                    ],
                     sonnet_vendors,
                 ),
                 rule(
                     "sonnet",
                     ModelTier::Balanced,
-                    &["claude-sonnet-4", "claude-3-7-sonnet", "claude-sonnet"],
+                    &[
+                        "claude-sonnet-5.5",
+                        "claude-sonnet-5",
+                        "claude-sonnet-4",
+                        "claude-3-7-sonnet",
+                        "claude-sonnet",
+                    ],
                     sonnet_vendors,
                 ),
                 rule(
                     "claude-haiku-4-5",
                     ModelTier::Fast,
-                    &["claude-haiku-4-5", "claude-3-5-haiku", "claude-haiku"],
+                    &[
+                        "claude-haiku-5.5",
+                        "claude-haiku-5",
+                        "claude-haiku-4-5",
+                        "claude-3-5-haiku",
+                        "claude-haiku",
+                    ],
                     haiku_vendors,
                 ),
                 rule(
                     "haiku",
                     ModelTier::Fast,
-                    &["claude-haiku-4-5", "claude-3-5-haiku", "claude-haiku"],
+                    &[
+                        "claude-haiku-5.5",
+                        "claude-haiku-5",
+                        "claude-haiku-4-5",
+                        "claude-3-5-haiku",
+                        "claude-haiku",
+                    ],
                     haiku_vendors,
                 ),
             ],
@@ -198,63 +238,73 @@ pub fn builtin_templates() -> Vec<ModelMapTemplate> {
         ModelMapTemplate {
             id: "codex-standard".into(),
             name: "Codex / Responses Standard".into(),
-            description: "Map OpenAI/Codex model aliases (gpt-5, gpt-5-mini, o3, o4-mini)".into(),
+            description:
+                "Map OpenAI/Codex model aliases (gpt-5, gpt-5-mini, o3, o4-mini) to latest models"
+                    .into(),
             client_tool: Some(ToolKind::Codex),
             rules: vec![
                 rule(
                     "o3",
                     ModelTier::Flagship,
-                    &["o3", "o3-pro"],
+                    &["gpt-6.2-astra", "o3-pro", "o3"],
                     &[
-                        ("openai", "o3"),
-                        ("openrouter", "openai/o3"),
-                        ("deepseek", "deepseek-reasoner"),
-                        ("kimi", "kimi-k2-thinking"),
-                        ("glm", "glm-4.5"),
-                        ("anthropic", "claude-opus-4-1"),
-                        ("gemini", "gemini-2.5-pro"),
+                        ("openai", "gpt-6.2-astra"),
+                        ("openrouter", "openai/gpt-6.2-astra"),
+                        ("deepseek", "deepseek-v4-pro"),
+                        ("kimi", "kimi-k3.1-pro"),
+                        ("glm", "glm-5.3"),
+                        ("anthropic", "claude-opus-5.5"),
+                        ("gemini", "gemini-4-carbon"),
+                        ("qwen", "qwen3.8-max"),
+                        ("minimax", "MiniMax-M3"),
                     ],
                 ),
                 rule(
                     "gpt-5",
                     ModelTier::Balanced,
-                    &["gpt-5", "gpt-4.1", "gpt-4o"],
+                    &["gpt-6.2-sol", "gpt-6.1-terra", "gpt-5", "gpt-4.1", "gpt-4o"],
                     &[
-                        ("openai", "gpt-5"),
-                        ("openrouter", "openai/gpt-5"),
-                        ("deepseek", "deepseek-chat"),
-                        ("kimi", "kimi-k2-0711-preview"),
-                        ("glm", "glm-4.5"),
-                        ("anthropic", "claude-sonnet-4-5"),
-                        ("gemini", "gemini-2.5-pro"),
+                        ("openai", "gpt-6.2-sol"),
+                        ("openrouter", "openai/gpt-6.2-sol"),
+                        ("deepseek", "deepseek-v4.1-flash"),
+                        ("kimi", "kimi-k2.5"),
+                        ("glm", "glm-5.3"),
+                        ("anthropic", "claude-sonnet-5.5"),
+                        ("gemini", "gemini-4-hydrogen"),
+                        ("qwen", "qwen-max"),
+                        ("minimax", "MiniMax-M3"),
                     ],
                 ),
                 rule(
                     "gpt-5-mini",
                     ModelTier::Fast,
-                    &["gpt-5-mini", "gpt-4.1-mini", "gpt-4o-mini"],
+                    &["gpt-6-luna", "gpt-5-mini", "gpt-4.1-mini", "gpt-4o-mini"],
                     &[
-                        ("openai", "gpt-5-mini"),
-                        ("openrouter", "openai/gpt-5-mini"),
-                        ("deepseek", "deepseek-chat"),
-                        ("kimi", "kimi-k2-turbo-preview"),
-                        ("glm", "glm-4.5-air"),
-                        ("anthropic", "claude-haiku-4-5"),
-                        ("gemini", "gemini-2.5-flash"),
+                        ("openai", "gpt-6-luna"),
+                        ("openrouter", "openai/gpt-6-luna"),
+                        ("deepseek", "deepseek-v4.1-flash"),
+                        ("kimi", "kimi-k2.5"),
+                        ("glm", "glm-5.3-flash"),
+                        ("anthropic", "claude-haiku-5.5"),
+                        ("gemini", "gemini-4-carbon"),
+                        ("qwen", "qwen3.8-flash"),
+                        ("minimax", "MiniMax-M3.1-Flash"),
                     ],
                 ),
                 rule(
                     "o4-mini",
                     ModelTier::Fast,
-                    &["o4-mini", "o3-mini"],
+                    &["gpt-6-luna", "o4-mini", "o3-mini"],
                     &[
-                        ("openai", "o4-mini"),
-                        ("openrouter", "openai/o4-mini"),
-                        ("deepseek", "deepseek-reasoner"),
-                        ("kimi", "kimi-k2-turbo-preview"),
-                        ("glm", "glm-4.5-air"),
-                        ("anthropic", "claude-haiku-4-5"),
-                        ("gemini", "gemini-2.5-flash"),
+                        ("openai", "gpt-6-luna"),
+                        ("openrouter", "openai/gpt-6-luna"),
+                        ("deepseek", "deepseek-v4.1-flash"),
+                        ("kimi", "kimi-k2.5"),
+                        ("glm", "glm-5.3-flash"),
+                        ("anthropic", "claude-haiku-5.5"),
+                        ("gemini", "gemini-4-carbon"),
+                        ("qwen", "qwen3.8-flash"),
+                        ("minimax", "MiniMax-M3.1-Flash"),
                     ],
                 ),
             ],
@@ -268,43 +318,50 @@ pub fn builtin_templates() -> Vec<ModelMapTemplate> {
                 rule(
                     "gemini-2.5-pro",
                     ModelTier::Flagship,
-                    &["gemini-2.5-pro", "gemini-pro"],
+                    &["gemini-4-neon", "gemini-3", "gemini-2.5-pro", "gemini-pro"],
                     &[
-                        ("gemini", "gemini-2.5-pro"),
-                        ("openrouter", "google/gemini-2.5-pro"),
-                        ("anthropic", "claude-opus-4-1"),
-                        ("openai", "o3"),
-                        ("deepseek", "deepseek-reasoner"),
+                        ("gemini", "gemini-4-neon"),
+                        ("openrouter", "google/gemini-4-neon"),
+                        ("anthropic", "claude-opus-5.5"),
+                        ("openai", "gpt-6.2-astra"),
+                        ("deepseek", "deepseek-v4-pro"),
                     ],
                 ),
                 rule(
                     "gemini-2.5-flash",
                     ModelTier::Balanced,
-                    &["gemini-2.5-flash", "gemini-3.8-flash", "gemini-flash"],
                     &[
-                        ("gemini", "gemini-2.5-flash"),
-                        ("openrouter", "google/gemini-2.5-flash"),
-                        ("anthropic", "claude-sonnet-4-5"),
-                        ("openai", "gpt-5"),
-                        ("deepseek", "deepseek-chat"),
+                        "gemini-4-hydrogen",
+                        "gemini-4-carbon",
+                        "gemini-3.8-flash",
+                        "gemini-2.5-flash",
+                        "gemini-flash",
+                    ],
+                    &[
+                        ("gemini", "gemini-4-hydrogen"),
+                        ("openrouter", "google/gemini-4-hydrogen"),
+                        ("anthropic", "claude-sonnet-5.5"),
+                        ("openai", "gpt-6.2-sol"),
+                        ("deepseek", "deepseek-v4.1-flash"),
                     ],
                 ),
                 rule(
                     "gemini-3.1-flash-lite-preview",
                     ModelTier::Aux,
                     &[
+                        "gemini-4-carbon",
                         "gemini-3.8-flash",
                         "gemini-2.5-flash-lite",
                         "gemini-2.5-flash",
                     ],
                     &[
-                        ("gemini", "gemini-2.5-flash"),
-                        ("openrouter", "google/gemini-2.5-flash-lite"),
-                        ("anthropic", "claude-haiku-4-5"),
-                        ("openai", "gpt-5-mini"),
-                        ("deepseek", "deepseek-chat"),
-                        ("glm", "glm-4.5-air"),
-                        ("kimi", "kimi-k2-turbo-preview"),
+                        ("gemini", "gemini-4-carbon"),
+                        ("openrouter", "google/gemini-4-carbon"),
+                        ("anthropic", "claude-haiku-5.5"),
+                        ("openai", "gpt-6-luna"),
+                        ("deepseek", "deepseek-v4.1-flash"),
+                        ("glm", "glm-5.3-flash"),
+                        ("kimi", "kimi-k2.5"),
                     ],
                 ),
             ],
@@ -319,43 +376,104 @@ pub fn builtin_templates() -> Vec<ModelMapTemplate> {
                 rule(
                     "claude-opus-4",
                     ModelTier::Fast,
-                    &["claude-haiku", "deepseek-chat", "glm-4.5-air", "gpt-5-mini"],
+                    &[
+                        "claude-haiku-5.5",
+                        "deepseek-v4.1-flash",
+                        "glm-5.3-flash",
+                        "gpt-6-luna",
+                        "claude-haiku",
+                        "deepseek-chat",
+                        "glm-4.5-air",
+                        "gpt-5-mini",
+                    ],
                     haiku_vendors,
                 ),
                 rule(
                     "opus",
                     ModelTier::Fast,
-                    &["claude-haiku", "deepseek-chat", "glm-4.5-air", "gpt-5-mini"],
+                    &[
+                        "claude-haiku-5.5",
+                        "deepseek-v4.1-flash",
+                        "glm-5.3-flash",
+                        "gpt-6-luna",
+                        "claude-haiku",
+                        "deepseek-chat",
+                        "glm-4.5-air",
+                        "gpt-5-mini",
+                    ],
                     haiku_vendors,
                 ),
                 rule(
                     "claude-sonnet-4",
                     ModelTier::Fast,
-                    &["claude-haiku", "deepseek-chat", "glm-4.5-air", "gpt-5-mini"],
+                    &[
+                        "claude-haiku-5.5",
+                        "deepseek-v4.1-flash",
+                        "glm-5.3-flash",
+                        "gpt-6-luna",
+                        "claude-haiku",
+                        "deepseek-chat",
+                        "glm-4.5-air",
+                        "gpt-5-mini",
+                    ],
                     haiku_vendors,
                 ),
                 rule(
                     "sonnet",
                     ModelTier::Fast,
-                    &["claude-haiku", "deepseek-chat", "glm-4.5-air", "gpt-5-mini"],
+                    &[
+                        "claude-haiku-5.5",
+                        "deepseek-v4.1-flash",
+                        "glm-5.3-flash",
+                        "gpt-6-luna",
+                        "claude-haiku",
+                        "deepseek-chat",
+                        "glm-4.5-air",
+                        "gpt-5-mini",
+                    ],
                     haiku_vendors,
                 ),
                 rule(
                     "claude-haiku-4-5",
                     ModelTier::Fast,
-                    &["claude-haiku", "deepseek-chat", "glm-4.5-air", "gpt-5-mini"],
+                    &[
+                        "claude-haiku-5.5",
+                        "deepseek-v4.1-flash",
+                        "glm-5.3-flash",
+                        "gpt-6-luna",
+                        "claude-haiku",
+                        "deepseek-chat",
+                        "glm-4.5-air",
+                        "gpt-5-mini",
+                    ],
                     haiku_vendors,
                 ),
                 rule(
                     "haiku",
                     ModelTier::Fast,
-                    &["claude-haiku", "deepseek-chat", "glm-4.5-air", "gpt-5-mini"],
+                    &[
+                        "claude-haiku-5.5",
+                        "deepseek-v4.1-flash",
+                        "glm-5.3-flash",
+                        "gpt-6-luna",
+                        "claude-haiku",
+                        "deepseek-chat",
+                        "glm-4.5-air",
+                        "gpt-5-mini",
+                    ],
                     haiku_vendors,
                 ),
                 rule(
                     "gpt-5",
                     ModelTier::Fast,
-                    &["gpt-5-mini", "deepseek-chat", "glm-4.5-air"],
+                    &[
+                        "gpt-6-luna",
+                        "deepseek-v4.1-flash",
+                        "glm-5.3-flash",
+                        "gpt-5-mini",
+                        "deepseek-chat",
+                        "glm-4.5-air",
+                    ],
                     haiku_vendors,
                 ),
             ],
@@ -389,6 +507,14 @@ pub fn infer_vendor_key(provider_id: &str, base_url: Option<&str>) -> Option<&'s
         Some("glm")
     } else if hay.contains("kimi") || hay.contains("moonshot") {
         Some("kimi")
+    } else if hay.contains("qwen")
+        || hay.contains("qianwen")
+        || hay.contains("dashscope")
+        || hay.contains("tongyi")
+    {
+        Some("qwen")
+    } else if hay.contains("minimax") {
+        Some("minimax")
     } else if hay.contains("anthropic") || hay.contains("claude") {
         Some("anthropic")
     } else if hay.contains("gemini") || hay.contains("generativelanguage") || hay.contains("google")
@@ -401,31 +527,99 @@ pub fn infer_vendor_key(provider_id: &str, base_url: Option<&str>) -> Option<&'s
     }
 }
 
+/// Extract `(semantic_version_parts, date_or_build_tag)` from a model ID so
+/// newer generations (e.g. `claude-sonnet-5.5`, `gpt-6.2-astra`) sort ahead of
+/// older ones (`claude-sonnet-4`, `gpt-5`) regardless of string length.
+///
+/// Numbers >= 1000 (e.g. `20250514`, `2512`) or 4-digit zero-padded tags (e.g. `0711`)
+/// are treated as date/build tags rather than major versions.
+fn extract_version_key(model_id: &str) -> (Vec<u32>, u32) {
+    let tail = model_id.rsplit('/').next().unwrap_or(model_id);
+    let mut semver = Vec::new();
+    let mut date_tag: u32 = 0;
+
+    for token in tail.split(|c: char| !c.is_ascii_alphanumeric() && c != '.') {
+        if token.is_empty() {
+            continue;
+        }
+        let Some(digit_pos) = token.find(|c: char| c.is_ascii_digit()) else {
+            continue;
+        };
+        // Take the numeric/dotted prefix starting at the first digit (e.g. "4o" -> "4", "v4.1" -> "4.1")
+        let slice = &token[digit_pos..];
+        let num_end = slice
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(slice.len());
+        let num_str = slice[..num_end].trim_end_matches('.');
+        if num_str.is_empty() {
+            continue;
+        }
+        for part in num_str.split('.') {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(n) = part.parse::<u32>() {
+                if n >= 1000 || (part.len() == 4 && part.starts_with('0')) {
+                    date_tag = date_tag.max(n);
+                } else {
+                    semver.push(n);
+                }
+            }
+        }
+    }
+    (semver, date_tag)
+}
+
+fn is_better_candidate(
+    new_primary: usize,
+    new_cand: &str,
+    cur_primary: usize,
+    cur_cand: &str,
+) -> bool {
+    if new_primary != cur_primary {
+        return new_primary < cur_primary;
+    }
+    let (new_ver, new_date) = extract_version_key(new_cand);
+    let (cur_ver, cur_date) = extract_version_key(cur_cand);
+    match new_ver.cmp(&cur_ver) {
+        std::cmp::Ordering::Greater => return true,
+        std::cmp::Ordering::Less => return false,
+        std::cmp::Ordering::Equal => {}
+    }
+    match new_date.cmp(&cur_date) {
+        std::cmp::Ordering::Greater => return true,
+        std::cmp::Ordering::Less => return false,
+        std::cmp::Ordering::Equal => {}
+    }
+    new_cand.len() < cur_cand.len()
+}
+
 fn match_preferred_in_catalog(patterns: &[String], catalog: &[String]) -> Option<String> {
     if catalog.is_empty() || patterns.is_empty() {
         return None;
     }
-    let mut best: Option<(u8, usize, &str)> = None;
+    let mut best: Option<(usize, &str)> = None;
     for pat in patterns {
         let p = pat.to_ascii_lowercase();
         for cand in catalog {
             let c = cand.to_ascii_lowercase();
             let tail = c.rsplit('/').next().unwrap_or(&c);
             let score = if c == p {
-                Some(0u8)
+                Some(0usize)
             } else if tail == p {
-                Some(1u8)
+                Some(1usize)
             } else if tail.starts_with(&p) {
-                Some(2u8)
+                Some(2usize)
             } else if c.contains(&p) {
-                Some(3u8)
+                Some(3usize)
             } else {
                 None
             };
             if let Some(rank) = score {
-                let candidate_key = (rank, cand.len(), cand.as_str());
-                if best.is_none_or(|b| (candidate_key.0, candidate_key.1) < (b.0, b.1)) {
-                    best = Some(candidate_key);
+                if best.is_none_or(|(b_rank, b_cand)| {
+                    is_better_candidate(rank, cand.as_str(), b_rank, b_cand)
+                }) {
+                    best = Some((rank, cand.as_str()));
                 }
             }
         }
@@ -433,7 +627,7 @@ fn match_preferred_in_catalog(patterns: &[String], catalog: &[String]) -> Option
             break;
         }
     }
-    best.map(|(_, _, s)| s.to_string())
+    best.map(|(_, s)| s.to_string())
 }
 
 fn match_tier_in_catalog(tier: ModelTier, catalog: &[String]) -> Option<String> {
@@ -447,14 +641,53 @@ fn match_tier_in_catalog(tier: ModelTier, catalog: &[String]) -> Option<String> 
             || c.contains("nano")
             || c.contains("haiku")
             || c.contains("flash")
+            || c.contains("luna")
+            || c.contains("carbon")
     };
     let keywords: &[&str] = match tier {
-        ModelTier::Flagship => &["opus", "reasoner", "r1", "o3", "pro", "max", "thinking"],
+        ModelTier::Flagship => &[
+            "opus",
+            "astra",
+            "neon",
+            "v4-pro",
+            "qwen3.8-max",
+            "qwen3.7-max",
+            "qwen-max",
+            "minimax-m3",
+            "reasoner",
+            "r1",
+            "o3",
+            "pro",
+            "max",
+            "thinking",
+        ],
         ModelTier::Balanced => &[
-            "sonnet", "chat", "v3", "plus", "k2", "gpt-5", "gpt-4o", "4.5",
+            "sonnet",
+            "sol",
+            "terra",
+            "hydrogen",
+            "qwen-plus",
+            "qwen3.7-plus",
+            "minimax-m2.7",
+            "chat",
+            "v3",
+            "plus",
+            "k2.5",
+            "k2",
+            "gpt-6",
+            "gpt-5",
+            "gpt-4o",
+            "5.3",
+            "4.5",
         ],
         ModelTier::Fast | ModelTier::Aux => &[
             "haiku",
+            "luna",
+            "carbon",
+            "qwen3.8-flash",
+            "qwen-flash",
+            "minimax-m3.1-flash",
+            "minimax-m2.5",
             "flash-lite",
             "flash",
             "mini",
@@ -465,7 +698,7 @@ fn match_tier_in_catalog(tier: ModelTier, catalog: &[String]) -> Option<String> 
         ],
     };
 
-    let mut best: Option<(usize, usize, &str)> = None;
+    let mut best: Option<(usize, &str)> = None;
     for (kw_idx, kw) in keywords.iter().enumerate() {
         for cand in catalog {
             let c = cand.to_ascii_lowercase();
@@ -475,13 +708,21 @@ fn match_tier_in_catalog(tier: ModelTier, catalog: &[String]) -> Option<String> 
             if matches!(tier, ModelTier::Flagship) && is_light(&c) {
                 continue;
             }
-            let key = (kw_idx, cand.len(), cand.as_str());
-            if best.is_none_or(|b| (key.0, key.1) < (b.0, b.1)) {
-                best = Some(key);
+            // For Balanced, prefer non-light models over light models when both match
+            let penalty = if matches!(tier, ModelTier::Balanced) && is_light(&c) {
+                keywords.len()
+            } else {
+                0
+            };
+            let primary = kw_idx + penalty;
+            if best.is_none_or(|(b_pri, b_cand)| {
+                is_better_candidate(primary, cand.as_str(), b_pri, b_cand)
+            }) {
+                best = Some((primary, cand.as_str()));
             }
         }
     }
-    best.map(|(_, _, s)| s.to_string())
+    best.map(|(_, s)| s.to_string())
 }
 
 /// Resolve every rule in `template` for `provider_id` using discovered upstream models
@@ -545,6 +786,354 @@ pub fn resolve_template_with_provider(
     resolve_template_for_provider(template, provider_id, base_url, discovered_models)
 }
 
+/// Source format detected when synchronizing model map templates.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TemplateSyncSource {
+    OpenRouterCatalog,
+    RemoteManifest,
+}
+
+/// Summary returned by [`sync_model_map_templates`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TemplateSyncResult {
+    pub source_url: String,
+    pub source_kind: TemplateSyncSource,
+    pub templates_updated: usize,
+    pub models_inspected: usize,
+    pub output_path: String,
+    pub templates: Vec<ModelMapTemplate>,
+}
+
+/// Public path to `~/.config/xfade/model_map_templates.json`.
+pub fn model_map_templates_path() -> Option<PathBuf> {
+    custom_templates_path()
+}
+
+/// Remove the synced/custom `~/.config/xfade/model_map_templates.json` file if it exists.
+pub fn reset_custom_templates() -> crate::error::Result<bool> {
+    let Some(path) = custom_templates_path() else {
+        return Ok(false);
+    };
+    if !path.exists() {
+        return Ok(false);
+    }
+    std::fs::remove_file(&path)?;
+    Ok(true)
+}
+
+fn save_custom_templates(templates: &[ModelMapTemplate]) -> crate::error::Result<PathBuf> {
+    let path = custom_templates_path().ok_or_else(|| crate::error::CoreError::ConfigParse {
+        path: "model_map_templates.json".into(),
+        msg: "could not determine user config directory".to_string(),
+    })?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(templates)?;
+    std::fs::write(&path, json)?;
+    Ok(path)
+}
+
+#[derive(Debug, Clone)]
+struct OpenRouterCatalogEntry {
+    full_id: String,
+    bare_id: String,
+    vendor: &'static str,
+    created: i64,
+    prompt_price: f64,
+}
+
+fn canonical_openrouter_vendor(namespace: &str) -> Option<&'static str> {
+    match namespace.trim().to_ascii_lowercase().as_str() {
+        "anthropic" => Some("anthropic"),
+        "openai" => Some("openai"),
+        "google" => Some("gemini"),
+        "deepseek" => Some("deepseek"),
+        "z-ai" | "zhipu" | "glm" => Some("glm"),
+        "moonshotai" | "moonshot" | "kimi" => Some("kimi"),
+        "qwen" => Some("qwen"),
+        "minimax" => Some("minimax"),
+        _ => None,
+    }
+}
+
+fn parse_price_f64(val: Option<&serde_json::Value>) -> f64 {
+    let Some(v) = val else { return 0.0 };
+    let n = match v {
+        serde_json::Value::Number(num) => num.as_f64().unwrap_or(0.0),
+        serde_json::Value::String(s) => s.parse::<f64>().unwrap_or(0.0),
+        _ => 0.0,
+    };
+    if n.is_finite() && n > 0.0 {
+        n
+    } else {
+        0.0
+    }
+}
+
+fn is_variant_suffix(id: &str) -> bool {
+    id.contains(':')
+        || id.ends_with("-free")
+        || id.contains("guard")
+        || id.contains("embed")
+        || id.contains("tts")
+        || id.contains("whisper")
+        || id.contains("dall-e")
+        || id.contains("image")
+        || id.contains("audio")
+        || id.contains("realtime")
+        || id.contains("moderation")
+}
+
+fn pick_best_vendor_model<'a>(
+    entries: &[&'a OpenRouterCatalogEntry],
+    tier: ModelTier,
+) -> Option<&'a OpenRouterCatalogEntry> {
+    if entries.is_empty() {
+        return None;
+    }
+    let bare_ids: Vec<String> = entries.iter().map(|e| e.bare_id.clone()).collect();
+    if let Some(matched_bare) = match_tier_in_catalog(tier, &bare_ids) {
+        return entries
+            .iter()
+            .copied()
+            .filter(|e| e.bare_id == matched_bare)
+            .max_by_key(|e| e.created);
+    }
+
+    // Fallback when no tier keyword matches: sort by price direction + created + version
+    match tier {
+        ModelTier::Flagship => entries.iter().copied().max_by(|a, b| {
+            a.created
+                .cmp(&b.created)
+                .then_with(|| extract_version_key(&a.bare_id).cmp(&extract_version_key(&b.bare_id)))
+                .then_with(|| {
+                    a.prompt_price
+                        .partial_cmp(&b.prompt_price)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        }),
+        ModelTier::Balanced => entries.iter().copied().max_by(|a, b| {
+            a.created
+                .cmp(&b.created)
+                .then_with(|| extract_version_key(&a.bare_id).cmp(&extract_version_key(&b.bare_id)))
+        }),
+        ModelTier::Fast | ModelTier::Aux => entries.iter().copied().min_by(|a, b| {
+            a.prompt_price
+                .partial_cmp(&b.prompt_price)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.created.cmp(&a.created))
+        }),
+    }
+}
+
+fn prepend_unique(patterns: &mut Vec<String>, candidate: &str) {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !patterns.iter().any(|p| p.eq_ignore_ascii_case(trimmed)) {
+        patterns.insert(0, trimmed.to_string());
+    }
+}
+
+/// Derive updated [`ModelMapTemplate`]s from an OpenRouter `/api/v1/models` JSON payload.
+pub fn derive_templates_from_openrouter_bytes(
+    bytes: &[u8],
+) -> crate::error::Result<(Vec<ModelMapTemplate>, usize)> {
+    let root: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| {
+        crate::error::CoreError::Proxy(format!("failed to parse OpenRouter catalog JSON: {e}"))
+    })?;
+    let items = root.get("data").and_then(|d| d.as_array()).ok_or_else(|| {
+        crate::error::CoreError::Proxy(
+            "OpenRouter catalog JSON missing expected 'data' array".to_string(),
+        )
+    })?;
+
+    let mut entries = Vec::new();
+    for item in items {
+        let Some(raw_id) = item.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let full_id = raw_id.trim().to_string();
+        if full_id.is_empty() || is_variant_suffix(&full_id) {
+            continue;
+        }
+        let Some((ns, bare)) = full_id.split_once('/') else {
+            continue;
+        };
+        let Some(vendor) = canonical_openrouter_vendor(ns) else {
+            continue;
+        };
+        let created = item.get("created").and_then(|v| v.as_i64()).unwrap_or(0);
+        let prompt_price = parse_price_f64(item.get("pricing").and_then(|p| p.get("prompt")));
+        entries.push(OpenRouterCatalogEntry {
+            full_id: full_id.clone(),
+            bare_id: bare.to_string(),
+            vendor,
+            created,
+            prompt_price,
+        });
+    }
+
+    let inspected = items.len();
+    let mut by_vendor: BTreeMap<&'static str, Vec<&OpenRouterCatalogEntry>> = BTreeMap::new();
+    for e in &entries {
+        by_vendor.entry(e.vendor).or_default().push(e);
+    }
+
+    let vendors = [
+        "anthropic",
+        "openai",
+        "gemini",
+        "deepseek",
+        "glm",
+        "kimi",
+        "qwen",
+        "minimax",
+    ];
+    let tiers = [
+        ModelTier::Flagship,
+        ModelTier::Balanced,
+        ModelTier::Fast,
+        ModelTier::Aux,
+    ];
+
+    let mut best_map: BTreeMap<(&'static str, &'static str), &OpenRouterCatalogEntry> =
+        BTreeMap::new();
+    for vendor in vendors {
+        if let Some(list) = by_vendor.get(vendor) {
+            for tier in tiers {
+                if let Some(best) = pick_best_vendor_model(list, tier) {
+                    best_map.insert((vendor, tier.label()), best);
+                }
+            }
+        }
+    }
+
+    let mut templates = builtin_templates();
+    for tpl in &mut templates {
+        let primary_vendor = match tpl.id.as_str() {
+            "codex-standard" => "openai",
+            "agy-gemini" => "gemini",
+            _ => "anthropic",
+        };
+        for rule in &mut tpl.rules {
+            let tier_label = rule.tier.label();
+            for vendor in vendors {
+                if let Some(best) = best_map.get(&(vendor, tier_label)) {
+                    rule.vendor_fallbacks
+                        .insert(vendor.to_string(), best.bare_id.clone());
+                    if vendor == primary_vendor {
+                        prepend_unique(&mut rule.preferred_patterns, &best.bare_id);
+                    }
+                }
+            }
+            if let Some(best_or) = best_map.get(&(primary_vendor, tier_label)) {
+                rule.vendor_fallbacks
+                    .insert("openrouter".to_string(), best_or.full_id.clone());
+            }
+        }
+    }
+
+    Ok((templates, inspected))
+}
+
+/// Parse either a remote `Vec<ModelMapTemplate>` manifest or an OpenRouter `/api/v1/models` payload.
+pub fn parse_synced_templates_payload(
+    bytes: &[u8],
+) -> crate::error::Result<(TemplateSyncSource, Vec<ModelMapTemplate>, usize)> {
+    let root: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| {
+        crate::error::CoreError::Proxy(format!("failed to parse template sync JSON: {e}"))
+    })?;
+
+    if root.is_array() {
+        let remote: Vec<ModelMapTemplate> = serde_json::from_value(root).map_err(|e| {
+            crate::error::CoreError::Proxy(format!("invalid remote template manifest: {e}"))
+        })?;
+        let mut templates = builtin_templates();
+        for t in remote {
+            if let Some(pos) = templates.iter().position(|existing| existing.id == t.id) {
+                templates[pos] = t;
+            } else {
+                templates.push(t);
+            }
+        }
+        return Ok((TemplateSyncSource::RemoteManifest, templates, 0));
+    }
+
+    let (templates, inspected) = derive_templates_from_openrouter_bytes(bytes)?;
+    Ok((TemplateSyncSource::OpenRouterCatalog, templates, inspected))
+}
+
+/// Fetch either an OpenRouter-compatible model catalog or a remote `model_map_templates.json`
+/// manifest, derive/merge templates, and write them to `~/.config/xfade/model_map_templates.json`
+/// unless `dry_run` is true.
+pub async fn sync_model_map_templates(
+    url: Option<&str>,
+    dry_run: bool,
+) -> crate::error::Result<TemplateSyncResult> {
+    let target_url = url.unwrap_or(crate::proxy::DEFAULT_OPENROUTER_MODELS_URL);
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| {
+            crate::error::CoreError::Proxy(format!("failed to initialize HTTP client: {e}"))
+        })?;
+
+    let res = client
+        .get(target_url)
+        .header("User-Agent", "xfade-sync/1.0")
+        .send()
+        .await
+        .map_err(|e| {
+            crate::error::CoreError::Proxy(format!(
+                "failed to fetch model map sync source from {target_url}: {e}"
+            ))
+        })?;
+
+    let status = res.status();
+    if !status.is_success() {
+        return Err(crate::error::CoreError::Proxy(format!(
+            "model map sync request to {target_url} returned HTTP {status}"
+        )));
+    }
+
+    if let Some(content_length) = res.content_length() {
+        const MAX_BODY_BYTES: u64 = 25 * 1024 * 1024;
+        if content_length > MAX_BODY_BYTES {
+            return Err(crate::error::CoreError::Proxy(format!(
+                "sync response from {target_url} exceeds 25MB limit ({content_length} bytes)"
+            )));
+        }
+    }
+
+    let bytes = res.bytes().await.map_err(|e| {
+        crate::error::CoreError::Proxy(format!(
+            "failed to read response bytes from {target_url}: {e}"
+        ))
+    })?;
+
+    let (source_kind, templates, models_inspected) = parse_synced_templates_payload(&bytes)?;
+    let output_path = if dry_run {
+        custom_templates_path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "~/.config/xfade/model_map_templates.json".to_string())
+    } else {
+        save_custom_templates(&templates)?.display().to_string()
+    };
+
+    Ok(TemplateSyncResult {
+        source_url: target_url.to_string(),
+        source_kind,
+        templates_updated: templates.len(),
+        models_inspected,
+        output_path,
+        templates,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -600,7 +1189,187 @@ mod tests {
             &[],
         );
         let haiku = resolved.iter().find(|r| r.client_alias == "haiku").unwrap();
-        assert_eq!(haiku.upstream_model, "glm-4.5-air");
+        assert_eq!(haiku.upstream_model, "glm-5.3-flash");
         assert_eq!(haiku.match_source, MatchSource::Fallback);
+    }
+
+    #[test]
+    fn match_tier_prefers_newer_version_over_shorter_older_name() {
+        let catalog = vec![
+            "claude-sonnet-4".to_string(),
+            "claude-sonnet-5.5".to_string(),
+            "claude-opus-4-1".to_string(),
+            "claude-opus-5.5".to_string(),
+            "claude-haiku-4-5".to_string(),
+            "claude-haiku-5.5".to_string(),
+        ];
+        assert_eq!(
+            match_tier_in_catalog(ModelTier::Flagship, &catalog).as_deref(),
+            Some("claude-opus-5.5")
+        );
+        assert_eq!(
+            match_tier_in_catalog(ModelTier::Balanced, &catalog).as_deref(),
+            Some("claude-sonnet-5.5")
+        );
+        assert_eq!(
+            match_tier_in_catalog(ModelTier::Fast, &catalog).as_deref(),
+            Some("claude-haiku-5.5")
+        );
+    }
+
+    #[test]
+    fn match_preferred_prefers_newer_version_when_same_rank() {
+        let patterns = vec!["claude-sonnet".to_string()];
+        let catalog = vec![
+            "claude-sonnet-4".to_string(),
+            "claude-sonnet-4-5-20250929".to_string(),
+            "claude-sonnet-5.5".to_string(),
+        ];
+        assert_eq!(
+            match_preferred_in_catalog(&patterns, &catalog).as_deref(),
+            Some("claude-sonnet-5.5")
+        );
+    }
+
+    #[test]
+    fn derive_templates_from_openrouter_updates_fallbacks_and_preferred() {
+        let payload = serde_json::json!({
+            "data": [
+                {
+                    "id": "anthropic/claude-opus-6.0",
+                    "created": 1790000000,
+                    "pricing": { "prompt": "0.000005" }
+                },
+                {
+                    "id": "anthropic/claude-sonnet-6.0",
+                    "created": 1790000000,
+                    "pricing": { "prompt": "0.000002" }
+                },
+                {
+                    "id": "anthropic/claude-haiku-6.0",
+                    "created": 1790000000,
+                    "pricing": { "prompt": "0.0000001" }
+                },
+                {
+                    "id": "deepseek/deepseek-v5-pro",
+                    "created": 1790000000,
+                    "pricing": { "prompt": "0.000001" }
+                },
+                {
+                    "id": "anthropic/claude-opus-6.0:free",
+                    "created": 1790000001,
+                    "pricing": { "prompt": "0" }
+                }
+            ]
+        });
+        let (kind, templates, inspected) =
+            parse_synced_templates_payload(payload.to_string().as_bytes()).unwrap();
+        assert_eq!(kind, TemplateSyncSource::OpenRouterCatalog);
+        assert_eq!(inspected, 5);
+        let cc = templates
+            .iter()
+            .find(|t| t.id == "claude-code-standard")
+            .unwrap();
+        let opus = cc.rules.iter().find(|r| r.client_alias == "opus").unwrap();
+        assert_eq!(
+            opus.vendor_fallbacks.get("anthropic").map(String::as_str),
+            Some("claude-opus-6.0")
+        );
+        assert_eq!(
+            opus.vendor_fallbacks.get("openrouter").map(String::as_str),
+            Some("anthropic/claude-opus-6.0")
+        );
+        assert_eq!(
+            opus.preferred_patterns.first().map(String::as_str),
+            Some("claude-opus-6.0")
+        );
+    }
+
+    #[test]
+    fn parse_synced_templates_supports_remote_manifest_array() {
+        let manifest = serde_json::json!([
+            {
+                "id": "custom-team-template",
+                "name": "Custom Team",
+                "description": "Synced from remote manifest",
+                "client_tool": "claude-code",
+                "rules": [
+                    {
+                        "client_alias": "sonnet",
+                        "tier": "balanced",
+                        "preferred_patterns": ["claude-sonnet-6.0"],
+                        "vendor_fallbacks": { "anthropic": "claude-sonnet-6.0" }
+                    }
+                ]
+            }
+        ]);
+        let (kind, templates, inspected) =
+            parse_synced_templates_payload(manifest.to_string().as_bytes()).unwrap();
+        assert_eq!(kind, TemplateSyncSource::RemoteManifest);
+        assert_eq!(inspected, 0);
+        assert!(templates.iter().any(|t| t.id == "custom-team-template"));
+        assert!(templates.iter().any(|t| t.id == "claude-code-standard"));
+    }
+
+    #[test]
+    fn infers_qwen_and_minimax_vendors_and_resolves_fallbacks() {
+        assert_eq!(
+            infer_vendor_key(
+                "ali",
+                Some("https://dashscope.aliyuncs.com/compatible-mode/v1")
+            ),
+            Some("qwen")
+        );
+        assert_eq!(
+            infer_vendor_key("mm", Some("https://api.minimax.chat/v1")),
+            Some("minimax")
+        );
+
+        let tpl = find_template("claude-code-standard").unwrap();
+        let qwen_res = resolve_template_for_provider(
+            &tpl,
+            "qwen",
+            Some("https://dashscope.aliyuncs.com/compatible-mode/v1"),
+            &[],
+        );
+        assert_eq!(
+            qwen_res
+                .iter()
+                .find(|r| r.client_alias == "opus")
+                .unwrap()
+                .upstream_model,
+            "qwen3.8-max"
+        );
+        assert_eq!(
+            qwen_res
+                .iter()
+                .find(|r| r.client_alias == "haiku")
+                .unwrap()
+                .upstream_model,
+            "qwen3.8-flash"
+        );
+
+        let mm_res = resolve_template_for_provider(
+            &tpl,
+            "minimax",
+            Some("https://api.minimax.chat/v1"),
+            &[],
+        );
+        assert_eq!(
+            mm_res
+                .iter()
+                .find(|r| r.client_alias == "opus")
+                .unwrap()
+                .upstream_model,
+            "MiniMax-M3"
+        );
+        assert_eq!(
+            mm_res
+                .iter()
+                .find(|r| r.client_alias == "haiku")
+                .unwrap()
+                .upstream_model,
+            "MiniMax-M3.1-Flash"
+        );
     }
 }

@@ -53,6 +53,7 @@ pub fn run() {
             commands::remove_model_mapping,
             commands::set_models_merge,
             commands::list_model_map_templates,
+            commands::sync_model_map_templates,
             commands::preview_model_map_template,
             commands::apply_model_map_template,
             commands::list_model_map_profiles,
