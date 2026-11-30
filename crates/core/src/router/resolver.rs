@@ -175,6 +175,11 @@ fn is_compatible_global_tier_target(tool: &str, upstream_model: &str) -> bool {
     }
 }
 
+/// Legacy alias tool id stored in the DB before canonical names (`claude` / `opencode`, …).
+pub(crate) fn alternate_tool_alias(tool: &str) -> Option<&'static str> {
+    tool_alias_pair(tool).1
+}
+
 fn tool_alias_pair(tool: &str) -> (&str, Option<&'static str>) {
     match tool.trim().to_ascii_lowercase().as_str() {
         "claude" => (tool, Some("claude-code")),

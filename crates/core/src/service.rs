@@ -816,10 +816,7 @@ impl Core {
         let open_circuit_keys = status
             .circuits
             .into_iter()
-            .filter(|c| {
-                matches!(c.state, crate::proxy::circuit_breaker::CircuitState::Open)
-                    || c.cooldown_remaining_secs.is_some()
-            })
+            .filter(crate::proxy::status::circuit_dto_blocks_routing)
             .map(|c| c.provider_id)
             .collect();
         Some(RuntimeSnapshot { open_circuit_keys })

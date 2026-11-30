@@ -269,22 +269,17 @@ fn is_local_provider(p: &Provider) -> bool {
     url.contains("127.0.0.1") || url.contains("localhost") || url.contains(":11434")
 }
 
-pub fn build_routing_matrix_view(
-    db: &Arc<Database>,
-    tool: &str,
-    provider_order: Vec<String>,
-    open_circuits: Option<&HashSet<String>>,
-) -> Result<RoutingMatrixView> {
-    let catalog_set: HashSet<(String, String)> = db
-        .list_provider_catalog(None)?
-        .into_iter()
-        .map(|r| (r.provider_id, r.model_id))
-        .collect();
-
+/// Merge tier routes the same way live resolution does: `*` → alias tool → tool (later wins).
+fn merged_tier_routes(db: &Database, tool: &str) -> Result<Vec<TierRouteRow>> {
     let mut merged_rows: BTreeMap<(Tier, String), TierRouteRow> = BTreeMap::new();
     if tool != "*" {
         for r in db.list_tier_routes(Some("*"))? {
             merged_rows.insert((r.tier, r.provider_id.clone()), r);
+        }
+        if let Some(alt) = crate::router::resolver::alternate_tool_alias(tool) {
+            for r in db.list_tier_routes(Some(alt))? {
+                merged_rows.insert((r.tier, r.provider_id.clone()), r);
+            }
         }
     }
     for r in db.list_tier_routes(Some(tool))? {
@@ -301,6 +296,49 @@ pub fn build_routing_matrix_view(
             })
             .then_with(|| a.provider_id.cmp(&b.provider_id))
     });
+    Ok(rows)
+}
+
+fn merged_model_override_keys(db: &Database, tool: &str) -> Result<HashSet<(String, String)>> {
+    let mut override_keys: HashSet<(String, String)> = HashSet::new();
+    if tool != "*" {
+        for ov in db.list_model_overrides(Some("*"))? {
+            override_keys.insert((ov.client_model, ov.provider_id));
+        }
+        if let Some(alt) = crate::router::resolver::alternate_tool_alias(tool) {
+            for ov in db.list_model_overrides(Some(alt))? {
+                override_keys.insert((ov.client_model, ov.provider_id));
+            }
+        }
+    }
+    for ov in db.list_model_overrides(Some(tool))? {
+        override_keys.insert((ov.client_model, ov.provider_id));
+    }
+    Ok(override_keys)
+}
+
+fn latest_undo_snapshot_id(db: &Database, tool: &str) -> Result<Option<String>> {
+    let mut snaps = db.list_route_snapshots(Some(tool), Some("undo"))?;
+    if let Some(alt) = crate::router::resolver::alternate_tool_alias(tool) {
+        snaps.extend(db.list_route_snapshots(Some(alt), Some("undo"))?);
+    }
+    snaps.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
+    Ok(snaps.first().map(|s| s.id.clone()))
+}
+
+pub fn build_routing_matrix_view(
+    db: &Arc<Database>,
+    tool: &str,
+    provider_order: Vec<String>,
+    open_circuits: Option<&HashSet<String>>,
+) -> Result<RoutingMatrixView> {
+    let catalog_set: HashSet<(String, String)> = db
+        .list_provider_catalog(None)?
+        .into_iter()
+        .map(|r| (r.provider_id, r.model_id))
+        .collect();
+
+    let rows = merged_tier_routes(db, tool)?;
     let cells = rows
         .into_iter()
         .map(|r| MatrixCellView {
@@ -314,16 +352,7 @@ pub fn build_routing_matrix_view(
         })
         .collect();
 
-    let mut override_keys: HashSet<(String, String)> = HashSet::new();
-    if tool != "*" {
-        for ov in db.list_model_overrides(Some("*"))? {
-            override_keys.insert((ov.client_model, ov.provider_id));
-        }
-    }
-    for ov in db.list_model_overrides(Some(tool))? {
-        override_keys.insert((ov.client_model, ov.provider_id));
-    }
-    let override_count = override_keys.len();
+    let override_count = merged_model_override_keys(db, tool)?.len();
     let resolver = DbRouteResolver::new_with_runtime(
         db.clone(),
         provider_order.clone(),
@@ -332,11 +361,7 @@ pub fn build_routing_matrix_view(
     let redundant_overrides = resolver.detect_redundant_overrides(tool)?;
     let recent_unmatched = db.list_recent_unmatched_models(7)?;
     let catalog_fetched_at = db.latest_catalog_fetched_at()?;
-    let latest_undo_snapshot_id = db
-        .list_route_snapshots(Some(tool), Some("undo"))?
-        .into_iter()
-        .next()
-        .map(|s| s.id);
+    let latest_undo_snapshot_id = latest_undo_snapshot_id(db, tool)?;
 
     Ok(RoutingMatrixView {
         tool: tool.to_string(),
@@ -551,7 +576,7 @@ pub fn preview_route_plan(
     plan: &RoutePlan,
     opts: &ApplyOptions,
 ) -> Result<PlanPreview> {
-    let existing_rows = db.list_tier_routes(Some(&plan.tool))?;
+    let existing_rows = merged_tier_routes(db, &plan.tool)?;
     let existing_map: BTreeMap<(Tier, String), TierRouteRow> = existing_rows
         .into_iter()
         .map(|r| ((r.tier, r.provider_id.clone()), r))
@@ -849,8 +874,8 @@ pub fn commit_route_plan(
         });
     }
 
-    // Save pre-apply undo snapshot of current tier_routes for plan.tool
-    let existing = db.list_tier_routes(Some(&plan.tool))?;
+    // Save pre-apply undo snapshot of current tier_routes for plan.tool (incl. alias tool rows).
+    let existing = merged_tier_routes(db, &plan.tool)?;
     let undo_plan = RoutePlan {
         plan_version: 1,
         tool: plan.tool.clone(),
@@ -1197,6 +1222,33 @@ mod tests {
         );
         // Same (client_model, provider_id) override is deduplicated
         assert_eq!(view2.override_count, 1);
+    }
+
+    #[test]
+    fn build_routing_matrix_view_merges_legacy_alias_tool_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("alias.db")).unwrap());
+        db.upsert_tier_route(
+            "claude-code",
+            Tier::Balanced,
+            "devops",
+            "from-alias-row",
+            Some(1),
+            None,
+            RouteSource::Manual,
+        )
+        .unwrap();
+
+        // Canonical tool id (`claude`) must still see rows stored under `claude-code`.
+        let view = build_routing_matrix_view(
+            &db,
+            "claude",
+            vec!["devops".into()],
+            Some(&HashSet::new()),
+        )
+        .unwrap();
+        assert_eq!(view.cells.len(), 1);
+        assert_eq!(view.cells[0].upstream_model, "from-alias-row");
     }
 
     #[test]
