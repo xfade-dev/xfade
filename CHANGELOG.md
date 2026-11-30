@@ -2,6 +2,11 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## v0.16.2 — Unreleased
+
+### Breaking
+- **cli/gui(route)**: `xfade route apply` (and GUI preset apply) now defaults to `PartialUpsert` regardless of `--provider` (previously `--provider *` implicitly triggered `ReplaceAllTool`, and a named provider implicitly triggered `ScopedReplace`). Pass `--replace` to replace only the preset's tiers for the target provider(s), or `--replace-all` to restore the previous full-tool replacement behavior.
+
 ## v0.16.1 — 2026-11-30
 
 ### Tier Routing v2 Hotfixes (P0-1 / P0-2 / P1-3)

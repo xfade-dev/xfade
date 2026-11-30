@@ -191,12 +191,14 @@ export const buildPresetPlan = (
   presetId: string,
   tool: string,
   providerId?: string,
+  replace = false,
   replaceAll = false
 ) =>
   invoke<RoutePlan>("build_preset_plan", {
     presetId,
     tool,
     providerId: providerId ?? null,
+    replace,
     replaceAll,
   });
 

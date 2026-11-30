@@ -38,7 +38,8 @@ pub struct RouteCandidate {
     pub upstream_model: String,
     pub effective_priority: i32,
     pub source: RouteSource,
-    pub circuit_open: bool,
+    #[serde(default)]
+    pub circuit_open: Option<bool>,
     pub in_catalog: bool,
 }
 
@@ -95,7 +96,7 @@ pub trait RouteResolver: Send + Sync {
 pub struct DbRouteResolver {
     db: Arc<Database>,
     tool_route_order: Vec<String>,
-    open_circuits: HashSet<String>,
+    open_circuits: Option<HashSet<String>>,
     context_hold: Mutex<HashMap<String, (String, String)>>,
 }
 
@@ -104,6 +105,14 @@ impl DbRouteResolver {
         db: Arc<Database>,
         tool_route_order: Vec<String>,
         open_circuits: HashSet<String>,
+    ) -> Self {
+        Self::new_with_runtime(db, tool_route_order, Some(open_circuits))
+    }
+
+    pub fn new_with_runtime(
+        db: Arc<Database>,
+        tool_route_order: Vec<String>,
+        open_circuits: Option<HashSet<String>>,
     ) -> Self {
         Self {
             db,
@@ -131,7 +140,8 @@ impl DbRouteResolver {
     fn sort_candidates(&self, candidates: &mut [RouteCandidate]) {
         candidates.sort_by(|a, b| {
             a.circuit_open
-                .cmp(&b.circuit_open)
+                .unwrap_or(false)
+                .cmp(&b.circuit_open.unwrap_or(false))
                 .then_with(|| a.effective_priority.cmp(&b.effective_priority))
                 .then_with(|| a.provider_id.cmp(&b.provider_id))
         });
@@ -206,7 +216,10 @@ impl RouteResolver for DbRouteResolver {
                 let eff = self.provider_order_priority(&r.provider_id, r.priority);
                 let in_cat = catalog.contains(&(r.provider_id.clone(), r.upstream_model.clone()));
                 candidates.push(RouteCandidate {
-                    circuit_open: self.open_circuits.contains(&r.provider_id),
+                    circuit_open: self
+                        .open_circuits
+                        .as_ref()
+                        .map(|s| s.contains(&r.provider_id)),
                     provider_id: r.provider_id,
                     upstream_model: r.upstream_model,
                     effective_priority: eff,
@@ -233,7 +246,10 @@ impl RouteResolver for DbRouteResolver {
                     let in_cat =
                         catalog.contains(&(r.provider_id.clone(), r.upstream_model.clone()));
                     candidates.push(RouteCandidate {
-                        circuit_open: self.open_circuits.contains(&r.provider_id),
+                        circuit_open: self
+                            .open_circuits
+                            .as_ref()
+                            .map(|s| s.contains(&r.provider_id)),
                         provider_id: r.provider_id,
                         upstream_model: r.upstream_model,
                         effective_priority: eff,
@@ -297,7 +313,10 @@ impl RouteResolver for DbRouteResolver {
                         let in_cat =
                             catalog.contains(&(r.provider_id.clone(), r.upstream_model.clone()));
                         candidates.push(RouteCandidate {
-                            circuit_open: self.open_circuits.contains(&r.provider_id),
+                            circuit_open: self
+                                .open_circuits
+                                .as_ref()
+                                .map(|s| s.contains(&r.provider_id)),
                             provider_id: r.provider_id,
                             upstream_model: r.upstream_model,
                             effective_priority: eff,
@@ -345,7 +364,7 @@ impl RouteResolver for DbRouteResolver {
                     if let Some(pos) = candidates.iter().position(|c| {
                         c.provider_id == held_pid
                             && c.upstream_model == held_model
-                            && !c.circuit_open
+                            && !c.circuit_open.unwrap_or(false)
                     }) {
                         let held = candidates.remove(pos);
                         candidates.insert(0, held);
@@ -358,7 +377,9 @@ impl RouteResolver for DbRouteResolver {
                 }
             }
             if !sticky_locked {
-                if let Some(first_healthy) = candidates.iter().find(|c| !c.circuit_open) {
+                if let Some(first_healthy) =
+                    candidates.iter().find(|c| !c.circuit_open.unwrap_or(false))
+                {
                     guard.insert(
                         sess.to_string(),
                         (

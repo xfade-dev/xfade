@@ -3,28 +3,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::model_alias::Tier;
 use crate::models::{Provider, ToolKind};
-
-/// Capability tier used for matching client aliases to discovered upstream models.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ModelTier {
-    Flagship,
-    Balanced,
-    Fast,
-    Aux,
-}
-
-impl ModelTier {
-    pub fn label(&self) -> &'static str {
-        match self {
-            Self::Flagship => "flagship",
-            Self::Balanced => "balanced",
-            Self::Fast => "fast",
-            Self::Aux => "aux",
-        }
-    }
-}
 
 /// How a template rule's upstream model was determined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,7 +29,7 @@ pub enum ApplyMode {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TemplateAliasRule {
     pub client_alias: String,
-    pub tier: ModelTier,
+    pub tier: Tier,
     #[serde(default)]
     pub preferred_patterns: Vec<String>,
     #[serde(default)]
@@ -74,7 +54,7 @@ pub struct ResolvedTemplateRule {
     pub client_alias: String,
     pub provider_id: String,
     pub upstream_model: String,
-    pub tier: ModelTier,
+    pub tier: Tier,
     pub match_source: MatchSource,
 }
 
@@ -87,7 +67,7 @@ fn fallbacks(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
 
 fn rule(
     client_alias: &str,
-    tier: ModelTier,
+    tier: Tier,
     preferred: &[&str],
     vendor_pairs: &[(&str, &str)],
 ) -> TemplateAliasRule {
@@ -106,8 +86,12 @@ fn rule(
 /// Built-in template IDs always come from the current binary so stale snapshots
 /// on disk never shadow upgraded built-in defaults.
 pub fn all_templates() -> Vec<ModelMapTemplate> {
-    let path = custom_templates_path();
-    all_templates_from_path(path.as_deref())
+    let paths = crate::paths::AppPaths::from_env();
+    let path = resolve_existing_templates_path(
+        &paths.model_map_templates_path(),
+        paths.legacy_platform_templates_path().as_deref(),
+    );
+    all_templates_from_path(Some(&path))
 }
 
 pub fn all_templates_from_path(custom_path: Option<&std::path::Path>) -> Vec<ModelMapTemplate> {
@@ -125,6 +109,12 @@ pub fn all_templates_from_path(custom_path: Option<&std::path::Path>) -> Vec<Mod
 pub fn find_template(id: &str) -> Option<ModelMapTemplate> {
     let needle = id.trim();
     all_templates().into_iter().find(|t| t.id == needle)
+}
+
+/// Look up a built-in template without reading any user config files on disk.
+pub fn find_builtin_template(id: &str) -> Option<ModelMapTemplate> {
+    let needle = id.trim();
+    builtin_templates().into_iter().find(|t| t.id == needle)
 }
 
 pub fn builtin_templates() -> Vec<ModelMapTemplate> {
@@ -149,7 +139,7 @@ pub fn builtin_templates() -> Vec<ModelMapTemplate> {
             rules: vec![
                 rule(
                     "opus",
-                    ModelTier::Flagship,
+                    Tier::Flagship,
                     &[
                         "claude-opus-5-5",
                         "claude-opus-5.5",
@@ -164,7 +154,7 @@ pub fn builtin_templates() -> Vec<ModelMapTemplate> {
                 ),
                 rule(
                     "sonnet",
-                    ModelTier::Balanced,
+                    Tier::Balanced,
                     &[
                         "claude-sonnet-5-5",
                         "claude-sonnet-5.5",
@@ -180,7 +170,7 @@ pub fn builtin_templates() -> Vec<ModelMapTemplate> {
                 ),
                 rule(
                     "haiku",
-                    ModelTier::Fast,
+                    Tier::Fast,
                     &[
                         "claude-haiku-5-5",
                         "claude-haiku-5.5",
@@ -206,7 +196,7 @@ pub fn builtin_templates() -> Vec<ModelMapTemplate> {
             rules: vec![
                 rule(
                     "o3",
-                    ModelTier::Flagship,
+                    Tier::Flagship,
                     &["gpt-6.2-astra", "o3-pro", "o3"],
                     &[
                         ("openai", "gpt-6.2-astra"),
@@ -215,7 +205,7 @@ pub fn builtin_templates() -> Vec<ModelMapTemplate> {
                 ),
                 rule(
                     "gpt-5",
-                    ModelTier::Balanced,
+                    Tier::Balanced,
                     &["gpt-6.2-sol", "gpt-6.1-terra", "gpt-5", "gpt-4.1", "gpt-4o"],
                     &[
                         ("openai", "gpt-6.2-sol"),
@@ -224,7 +214,7 @@ pub fn builtin_templates() -> Vec<ModelMapTemplate> {
                 ),
                 rule(
                     "gpt-5-mini",
-                    ModelTier::Fast,
+                    Tier::Fast,
                     &["gpt-6-luna", "gpt-5-mini", "gpt-4.1-mini", "gpt-4o-mini"],
                     &[
                         ("openai", "gpt-6-luna"),
@@ -233,7 +223,7 @@ pub fn builtin_templates() -> Vec<ModelMapTemplate> {
                 ),
                 rule(
                     "o4-mini",
-                    ModelTier::Fast,
+                    Tier::Fast,
                     &["gpt-6-luna", "o4-mini", "o3-mini"],
                     &[
                         ("openai", "gpt-6-luna"),
@@ -250,7 +240,7 @@ pub fn builtin_templates() -> Vec<ModelMapTemplate> {
             rules: vec![
                 rule(
                     "gemini-2.5-pro",
-                    ModelTier::Flagship,
+                    Tier::Flagship,
                     &["gemini-4-neon", "gemini-3", "gemini-2.5-pro", "gemini-pro"],
                     &[
                         ("gemini", "gemini-4-neon"),
@@ -259,7 +249,7 @@ pub fn builtin_templates() -> Vec<ModelMapTemplate> {
                 ),
                 rule(
                     "gemini-2.5-flash",
-                    ModelTier::Fast,
+                    Tier::Fast,
                     &[
                         "gemini-4-hydrogen",
                         "gemini-4-carbon",
@@ -274,7 +264,7 @@ pub fn builtin_templates() -> Vec<ModelMapTemplate> {
                 ),
                 rule(
                     "gemini-3.1-flash-lite-preview",
-                    ModelTier::Aux,
+                    Tier::Aux,
                     &[
                         "gemini-4-carbon",
                         "gemini-3.8-flash",
@@ -297,7 +287,7 @@ pub fn builtin_templates() -> Vec<ModelMapTemplate> {
             rules: vec![
                 rule(
                     "claude-opus-4",
-                    ModelTier::Fast,
+                    Tier::Fast,
                     &[
                         "claude-haiku-5.5",
                         "deepseek-v4.1-flash",
@@ -312,7 +302,7 @@ pub fn builtin_templates() -> Vec<ModelMapTemplate> {
                 ),
                 rule(
                     "opus",
-                    ModelTier::Fast,
+                    Tier::Fast,
                     &[
                         "claude-haiku-5.5",
                         "deepseek-v4.1-flash",
@@ -327,7 +317,7 @@ pub fn builtin_templates() -> Vec<ModelMapTemplate> {
                 ),
                 rule(
                     "claude-sonnet-4",
-                    ModelTier::Fast,
+                    Tier::Fast,
                     &[
                         "claude-haiku-5.5",
                         "deepseek-v4.1-flash",
@@ -342,7 +332,7 @@ pub fn builtin_templates() -> Vec<ModelMapTemplate> {
                 ),
                 rule(
                     "sonnet",
-                    ModelTier::Fast,
+                    Tier::Fast,
                     &[
                         "claude-haiku-5.5",
                         "deepseek-v4.1-flash",
@@ -357,7 +347,7 @@ pub fn builtin_templates() -> Vec<ModelMapTemplate> {
                 ),
                 rule(
                     "claude-haiku-4-5",
-                    ModelTier::Fast,
+                    Tier::Fast,
                     &[
                         "claude-haiku-5.5",
                         "deepseek-v4.1-flash",
@@ -372,7 +362,7 @@ pub fn builtin_templates() -> Vec<ModelMapTemplate> {
                 ),
                 rule(
                     "haiku",
-                    ModelTier::Fast,
+                    Tier::Fast,
                     &[
                         "claude-haiku-5.5",
                         "deepseek-v4.1-flash",
@@ -387,7 +377,7 @@ pub fn builtin_templates() -> Vec<ModelMapTemplate> {
                 ),
                 rule(
                     "gpt-5",
-                    ModelTier::Fast,
+                    Tier::Fast,
                     &[
                         "gpt-6-luna",
                         "deepseek-v4.1-flash",
@@ -404,11 +394,30 @@ pub fn builtin_templates() -> Vec<ModelMapTemplate> {
 }
 
 fn custom_templates_path() -> Option<PathBuf> {
-    let base = std::env::var_os("XFADE_CONFIG_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(dirs::config_dir)?;
-    Some(base.join("xfade").join("model_map_templates.json"))
+    Some(crate::paths::AppPaths::from_env().model_map_templates_path())
+}
+
+fn resolve_existing_templates_path(
+    primary: &std::path::Path,
+    legacy: Option<&std::path::Path>,
+) -> PathBuf {
+    if primary.exists() {
+        return primary.to_path_buf();
+    }
+    if let Some(legacy_path) = legacy {
+        if legacy_path.exists() {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                eprintln!(
+                    "[xfade] warning: loading custom model_map_templates.json from legacy path {}; new writes go to {}",
+                    legacy_path.display(),
+                    primary.display()
+                );
+            });
+            return legacy_path.to_path_buf();
+        }
+    }
+    primary.to_path_buf()
 }
 
 fn load_custom_templates_from(path: &std::path::Path) -> Option<Vec<ModelMapTemplate>> {
@@ -518,15 +527,6 @@ fn is_better_candidate(
     new_cand.len() < cur_cand.len()
 }
 
-fn model_tier_to_alias_tier(tier: ModelTier) -> crate::model_alias::Tier {
-    match tier {
-        ModelTier::Flagship => crate::model_alias::Tier::Flagship,
-        ModelTier::Balanced => crate::model_alias::Tier::Balanced,
-        ModelTier::Fast => crate::model_alias::Tier::Fast,
-        ModelTier::Aux => crate::model_alias::Tier::Aux,
-    }
-}
-
 fn model_vendor(model: &str) -> Option<&'static str> {
     let bare = model
         .trim()
@@ -577,8 +577,7 @@ fn is_vendor_allowed(cand: &str, expected_vendor: Option<&str>) -> bool {
     }
 }
 
-fn is_cross_tier_downgrade(cand: &str, expected: ModelTier) -> bool {
-    let expected_tier = model_tier_to_alias_tier(expected);
+fn is_cross_tier_downgrade(cand: &str, expected_tier: Tier) -> bool {
     crate::model_alias::normalize_model("*", cand)
         .inferred_tier
         .is_some_and(|cand_tier| cand_tier > expected_tier)
@@ -587,7 +586,7 @@ fn is_cross_tier_downgrade(cand: &str, expected: ModelTier) -> bool {
 fn match_preferred_in_catalog(
     patterns: &[String],
     catalog: &[String],
-    expected_tier: ModelTier,
+    expected_tier: Tier,
     allow_downgrade: bool,
     expected_vendor: Option<&str>,
 ) -> Option<String> {
@@ -633,7 +632,7 @@ fn match_preferred_in_catalog(
 }
 
 fn match_tier_in_catalog(
-    tier: ModelTier,
+    tier: Tier,
     catalog: &[String],
     allow_downgrade: bool,
     expected_vendor: Option<&str>,
@@ -652,7 +651,7 @@ fn match_tier_in_catalog(
             || c.contains("carbon")
     };
     let keywords: &[&str] = match tier {
-        ModelTier::Flagship => &[
+        Tier::Flagship => &[
             "opus",
             "astra",
             "neon",
@@ -668,7 +667,7 @@ fn match_tier_in_catalog(
             "max",
             "thinking",
         ],
-        ModelTier::Balanced => &[
+        Tier::Balanced => &[
             "sonnet",
             "sol",
             "terra",
@@ -687,7 +686,7 @@ fn match_tier_in_catalog(
             "5.3",
             "4.5",
         ],
-        ModelTier::Fast | ModelTier::Aux => &[
+        Tier::Fast | Tier::Aux => &[
             "haiku",
             "luna",
             "carbon",
@@ -718,11 +717,11 @@ fn match_tier_in_catalog(
             if !c.contains(kw) {
                 continue;
             }
-            if matches!(tier, ModelTier::Flagship) && is_light(&c) {
+            if matches!(tier, Tier::Flagship) && is_light(&c) {
                 continue;
             }
             // For Balanced, prefer non-light models over light models when both match
-            let penalty = if matches!(tier, ModelTier::Balanced) && is_light(&c) {
+            let penalty = if matches!(tier, Tier::Balanced) && is_light(&c) {
                 keywords.len()
             } else {
                 0
@@ -836,16 +835,23 @@ pub fn model_map_templates_path() -> Option<PathBuf> {
     custom_templates_path()
 }
 
-/// Remove the synced/custom `~/.config/xfade/model_map_templates.json` file if it exists.
+/// Remove the synced/custom `~/.config/xfade/model_map_templates.json` file (and any
+/// legacy platform-path copy) if it exists.
 pub fn reset_custom_templates() -> crate::error::Result<bool> {
-    let Some(path) = custom_templates_path() else {
-        return Ok(false);
-    };
-    if !path.exists() {
-        return Ok(false);
+    let paths = crate::paths::AppPaths::from_env();
+    let mut removed = false;
+    let primary = paths.model_map_templates_path();
+    if primary.exists() {
+        std::fs::remove_file(&primary)?;
+        removed = true;
     }
-    std::fs::remove_file(&path)?;
-    Ok(true)
+    if let Some(legacy) = paths.legacy_platform_templates_path() {
+        if legacy.exists() {
+            std::fs::remove_file(&legacy)?;
+            removed = true;
+        }
+    }
+    Ok(removed)
 }
 
 fn save_custom_templates(templates: &[ModelMapTemplate]) -> crate::error::Result<PathBuf> {
@@ -914,7 +920,7 @@ fn is_variant_suffix(id: &str) -> bool {
 
 fn pick_best_vendor_model<'a>(
     entries: &[&'a OpenRouterCatalogEntry],
-    tier: ModelTier,
+    tier: Tier,
 ) -> Option<&'a OpenRouterCatalogEntry> {
     if entries.is_empty() {
         return None;
@@ -930,7 +936,7 @@ fn pick_best_vendor_model<'a>(
 
     // Fallback when no tier keyword matches: sort by price direction + created + version
     match tier {
-        ModelTier::Flagship => entries.iter().copied().max_by(|a, b| {
+        Tier::Flagship => entries.iter().copied().max_by(|a, b| {
             a.created
                 .cmp(&b.created)
                 .then_with(|| extract_version_key(&a.bare_id).cmp(&extract_version_key(&b.bare_id)))
@@ -940,12 +946,12 @@ fn pick_best_vendor_model<'a>(
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
         }),
-        ModelTier::Balanced => entries.iter().copied().max_by(|a, b| {
+        Tier::Balanced => entries.iter().copied().max_by(|a, b| {
             a.created
                 .cmp(&b.created)
                 .then_with(|| extract_version_key(&a.bare_id).cmp(&extract_version_key(&b.bare_id)))
         }),
-        ModelTier::Fast | ModelTier::Aux => entries.iter().copied().min_by(|a, b| {
+        Tier::Fast | Tier::Aux => entries.iter().copied().min_by(|a, b| {
             a.prompt_price
                 .partial_cmp(&b.prompt_price)
                 .unwrap_or(std::cmp::Ordering::Equal)
@@ -1019,12 +1025,7 @@ pub fn derive_templates_from_openrouter_bytes(
         "qwen",
         "minimax",
     ];
-    let tiers = [
-        ModelTier::Flagship,
-        ModelTier::Balanced,
-        ModelTier::Fast,
-        ModelTier::Aux,
-    ];
+    let tiers = [Tier::Flagship, Tier::Balanced, Tier::Fast, Tier::Aux];
 
     let mut best_map: BTreeMap<(&'static str, &'static str), &OpenRouterCatalogEntry> =
         BTreeMap::new();
@@ -1032,7 +1033,7 @@ pub fn derive_templates_from_openrouter_bytes(
         if let Some(list) = by_vendor.get(vendor) {
             for tier in tiers {
                 if let Some(best) = pick_best_vendor_model(list, tier) {
-                    best_map.insert((vendor, tier.label()), best);
+                    best_map.insert((vendor, tier.as_str()), best);
                 }
             }
         }
@@ -1042,7 +1043,7 @@ pub fn derive_templates_from_openrouter_bytes(
     for tpl in &mut templates {
         let primary_vendor = template_primary_vendor(&tpl.id).unwrap_or("anthropic");
         for rule in &mut tpl.rules {
-            let tier_label = rule.tier.label();
+            let tier_label = rule.tier.as_str();
             for vendor in vendors {
                 if let Some(best) = best_map.get(&(vendor, tier_label)) {
                     rule.vendor_fallbacks
@@ -1162,7 +1163,7 @@ mod tests {
 
     #[test]
     fn resolve_template_prefers_probe_exact_over_tier_and_fallback() {
-        let tpl = find_template("claude-code-standard").unwrap();
+        let tpl = find_builtin_template("claude-code-standard").unwrap();
         let catalog = vec![
             "anthropic/claude-opus-4".to_string(),
             "anthropic/claude-sonnet-4".to_string(),
@@ -1185,7 +1186,7 @@ mod tests {
 
     #[test]
     fn resolve_template_uses_probe_tier_for_heterogeneous_catalog() {
-        let saver = find_template("cost-saver").unwrap();
+        let saver = find_builtin_template("cost-saver").unwrap();
         let catalog = vec![
             "deepseek-turbo".to_string(),
             "deepseek-reasoner".to_string(),
@@ -1200,7 +1201,7 @@ mod tests {
         assert_eq!(sonnet.match_source, MatchSource::ProbeTier);
 
         // `claude-code-standard` is vendor-locked to anthropic and must not resolve to deepseek.
-        let std_tpl = find_template("claude-code-standard").unwrap();
+        let std_tpl = find_builtin_template("claude-code-standard").unwrap();
         let std_resolved = resolve_template_for_provider(
             &std_tpl,
             "ds",
@@ -1214,7 +1215,7 @@ mod tests {
 
     #[test]
     fn resolve_template_falls_back_when_catalog_empty() {
-        let std_tpl = find_template("claude-code-standard").unwrap();
+        let std_tpl = find_builtin_template("claude-code-standard").unwrap();
         let ant_resolved = resolve_template_for_provider(
             &std_tpl,
             "anthropic",
@@ -1228,7 +1229,7 @@ mod tests {
         assert_eq!(haiku.upstream_model, "claude-haiku-5-5");
         assert_eq!(haiku.match_source, MatchSource::Fallback);
 
-        let saver = find_template("cost-saver").unwrap();
+        let saver = find_builtin_template("cost-saver").unwrap();
         let glm_resolved = resolve_template_for_provider(
             &saver,
             "glm",
@@ -1254,15 +1255,15 @@ mod tests {
             "claude-haiku-5.5".to_string(),
         ];
         assert_eq!(
-            match_tier_in_catalog(ModelTier::Flagship, &catalog, false, None).as_deref(),
+            match_tier_in_catalog(Tier::Flagship, &catalog, false, None).as_deref(),
             Some("claude-opus-5.5")
         );
         assert_eq!(
-            match_tier_in_catalog(ModelTier::Balanced, &catalog, false, None).as_deref(),
+            match_tier_in_catalog(Tier::Balanced, &catalog, false, None).as_deref(),
             Some("claude-sonnet-5.5")
         );
         assert_eq!(
-            match_tier_in_catalog(ModelTier::Fast, &catalog, false, None).as_deref(),
+            match_tier_in_catalog(Tier::Fast, &catalog, false, None).as_deref(),
             Some("claude-haiku-5.5")
         );
     }
@@ -1276,8 +1277,7 @@ mod tests {
             "claude-sonnet-5.5".to_string(),
         ];
         assert_eq!(
-            match_preferred_in_catalog(&patterns, &catalog, ModelTier::Balanced, false, None)
-                .as_deref(),
+            match_preferred_in_catalog(&patterns, &catalog, Tier::Balanced, false, None).as_deref(),
             Some("claude-sonnet-5.5")
         );
     }
@@ -1376,7 +1376,7 @@ mod tests {
             Some("minimax")
         );
 
-        let tpl = find_template("cost-saver").unwrap();
+        let tpl = find_builtin_template("cost-saver").unwrap();
         let qwen_res = resolve_template_for_provider(
             &tpl,
             "qwen",
@@ -1470,7 +1470,7 @@ mod tests {
             .iter()
             .find(|r| r.client_alias == "gemini-2.5-flash")
             .unwrap();
-        assert_eq!(flash_rule.tier, ModelTier::Fast);
+        assert_eq!(flash_rule.tier, Tier::Fast);
 
         // Catalog only contains a Fast model (`gemini-3.8-flash`): Flagship (`gemini-2.5-pro`)
         // must NOT downgrade to `gemini-3.8-flash`, falling back to vendor or Unmatched instead.
@@ -1599,5 +1599,40 @@ mod tests {
         assert!(resolved
             .iter()
             .any(|r| r.upstream_model == "claude-haiku-5-5"));
+    }
+
+    #[test]
+    fn resolve_existing_templates_path_prefers_primary_and_falls_back_to_legacy() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("primary/model_map_templates.json");
+        let legacy = dir.path().join("legacy/model_map_templates.json");
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, "[]").unwrap();
+
+        assert_eq!(
+            resolve_existing_templates_path(&primary, Some(&legacy)),
+            legacy
+        );
+
+        std::fs::create_dir_all(primary.parent().unwrap()).unwrap();
+        std::fs::write(&primary, "[]").unwrap();
+        assert_eq!(
+            resolve_existing_templates_path(&primary, Some(&legacy)),
+            primary
+        );
+    }
+
+    #[test]
+    fn builtin_templates_serialize_tier_matching_gui_union() {
+        for tpl in builtin_templates() {
+            let json = serde_json::to_value(&tpl).unwrap();
+            for rule in json["rules"].as_array().unwrap() {
+                let tier = rule["tier"].as_str().unwrap();
+                assert!(
+                    matches!(tier, "flagship" | "balanced" | "fast" | "aux"),
+                    "unexpected serialized tier: {tier}"
+                );
+            }
+        }
     }
 }

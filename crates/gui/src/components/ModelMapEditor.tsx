@@ -88,6 +88,8 @@ export default function ModelMapEditor() {
   const [templates, setTemplates] = useState<ModelMapTemplateDto[]>([]);
   const [presetId, setPresetId] = useState("claude-code-standard");
   const [presetProvider, setPresetProvider] = useState("*");
+  const [presetReplace, setPresetReplace] = useState(false);
+  const [presetReplaceAll, setPresetReplaceAll] = useState(false);
   const [strategy, setStrategy] = useState<SuggestStrategy>("cost_first");
   const [activePlan, setActivePlan] = useState<RoutePlan | null>(null);
   const [planPreview, setPlanPreview] = useState<PlanPreview | null>(null);
@@ -175,7 +177,13 @@ export default function ModelMapEditor() {
       const nextId = list.some((t) => t.id === presetId) ? presetId : list[0]?.id ?? "";
       setPresetId(nextId);
       if (nextId) {
-        const plan = await buildPresetPlan(nextId, tool, presetProvider);
+        const plan = await buildPresetPlan(
+          nextId,
+          tool,
+          presetProvider,
+          presetReplace,
+          presetReplaceAll
+        );
         const prev = await previewRoutePlan(plan, forceManual);
         setActivePlan(plan);
         setPlanPreview(prev);
@@ -392,11 +400,19 @@ export default function ModelMapEditor() {
                                 className="w-2 h-2 rounded-full bg-amber-400 inline-block"
                               />
                             )}
-                            {cell.circuit_open && (
+                            {cell.circuit_open === true && (
                               <span
                                 title="Circuit open"
                                 className="w-2 h-2 rounded-full bg-red-500 inline-block"
                               />
+                            )}
+                            {cell.circuit_open === null && (
+                              <span
+                                title="Daemon circuit state unknown"
+                                className="text-[10px] text-gray-400"
+                              >
+                                ?
+                              </span>
                             )}
                           </div>
                         ) : (
@@ -640,42 +656,100 @@ export default function ModelMapEditor() {
             </div>
 
             {planMode === "preset" ? (
-              <div className="grid grid-cols-2 gap-2 mb-3">
-                <select
-                  className="border rounded px-2 py-1.5 text-xs"
-                  value={presetId}
-                  onChange={async (e) => {
-                    const next = e.target.value;
-                    setPresetId(next);
-                    const plan = await buildPresetPlan(next, tool, presetProvider);
-                    setActivePlan(plan);
-                    setPlanPreview(await previewRoutePlan(plan, forceManual));
-                  }}
-                >
-                  {templates.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.name}
-                    </option>
-                  ))}
-                </select>
-                <select
-                  className="border rounded px-2 py-1.5 text-xs font-mono"
-                  value={presetProvider}
-                  onChange={async (e) => {
-                    const next = e.target.value;
-                    setPresetProvider(next);
-                    const plan = await buildPresetPlan(presetId, tool, next);
-                    setActivePlan(plan);
-                    setPlanPreview(await previewRoutePlan(plan, forceManual));
-                  }}
-                >
-                  <option value="*">* (all providers)</option>
-                  {providers.map((p) => (
-                    <option key={p} value={p}>
-                      {p}
-                    </option>
-                  ))}
-                </select>
+              <div className="space-y-2 mb-3">
+                <div className="grid grid-cols-2 gap-2">
+                  <select
+                    className="border rounded px-2 py-1.5 text-xs"
+                    value={presetId}
+                    onChange={async (e) => {
+                      const next = e.target.value;
+                      setPresetId(next);
+                      const plan = await buildPresetPlan(
+                        next,
+                        tool,
+                        presetProvider,
+                        presetReplace,
+                        presetReplaceAll
+                      );
+                      setActivePlan(plan);
+                      setPlanPreview(await previewRoutePlan(plan, forceManual));
+                    }}
+                  >
+                    {templates.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.name}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    className="border rounded px-2 py-1.5 text-xs font-mono"
+                    value={presetProvider}
+                    onChange={async (e) => {
+                      const next = e.target.value;
+                      setPresetProvider(next);
+                      const plan = await buildPresetPlan(
+                        presetId,
+                        tool,
+                        next,
+                        presetReplace,
+                        presetReplaceAll
+                      );
+                      setActivePlan(plan);
+                      setPlanPreview(await previewRoutePlan(plan, forceManual));
+                    }}
+                  >
+                    <option value="*">* (all providers)</option>
+                    {providers.map((p) => (
+                      <option key={p} value={p}>
+                        {p}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="flex items-center gap-4 text-xs text-gray-600">
+                  <label className="flex items-center gap-1 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={presetReplace}
+                      onChange={async (e) => {
+                        const checked = e.target.checked;
+                        setPresetReplace(checked);
+                        if (checked) setPresetReplaceAll(false);
+                        const plan = await buildPresetPlan(
+                          presetId,
+                          tool,
+                          presetProvider,
+                          checked,
+                          false
+                        );
+                        setActivePlan(plan);
+                        setPlanPreview(await previewRoutePlan(plan, forceManual));
+                      }}
+                    />
+                    Replace matching tiers
+                  </label>
+                  <label className="flex items-center gap-1 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={presetReplaceAll}
+                      onChange={async (e) => {
+                        const checked = e.target.checked;
+                        setPresetReplaceAll(checked);
+                        if (checked) setPresetReplace(false);
+                        const plan = await buildPresetPlan(
+                          presetId,
+                          tool,
+                          presetProvider,
+                          false,
+                          checked
+                        );
+                        setActivePlan(plan);
+                        setPlanPreview(await previewRoutePlan(plan, forceManual));
+                      }}
+                    />
+                    Replace all tool routes
+                  </label>
+                </div>
               </div>
             ) : (
               <div className="mb-3">

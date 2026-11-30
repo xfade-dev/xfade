@@ -330,7 +330,15 @@ fn log_request(
         error,
         None,
         None,
+        None,
     );
+}
+
+#[derive(Clone, Default)]
+struct RouteLogMeta {
+    route_match_status: Option<&'static str>,
+    matched_tier: Option<String>,
+    match_layer: Option<String>,
 }
 
 fn log_request_full(
@@ -346,6 +354,7 @@ fn log_request_full(
     error: Option<String>,
     explicit_domain: Option<&str>,
     failover_path: Option<&str>,
+    log_meta: Option<&RouteLogMeta>,
 ) {
     let cost_usd_micros = crate::proxy::pricing::estimate_cost_with_db(
         Some(svc.core.db()),
@@ -370,7 +379,11 @@ fn log_request_full(
         error: error.clone(),
         session_id: session_id.map(|s| s.to_string()),
         cost_usd_micros,
-        ..Default::default()
+        route_match_status: log_meta
+            .and_then(|m| m.route_match_status)
+            .map(str::to_string),
+        matched_tier: log_meta.and_then(|m| m.matched_tier.clone()),
+        match_layer: log_meta.and_then(|m| m.match_layer.clone()),
     });
     crate::sessions::record_outcome(
         svc.core.db(),
@@ -874,6 +887,7 @@ fn handle_success_streaming_committed<S>(
     req_model: String,
     failover_path: Option<&str>,
     req_id: String,
+    log_meta: &RouteLogMeta,
 ) -> Response
 where
     S: futures::Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
@@ -1005,6 +1019,7 @@ where
         failover_path_owned,
         interrupted_flag,
         cb,
+        log_meta.clone(),
     );
 
     let mut resp_builder = Response::builder().status(status);
@@ -1046,6 +1061,7 @@ async fn handle_success_non_streaming(
     outbound_proto: ProviderProtocol,
     req_model: String,
     failover_path: Option<&str>,
+    log_meta: &RouteLogMeta,
 ) -> Response {
     let duration_ms = start.elapsed().as_millis() as i64;
 
@@ -1135,6 +1151,7 @@ async fn handle_success_non_streaming(
         None,
         None,
         failover_path,
+        Some(log_meta),
     );
     let mut builder = Response::builder()
         .status(status)
@@ -1281,6 +1298,7 @@ fn build_unavailable_503_response(
     client_tool: Option<ToolKind>,
     cb_keys: &[String],
     start: Instant,
+    log_meta: Option<&RouteLogMeta>,
 ) -> Response {
     let all_circuit_blocked = !cb_keys.is_empty()
         && cb_keys.iter().all(|k| {
@@ -1342,7 +1360,11 @@ fn build_unavailable_503_response(
         error: Some(reason.to_string()),
         session_id: session_id.map(|s| s.to_string()),
         cost_usd_micros: 0,
-        ..Default::default()
+        route_match_status: log_meta
+            .and_then(|m| m.route_match_status)
+            .map(str::to_string),
+        matched_tier: log_meta.and_then(|m| m.matched_tier.clone()),
+        match_layer: log_meta.and_then(|m| m.match_layer.clone()),
     });
     let mut builder = Response::builder()
         .status(StatusCode::SERVICE_UNAVAILABLE)
@@ -1434,6 +1456,7 @@ async fn failover_loop(
     start: Instant,
     failover_4xx: bool,
     client_tool: Option<ToolKind>,
+    log_meta: &RouteLogMeta,
 ) -> Response {
     let inbound_proto = endpoint_to_inbound_protocol(endpoint);
     let mut last_err: Option<(StatusCode, String, Option<axum::http::HeaderValue>)> = None;
@@ -1506,6 +1529,7 @@ async fn failover_loop(
                     Some(err_msg.clone()),
                     Some(&target_domain),
                     None,
+                    Some(log_meta),
                 );
                 probe_guard.disarm();
                 svc.record_failure(&cb_key);
@@ -2001,6 +2025,7 @@ async fn failover_loop(
                         provider.protocol,
                         req_model.to_string(),
                         failover_path_json.as_deref(),
+                        log_meta,
                     )
                     .await;
                 } else {
@@ -2090,6 +2115,7 @@ async fn failover_loop(
                         req_model.to_string(),
                         failover_path_json.as_deref(),
                         req_id,
+                        log_meta,
                     );
                 }
             }
@@ -2190,6 +2216,7 @@ async fn failover_loop(
                 client_tool,
                 &cb_keys,
                 start,
+                Some(log_meta),
             )
         }
     }
@@ -2270,6 +2297,7 @@ async fn forward_with_failover(
             client_tool,
             &cb_keys,
             start,
+            None,
         );
     }
 
@@ -2307,6 +2335,41 @@ async fn forward_with_failover(
             })
     });
 
+    let legacy_mappings = if v2_resolved.is_some() {
+        None
+    } else {
+        model
+            .as_deref()
+            .and_then(|sel| crate::model_alias::resolve_client_mappings(svc.core.db(), sel))
+    };
+    let log_meta = if model.is_none() {
+        RouteLogMeta {
+            route_match_status: Some("none"),
+            matched_tier: None,
+            match_layer: None,
+        }
+    } else if let Some(ref resolved) = v2_resolved {
+        RouteLogMeta {
+            route_match_status: Some("matched"),
+            matched_tier: resolved
+                .normalized
+                .inferred_tier
+                .map(|t| t.as_str().to_string()),
+            match_layer: Some(resolved.matched_layer.label().to_string()),
+        }
+    } else if legacy_mappings.is_some() {
+        RouteLogMeta {
+            route_match_status: Some("legacy"),
+            matched_tier: None,
+            match_layer: None,
+        }
+    } else {
+        RouteLogMeta {
+            route_match_status: Some("unmatched"),
+            matched_tier: None,
+            match_layer: None,
+        }
+    };
     let client_mappings = if let Some(ref resolved) = v2_resolved {
         let mut map = crate::store::db::ProviderModelMap::new();
         for c in &resolved.candidates {
@@ -2314,9 +2377,7 @@ async fn forward_with_failover(
         }
         Some(map)
     } else {
-        model
-            .as_deref()
-            .and_then(|sel| crate::model_alias::resolve_client_mappings(svc.core.db(), sel))
+        legacy_mappings
     };
     for entry in &mut plan.entries {
         entry.model_override = crate::router::decision::resolve_effective_model(
@@ -2363,6 +2424,7 @@ async fn forward_with_failover(
         start,
         failover_4xx,
         client_tool,
+        &log_meta,
     )
     .await
 }
@@ -2498,6 +2560,7 @@ fn make_tapped_streaming_body_with_flag<S>(
     failover_path: Option<String>,
     interrupted_flag: Arc<std::sync::atomic::AtomicBool>,
     circuit_breaker: Arc<super::CircuitBreaker>,
+    log_meta: RouteLogMeta,
 ) -> Body
 where
     S: futures::Stream<Item = std::io::Result<Bytes>> + Send + 'static,
@@ -2521,6 +2584,7 @@ where
         failover_path,
         interrupted_flag,
         circuit_breaker,
+        log_meta,
     })
 }
 
@@ -2547,6 +2611,7 @@ struct TailLogStream {
     failover_path: Option<String>,
     interrupted_flag: Arc<std::sync::atomic::AtomicBool>,
     circuit_breaker: Arc<super::CircuitBreaker>,
+    log_meta: RouteLogMeta,
 }
 
 impl TailLogStream {
@@ -2579,7 +2644,9 @@ impl TailLogStream {
             error,
             session_id: self.session_id.clone(),
             cost_usd_micros,
-            ..Default::default()
+            route_match_status: self.log_meta.route_match_status.map(str::to_string),
+            matched_tier: self.log_meta.matched_tier.clone(),
+            match_layer: self.log_meta.match_layer.clone(),
         });
         crate::sessions::record_outcome(
             &self.db,
@@ -3295,6 +3362,7 @@ data: [DONE]\n\n";
             Instant::now(),
             false,
             Some(ToolKind::ClaudeCode),
+            &RouteLogMeta::default(),
         )
         .await;
 
@@ -3379,6 +3447,7 @@ data: [DONE]\n\n";
             Instant::now(),
             false,
             Some(ToolKind::ClaudeCode),
+            &RouteLogMeta::default(),
         )
         .await;
 

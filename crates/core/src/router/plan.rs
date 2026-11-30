@@ -6,7 +6,7 @@ use time::OffsetDateTime;
 
 use crate::error::{CoreError, Result};
 use crate::model_alias::{normalize_model, RouteSource, Tier};
-use crate::model_map_templates::{find_template, resolve_template_with_provider, ModelTier};
+use crate::model_map_templates::{find_template, resolve_template_with_provider};
 use crate::models::Provider;
 use crate::proxy::pricing::find_model_price;
 use crate::router::resolver::{DbRouteResolver, RedundantOverride, RouteResolver};
@@ -21,6 +21,39 @@ pub enum ApplyScope {
         providers: Vec<String>,
     },
     ReplaceAllTool,
+}
+
+impl ApplyScope {
+    /// Derive an [`ApplyScope`] uniformly from `--replace` / `--replace-all` flags
+    /// and the target provider / preset tiers.
+    pub fn from_flags(
+        replace: bool,
+        replace_all: bool,
+        provider: &str,
+        preset_tiers: &[Tier],
+    ) -> Result<Self> {
+        if replace && replace_all {
+            return Err(CoreError::ConfigParse {
+                path: "scope".into(),
+                msg: "--replace and --replace-all are mutually exclusive".into(),
+            });
+        }
+        if replace_all {
+            Ok(Self::ReplaceAllTool)
+        } else if replace {
+            let providers = if provider.trim().is_empty() || provider == "*" {
+                Vec::new()
+            } else {
+                vec![provider.to_string()]
+            };
+            Ok(Self::ScopedReplace {
+                tiers: preset_tiers.to_vec(),
+                providers,
+            })
+        } else {
+            Ok(Self::PartialUpsert)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -215,7 +248,8 @@ pub struct MatrixCellView {
     pub priority: Option<i32>,
     pub source: RouteSource,
     pub in_catalog: bool,
-    pub circuit_open: bool,
+    #[serde(default)]
+    pub circuit_open: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -230,15 +264,6 @@ pub struct RoutingMatrixView {
     pub latest_undo_snapshot_id: Option<String>,
 }
 
-fn map_model_tier(t: ModelTier) -> Tier {
-    match t {
-        ModelTier::Flagship => Tier::Flagship,
-        ModelTier::Balanced => Tier::Balanced,
-        ModelTier::Fast => Tier::Fast,
-        ModelTier::Aux => Tier::Aux,
-    }
-}
-
 fn is_local_provider(p: &Provider) -> bool {
     let url = p.base_url.as_deref().unwrap_or("").to_ascii_lowercase();
     url.contains("127.0.0.1") || url.contains("localhost") || url.contains(":11434")
@@ -248,7 +273,7 @@ pub fn build_routing_matrix_view(
     db: &Arc<Database>,
     tool: &str,
     provider_order: Vec<String>,
-    open_circuits: &HashSet<String>,
+    open_circuits: Option<&HashSet<String>>,
 ) -> Result<RoutingMatrixView> {
     let catalog_set: HashSet<(String, String)> = db
         .list_provider_catalog(None)?
@@ -281,7 +306,7 @@ pub fn build_routing_matrix_view(
         .map(|r| MatrixCellView {
             tier: r.tier,
             in_catalog: catalog_set.contains(&(r.provider_id.clone(), r.upstream_model.clone())),
-            circuit_open: open_circuits.contains(&r.provider_id),
+            circuit_open: open_circuits.map(|s| s.contains(&r.provider_id)),
             provider_id: r.provider_id,
             upstream_model: r.upstream_model,
             priority: r.priority,
@@ -299,7 +324,11 @@ pub fn build_routing_matrix_view(
         override_keys.insert((ov.client_model, ov.provider_id));
     }
     let override_count = override_keys.len();
-    let resolver = DbRouteResolver::new(db.clone(), provider_order.clone(), open_circuits.clone());
+    let resolver = DbRouteResolver::new_with_runtime(
+        db.clone(),
+        provider_order.clone(),
+        open_circuits.cloned(),
+    );
     let redundant_overrides = resolver.detect_redundant_overrides(tool)?;
     let recent_unmatched = db.list_recent_unmatched_models(7)?;
     let catalog_fetched_at = db.latest_catalog_fetched_at()?;
@@ -326,13 +355,27 @@ pub fn build_preset_plan(
     providers: &[Provider],
     preset_id: &str,
     tool: &str,
-    scope: ApplyScope,
+    replace: bool,
+    replace_all: bool,
     target_provider: Option<&str>,
 ) -> Result<RoutePlan> {
     let tpl = find_template(preset_id).ok_or_else(|| CoreError::ConfigParse {
         path: "preset".into(),
         msg: format!("unknown preset '{preset_id}'"),
     })?;
+    let mut preset_tiers = Vec::new();
+    for r in &tpl.rules {
+        let t = r.tier;
+        if !preset_tiers.contains(&t) {
+            preset_tiers.push(t);
+        }
+    }
+    let scope = ApplyScope::from_flags(
+        replace,
+        replace_all,
+        target_provider.unwrap_or("*"),
+        &preset_tiers,
+    )?;
 
     let target_providers: Vec<&Provider> = match target_provider {
         Some(pid) if pid != "*" => providers.iter().filter(|p| p.id == pid).collect(),
@@ -350,7 +393,7 @@ pub fn build_preset_plan(
                 if r.upstream_model.trim().is_empty() {
                     continue;
                 }
-                let tier = map_model_tier(r.tier);
+                let tier = r.tier;
                 if seen.insert((tier, pid.to_string())) {
                     rationale.push(PlanRationale {
                         target: format!("{}/{}", tier.as_str(), pid),
@@ -453,11 +496,11 @@ pub fn suggest_route_plan(
                 }
                 SuggestStrategy::LocalFastCloudFlagship => {
                     if tier == Tier::Fast && local {
-                        candidates.sort_by(|a, b| a.1.cmp(&b.1));
+                        candidates.sort_by_key(|a| a.1);
                     } else if tier == Tier::Flagship && !local {
-                        candidates.sort_by(|a, b| b.1.cmp(&a.1));
+                        candidates.sort_by_key(|a| std::cmp::Reverse(a.1));
                     } else {
-                        candidates.sort_by(|a, b| a.1.cmp(&b.1));
+                        candidates.sort_by_key(|a| a.1);
                     }
                 }
             }
@@ -986,10 +1029,8 @@ mod tests {
             &providers,
             "claude-code-standard",
             "claude-code",
-            ApplyScope::ScopedReplace {
-                tiers: vec![],
-                providers: vec!["devops".into()],
-            },
+            true,
+            false,
             Some("devops"),
         )
         .unwrap();
@@ -1096,9 +1137,13 @@ mod tests {
         )
         .unwrap();
 
-        let view =
-            build_routing_matrix_view(&db, "claude-code", vec!["devops".into()], &HashSet::new())
-                .unwrap();
+        let view = build_routing_matrix_view(
+            &db,
+            "claude-code",
+            vec!["devops".into()],
+            Some(&HashSet::new()),
+        )
+        .unwrap();
         assert_eq!(view.cells.len(), 2);
         assert_eq!(view.override_count, 1);
 
@@ -1124,9 +1169,13 @@ mod tests {
         )
         .unwrap();
 
-        let view2 =
-            build_routing_matrix_view(&db, "claude-code", vec!["devops".into()], &HashSet::new())
-                .unwrap();
+        let view2 = build_routing_matrix_view(
+            &db,
+            "claude-code",
+            vec!["devops".into()],
+            Some(&HashSet::new()),
+        )
+        .unwrap();
         assert_eq!(view2.cells.len(), 2);
         assert_eq!(
             view2
@@ -1164,7 +1213,8 @@ mod tests {
             &providers,
             "codex-standard",
             "codex",
-            ApplyScope::PartialUpsert,
+            false,
+            false,
             Some("openai"),
         )
         .unwrap();

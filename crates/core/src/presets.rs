@@ -280,8 +280,7 @@ pub fn presets_for(tool: ToolKind) -> Vec<Preset> {
 /// Format: `[{"id":"...","label":"...","base_url":"...","extra":{...}},...]`.
 /// Silently skips the file (missing/unparsable) and individual malformed entries.
 fn load_custom_presets() -> Option<Vec<Preset>> {
-    let home = dirs::home_dir()?;
-    let path = home.join(".config").join("xfade").join("presets.json");
+    let path = crate::paths::AppPaths::from_env().presets_path();
     let data = std::fs::read_to_string(&path).ok()?;
     let raw: Vec<serde_json::Value> = serde_json::from_str(&data).ok()?;
     Some(

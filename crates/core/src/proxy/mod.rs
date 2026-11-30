@@ -3419,4 +3419,81 @@ mod tests {
             "anthropic-beta must be stripped for non-Anthropic upstreams"
         );
     }
+
+    #[tokio::test]
+    async fn test_request_logs_record_route_match_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let up = MockUpstream::spawn().await;
+        let core = test_core(&dir, &[("p1", &up.url(), "k1")]);
+        core.db().set_routes(&["p1".into()], None, "chat").unwrap();
+
+        let svc = ProxyService::new(core.clone());
+        let url = spawn_service(svc).await;
+
+        // 1. Unmatched model -> recorded as "unmatched" and appears in recent_unmatched
+        up.respond_with(
+            200,
+            r#"{"id":"c1","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+        );
+        let (st1, _) = http_post_json(
+            &url,
+            "/v1/chat/completions",
+            r#"{"model":"mystery-unconfigured-model","messages":[{"role":"user","content":"hi"}]}"#,
+            "Bearer x",
+        )
+        .await;
+        assert_eq!(st1, 200);
+        let unmatched = core.db().list_recent_unmatched_models(7).unwrap();
+        assert!(unmatched
+            .iter()
+            .any(|u| u.model == "mystery-unconfigured-model"));
+
+        // 2. Legacy model_mappings hit -> recorded as "legacy"
+        core.db()
+            .set_model_mapping("legacy-alias", "p1", "upstream-legacy")
+            .unwrap();
+        up.respond_with(
+            200,
+            r#"{"id":"c2","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+        );
+        let (st2, _) = http_post_json(
+            &url,
+            "/v1/chat/completions",
+            r#"{"model":"legacy-alias","messages":[{"role":"user","content":"hi"}]}"#,
+            "Bearer x",
+        )
+        .await;
+        assert_eq!(st2, 200);
+        let logs2 = core.db().recent_request_logs(1).unwrap();
+        assert_eq!(logs2[0].route_match_status.as_deref(), Some("legacy"));
+
+        // 3. v2 tier_routes hit -> recorded as "matched", matched_tier="balanced", match_layer="tier"
+        core.db()
+            .upsert_tier_route(
+                "*",
+                crate::model_alias::Tier::Balanced,
+                "p1",
+                "claude-sonnet-5-5",
+                None,
+                None,
+                crate::model_alias::RouteSource::Manual,
+            )
+            .unwrap();
+        up.respond_with(
+            200,
+            r#"{"id":"c3","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+        );
+        let (st3, _) = http_post_json(
+            &url,
+            "/v1/chat/completions",
+            r#"{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hi"}]}"#,
+            "Bearer x",
+        )
+        .await;
+        assert_eq!(st3, 200);
+        let logs3 = core.db().recent_request_logs(1).unwrap();
+        assert_eq!(logs3[0].route_match_status.as_deref(), Some("matched"));
+        assert_eq!(logs3[0].matched_tier.as_deref(), Some("balanced"));
+        assert_eq!(logs3[0].match_layer.as_deref(), Some("tier"));
+    }
 }

@@ -108,7 +108,7 @@ export interface MatrixCellView {
   priority: number | null;
   source: RouteSource;
   in_catalog: boolean;
-  circuit_open: boolean;
+  circuit_open: boolean | null;
 }
 
 export interface RedundantOverride {
@@ -150,7 +150,7 @@ export interface RouteCandidate {
   upstream_model: string;
   effective_priority: number;
   source: RouteSource;
-  circuit_open: boolean;
+  circuit_open: boolean | null;
   in_catalog: boolean;
 }
 
