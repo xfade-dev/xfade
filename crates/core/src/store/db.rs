@@ -248,6 +248,7 @@ pub const MAX_SESSION_ROWS: i64 = 50_000;
 #[derive(Clone)]
 pub struct Database {
     conn: std::sync::Arc<Mutex<Connection>>,
+    routing_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Proxy route config: primary→fallback route list, model override, target protocol.
@@ -296,6 +297,7 @@ impl Database {
         )?;
         let db = Self {
             conn: std::sync::Arc::new(Mutex::new(conn)),
+            routing_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         };
         db.migrate()?;
         Ok(db)
@@ -308,9 +310,26 @@ impl Database {
     pub fn open_memory() -> Result<Self> {
         let db = Self {
             conn: std::sync::Arc::new(Mutex::new(Connection::open_in_memory()?)),
+            routing_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         };
         db.migrate()?;
         Ok(db)
+    }
+
+    pub fn routing_gen(&self) -> u64 {
+        self.routing_gen.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn bump_routing_gen(&self) {
+        self.routing_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn data_version(&self) -> Result<i64> {
+        let v: i64 = self
+            .conn()
+            .query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        Ok(v)
     }
 
     fn migrate(&self) -> Result<()> {
@@ -490,6 +509,12 @@ impl Database {
         if !existing_cols.contains("handover_auto_inject") {
             conn.execute(
                 "ALTER TABLE proxy_state ADD COLUMN handover_auto_inject INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !existing_cols.contains("routing_v2_exec") {
+            conn.execute(
+                "ALTER TABLE proxy_state ADD COLUMN routing_v2_exec INTEGER NOT NULL DEFAULT 1",
                 [],
             )?;
         }
@@ -875,6 +900,7 @@ impl Database {
                 p.is_active as i64,
             ],
         )?;
+        self.bump_routing_gen();
         Ok(())
     }
 
@@ -933,6 +959,7 @@ impl Database {
             return Err(CoreError::ProviderNotFound(format!("{tool}/{id}")));
         }
         tx.commit()?;
+        self.bump_routing_gen();
         Ok(())
     }
 
@@ -941,6 +968,7 @@ impl Database {
             "DELETE FROM providers WHERE tool = ?1 AND id = ?2",
             params![tool.as_str(), id],
         )?;
+        self.bump_routing_gen();
         Ok(())
     }
 
@@ -992,6 +1020,7 @@ impl Database {
                 now
             ],
         )?;
+        self.bump_routing_gen();
         Ok(())
     }
 
@@ -1034,6 +1063,7 @@ impl Database {
                 now
             ],
         )?;
+        self.bump_routing_gen();
         Ok(())
     }
 
@@ -1088,6 +1118,7 @@ impl Database {
                 updated_at = excluded.updated_at",
             params![tool, routes_json, model_override, target_protocol, now],
         )?;
+        self.bump_routing_gen();
         Ok(())
     }
 
@@ -1203,6 +1234,7 @@ impl Database {
              WHERE id = 1",
             params![now],
         )?;
+        self.bump_routing_gen();
         Ok(())
     }
 
@@ -1261,6 +1293,7 @@ impl Database {
              ON CONFLICT (id) DO UPDATE SET {column} = excluded.{column}"
         );
         self.conn().execute(&sql, params![now, value])?;
+        self.bump_routing_gen();
         Ok(())
     }
 
@@ -1301,6 +1334,22 @@ impl Database {
 
     pub fn set_models_merge_enabled(&self, on: bool) -> Result<()> {
         self.upsert_proxy_state_column("models_merge", on as i64)
+    }
+
+    /// Whether the proxy executes Tier Routing v2 matrices authoritatively (`1`, default)
+    /// or falls back to 0.16.1 legacy routing (`0`). Read per-request / via cache.
+    pub fn routing_v2_exec_enabled(&self) -> Result<bool> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT routing_v2_exec FROM proxy_state WHERE id = 1")?;
+        let mut rows = stmt.query([])?;
+        match rows.next()? {
+            Some(row) => Ok(row.get::<_, i64>(0)? != 0),
+            None => Ok(true),
+        }
+    }
+
+    pub fn set_routing_v2_exec_enabled(&self, on: bool) -> Result<()> {
+        self.upsert_proxy_state_column("routing_v2_exec", on as i64)
     }
 
     /// Whether the proxy transparently injects pending session-handover
@@ -1399,6 +1448,7 @@ impl Database {
              ON CONFLICT(client_model, provider_id) DO UPDATE SET upstream_model = excluded.upstream_model",
             params![client_model.trim(), provider_id.trim(), upstream_model.trim()],
         )?;
+        self.bump_routing_gen();
         Ok(())
     }
 
@@ -1425,6 +1475,7 @@ impl Database {
             }
         }
         tx.commit()?;
+        self.bump_routing_gen();
         Ok(())
     }
 
@@ -1448,12 +1499,14 @@ impl Database {
                 params![client_model.trim()],
             )?,
         };
+        self.bump_routing_gen();
         Ok(affected > 0)
     }
 
     /// Clear all model mappings across all client model aliases.
     pub fn clear_model_mappings(&self) -> Result<()> {
         self.conn().execute("DELETE FROM model_mappings", [])?;
+        self.bump_routing_gen();
         Ok(())
     }
 
@@ -1504,6 +1557,7 @@ impl Database {
             }
         }
         tx.commit()?;
+        self.bump_routing_gen();
         Ok(count)
     }
 
@@ -1720,6 +1774,7 @@ impl Database {
                 now,
             ],
         )?;
+        self.bump_routing_gen();
         Ok(())
     }
 
@@ -1734,6 +1789,7 @@ impl Database {
             "DELETE FROM tier_routes WHERE tool = ?1 AND tier = ?2 AND provider_id = ?3",
             params![tool.trim(), tier.as_str(), provider_id.trim()],
         )?;
+        self.bump_routing_gen();
         Ok(affected > 0)
     }
 
@@ -1834,6 +1890,7 @@ impl Database {
                 now,
             ],
         )?;
+        self.bump_routing_gen();
         Ok(())
     }
 
@@ -1848,6 +1905,7 @@ impl Database {
             "DELETE FROM model_overrides WHERE tool = ?1 AND client_model = ?2 AND provider_id = ?3",
             params![tool.trim(), client_model.trim(), provider_id.trim()],
         )?;
+        self.bump_routing_gen();
         Ok(affected > 0)
     }
 
@@ -1884,6 +1942,7 @@ impl Database {
             }
         }
         tx.commit()?;
+        self.bump_routing_gen();
         Ok(count)
     }
 
@@ -4342,6 +4401,7 @@ mod tests {
 
         let db = Database {
             conn: std::sync::Arc::new(std::sync::Mutex::new(conn)),
+            routing_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         };
         db.migrate().unwrap();
 

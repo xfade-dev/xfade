@@ -525,9 +525,17 @@ fn test_cli_route_v2_apply_list_explain_undo_e2e() {
     ]);
     assert!(out_explain.status.success());
     let exp_json: serde_json::Value = serde_json::from_slice(&out_explain.stdout).unwrap();
-    assert_eq!(exp_json["normalized"]["canonical"], "claude-sonnet-5-5");
-    assert_eq!(exp_json["matched_layer"]["kind"], "tier");
-    assert_eq!(exp_json["candidates"][0]["provider_id"], "devops");
+    assert_eq!(exp_json["mode"], "matrix_authoritative");
+    assert_eq!(exp_json["entries"][0]["route_id"], "devops");
+    assert_eq!(
+        exp_json["resolved"]["normalized"]["canonical"],
+        "claude-sonnet-5-5"
+    );
+    assert_eq!(exp_json["resolved"]["matched_layer"]["kind"], "tier");
+    assert_eq!(
+        exp_json["resolved"]["candidates"][0]["provider_id"],
+        "devops"
+    );
 
     // 5. Undo restores empty matrix
     let out_undo = run_cmd(&["route", "undo", "--tool", "claude-code"]);

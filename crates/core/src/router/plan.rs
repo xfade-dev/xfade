@@ -322,7 +322,11 @@ fn latest_undo_snapshot_id(db: &Database, tool: &str) -> Result<Option<String>> 
     if let Some(alt) = crate::router::resolver::alternate_tool_alias(tool) {
         snaps.extend(db.list_route_snapshots(Some(alt), Some("undo"))?);
     }
-    snaps.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
+    snaps.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| b.id.cmp(&a.id))
+    });
     Ok(snaps.first().map(|s| s.id.clone()))
 }
 
@@ -1240,13 +1244,9 @@ mod tests {
         .unwrap();
 
         // Canonical tool id (`claude`) must still see rows stored under `claude-code`.
-        let view = build_routing_matrix_view(
-            &db,
-            "claude",
-            vec!["devops".into()],
-            Some(&HashSet::new()),
-        )
-        .unwrap();
+        let view =
+            build_routing_matrix_view(&db, "claude", vec!["devops".into()], Some(&HashSet::new()))
+                .unwrap();
         assert_eq!(view.cells.len(), 1);
         assert_eq!(view.cells[0].upstream_model, "from-alias-row");
     }

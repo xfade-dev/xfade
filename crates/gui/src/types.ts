@@ -172,6 +172,33 @@ export interface ResolvedRoute {
   trace: { stage: string; detail: string }[];
 }
 
+export type ExecMode = "matrix_authoritative" | "legacy";
+
+export type ExcludeReason =
+  | "not_in_matrix"
+  | "not_registered"
+  | "circuit_open"
+  | "global_row_outside_tool_routes";
+
+export interface ExcludedRoute {
+  provider_id: string;
+  reason: ExcludeReason;
+}
+
+export interface ExecutionRouteEntry {
+  route_id: string;
+  tool: ToolKind;
+  model_override: string | null;
+  tier: string;
+}
+
+export interface ExplainResult {
+  mode: ExecMode;
+  entries: ExecutionRouteEntry[];
+  excluded: ExcludedRoute[];
+  resolved: ResolvedRoute | null;
+}
+
 export interface RoutePlan {
   plan_version: number;
   tool: string;

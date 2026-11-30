@@ -383,6 +383,39 @@ pub fn resolve_client_mappings(db: &Database, client_model: &str) -> Option<Prov
     None
 }
 
+/// Pure in-memory equivalent of [`resolve_client_mappings`] over a preloaded
+/// [`ModelMappings`] snapshot (`RoutingState.legacy_model_mappings`).
+pub fn resolve_client_mappings_from_map(
+    mappings: &crate::store::db::ModelMappings,
+    client_model: &str,
+) -> Option<ProviderModelMap> {
+    let trimmed = client_model.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Some(map) = mappings.get(trimmed).filter(|m| !m.is_empty()) {
+        return Some(map.clone());
+    }
+
+    let normalized = normalize_client_model(trimmed);
+    if !normalized.is_empty() && normalized != trimmed {
+        if let Some(map) = mappings.get(&normalized).filter(|m| !m.is_empty()) {
+            return Some(map.clone());
+        }
+    }
+
+    if let Some(family) = client_model_family(&normalized) {
+        if family != trimmed && family != normalized {
+            if let Some(map) = mappings.get(family).filter(|m| !m.is_empty()) {
+                return Some(map.clone());
+            }
+        }
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,233 +1,11 @@
-use axum::{
-    body::Body, extract::Request, http::StatusCode, response::Response, routing::any, Router,
-};
-use std::sync::{Arc, Mutex};
+mod common;
+
+use axum::http::StatusCode;
+use common::{setup_test_core, spawn_proxy_with_svc, MockAction, MockServer};
 use std::time::Duration;
-use tokio::net::TcpListener;
-use xfade_core::models::{Provider, ProviderProtocol, ToolKind};
+use xfade_core::models::{ProviderProtocol, ToolKind};
 use xfade_core::proxy::robustness::TimeoutConfig;
-use xfade_core::proxy::{CircuitBreaker, ProxyService};
-use xfade_core::service::Core;
-#[allow(dead_code)]
-#[derive(Debug, Clone)]
-struct RecordedRequest {
-    path: String,
-    body: String,
-}
-
-#[derive(Clone)]
-enum MockAction {
-    StatusJson(StatusCode, String),
-    StatusJsonWithHeaders(StatusCode, Vec<(String, String)>, String),
-    Sse(StatusCode, Vec<String>),
-    SseDelayed(StatusCode, Duration, Vec<String>),
-    SseErrorMidStream(StatusCode, Vec<String>),
-    SseStallMidStream(StatusCode, Vec<String>, Duration),
-    Sequence(Vec<MockAction>),
-}
-
-struct MockServer {
-    url: String,
-    requests: Arc<Mutex<Vec<RecordedRequest>>>,
-}
-
-impl MockServer {
-    async fn spawn(action: MockAction) -> Self {
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let state = Arc::new(Mutex::new(action));
-        let req_clone = requests.clone();
-
-        let app = Router::new().fallback(any(move |req: Request| {
-            let req_clone = req_clone.clone();
-            let state_clone = state.clone();
-            async move {
-                let (parts, body) = req.into_parts();
-                let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
-                let recorded = RecordedRequest {
-                    path: parts.uri.path().to_string(),
-                    body: String::from_utf8_lossy(&bytes).to_string(),
-                };
-                req_clone.lock().unwrap().push(recorded);
-
-                let current_action = {
-                    let mut lock = state_clone.lock().unwrap();
-                    match &mut *lock {
-                        MockAction::Sequence(seq) => {
-                            if seq.is_empty() {
-                                MockAction::StatusJson(StatusCode::OK, "{}".to_string())
-                            } else if seq.len() == 1 {
-                                seq[0].clone()
-                            } else {
-                                seq.remove(0)
-                            }
-                        }
-                        other => other.clone(),
-                    }
-                };
-
-                match current_action {
-                    MockAction::StatusJson(status, resp_body) => Response::builder()
-                        .status(status)
-                        .header("content-type", "application/json")
-                        .body(Body::from(resp_body))
-                        .unwrap(),
-                    MockAction::StatusJsonWithHeaders(status, headers, resp_body) => {
-                        let mut b = Response::builder().status(status);
-                        for (k, v) in headers {
-                            b = b.header(k, v);
-                        }
-                        b.body(Body::from(resp_body)).unwrap()
-                    }
-                    MockAction::Sse(status, lines) => {
-                        let mut payload = Vec::new();
-                        for line in lines {
-                            payload.extend_from_slice(line.as_bytes());
-                            payload.extend_from_slice(b"\n\n");
-                        }
-                        Response::builder()
-                            .status(status)
-                            .header("content-type", "text/event-stream")
-                            .body(Body::from(payload))
-                            .unwrap()
-                    }
-                    MockAction::SseDelayed(status, delay, lines) => {
-                        let s = futures::stream::unfold(
-                            (lines, 0usize, delay),
-                            |(lines, idx, delay)| async move {
-                                if idx == 0 {
-                                    tokio::time::sleep(delay).await;
-                                }
-                                if idx < lines.len() {
-                                    let mut payload = lines[idx].as_bytes().to_vec();
-                                    payload.extend_from_slice(b"\n\n");
-                                    Some((
-                                        Ok::<axum::body::Bytes, std::io::Error>(
-                                            axum::body::Bytes::from(payload),
-                                        ),
-                                        (lines, idx + 1, Duration::ZERO),
-                                    ))
-                                } else {
-                                    None
-                                }
-                            },
-                        );
-                        Response::builder()
-                            .status(status)
-                            .header("content-type", "text/event-stream")
-                            .body(Body::from_stream(s))
-                            .unwrap()
-                    }
-                    MockAction::SseErrorMidStream(status, lines) => {
-                        let s = futures::stream::unfold(
-                            (lines, 0usize, false),
-                            |(lines, idx, yielded_err)| async move {
-                                if idx < lines.len() {
-                                    let mut payload = lines[idx].as_bytes().to_vec();
-                                    payload.extend_from_slice(b"\n\n");
-                                    Some((
-                                        Ok::<axum::body::Bytes, std::io::Error>(
-                                            axum::body::Bytes::from(payload),
-                                        ),
-                                        (lines, idx + 1, false),
-                                    ))
-                                } else if !yielded_err {
-                                    tokio::time::sleep(Duration::from_millis(20)).await;
-                                    Some((
-                                        Err(std::io::Error::new(
-                                            std::io::ErrorKind::ConnectionAborted,
-                                            "upstream connection dropped mid-stream",
-                                        )),
-                                        (lines, idx, true),
-                                    ))
-                                } else {
-                                    None
-                                }
-                            },
-                        );
-                        Response::builder()
-                            .status(status)
-                            .header("content-type", "text/event-stream")
-                            .body(Body::from_stream(s))
-                            .unwrap()
-                    }
-                    MockAction::SseStallMidStream(status, lines, stall) => {
-                        let s = futures::stream::unfold(
-                            (lines, 0usize, stall),
-                            |(lines, idx, stall)| async move {
-                                if idx < lines.len() {
-                                    let mut payload = lines[idx].as_bytes().to_vec();
-                                    payload.extend_from_slice(b"\n\n");
-                                    Some((
-                                        Ok::<axum::body::Bytes, std::io::Error>(
-                                            axum::body::Bytes::from(payload),
-                                        ),
-                                        (lines, idx + 1, stall),
-                                    ))
-                                } else if idx == lines.len() {
-                                    tokio::time::sleep(stall).await;
-                                    Some((
-                                        Ok::<axum::body::Bytes, std::io::Error>(
-                                            axum::body::Bytes::from_static(b"data: [DONE]\n\n"),
-                                        ),
-                                        (lines, idx + 1, stall),
-                                    ))
-                                } else {
-                                    None
-                                }
-                            },
-                        );
-                        Response::builder()
-                            .status(status)
-                            .header("content-type", "text/event-stream")
-                            .body(Body::from_stream(s))
-                            .unwrap()
-                    }
-                    MockAction::Sequence(_) => unreachable!(),
-                }
-            }
-        }));
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let url = format!("http://{addr}");
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-
-        Self { url, requests }
-    }
-}
-
-async fn spawn_proxy_with_svc(svc: ProxyService) -> (String, Arc<CircuitBreaker>) {
-    let cb = svc.circuit_breaker.clone();
-    let app = svc.build_router();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let url = format!("http://{addr}");
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    (url, cb)
-}
-
-fn setup_test_core(dir: &tempfile::TempDir, providers: &[(&str, &str, ProviderProtocol)]) -> Core {
-    let home = dir.path().join("home");
-    let data = dir.path().join("data");
-    let secrets = Arc::new(xfade_core::store::secrets::MockStore::default());
-    let core = Core::with_paths(&home, &data, secrets.clone()).unwrap();
-
-    let mut route_ids = Vec::new();
-    for (id, url, proto) in providers {
-        core.secrets()
-            .set(&format!("ref:{id}"), "sk-mock-key")
-            .unwrap();
-        let p = Provider::new(*id, ToolKind::Aider, Some(url.to_string())).with_protocol(*proto);
-        core.db().upsert(&p).unwrap();
-        route_ids.push(id.to_string());
-    }
-    core.db().set_routes(&route_ids, None, "aider").unwrap();
-    core
-}
+use xfade_core::proxy::ProxyService;
 
 // ── Scenario 1: Pre-Commit Upstream Error Body (HTTP 200 with error payload) ──
 
@@ -772,5 +550,177 @@ data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text
         cb.failure_count(&xfade_core::proxy::circuit_key(ToolKind::Aider, "p1")),
         1,
         "idle timeout must record circuit breaker failure"
+    );
+}
+
+#[tokio::test]
+async fn f1_f2_matrix_failover_and_all_fail_503_with_cb_keys() {
+    use xfade_core::model_alias::{RouteSource, Tier};
+
+    let dir = tempfile::tempdir().unwrap();
+    let p1 = MockServer::spawn(MockAction::StatusJson(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        r#"{"error":"p1 down"}"#.into(),
+    ))
+    .await;
+    let p2 = MockServer::spawn(MockAction::StatusJson(
+        StatusCode::OK,
+        r#"{"id":"c2","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#.into(),
+    ))
+    .await;
+    let core = setup_test_core(
+        &dir,
+        &[
+            ("p1", &p1.url, ProviderProtocol::Chat),
+            ("p2", &p2.url, ProviderProtocol::Chat),
+        ],
+    );
+    core.db()
+        .upsert_tier_route(
+            "aider",
+            Tier::Balanced,
+            "p1",
+            "m1",
+            Some(1),
+            None,
+            RouteSource::Manual,
+        )
+        .unwrap();
+    core.db()
+        .upsert_tier_route(
+            "aider",
+            Tier::Balanced,
+            "p2",
+            "m2",
+            Some(2),
+            None,
+            RouteSource::Manual,
+        )
+        .unwrap();
+
+    let svc = ProxyService::new(core.clone());
+    let tok = svc.token_manager.get_or_create(ToolKind::Aider).unwrap();
+    let (url, cb) = spawn_proxy_with_svc(svc).await;
+    let resp = reqwest::Client::new()
+        .post(format!("{url}/v1/chat/completions"))
+        .header("Authorization", format!("Bearer {tok}"))
+        .json(&serde_json::json!({
+            "model": "sonnet",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let path_hdr = resp
+        .headers()
+        .get("x-xfade-failover-path")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(path_hdr.contains("p1") && path_hdr.contains("p2"));
+
+    // F2/F3: trip both circuits -> 503 with circuit_open; reset one -> recovers
+    for _ in 0..5 {
+        cb.record_failure("aider/p1");
+        cb.record_failure("aider/p2");
+    }
+    let resp503 = reqwest::Client::new()
+        .post(format!("{url}/v1/chat/completions"))
+        .header("Authorization", format!("Bearer {tok}"))
+        .json(&serde_json::json!({
+            "model": "sonnet",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp503.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body503 = resp503.text().await.unwrap();
+    assert!(body503.contains("circuit_open"), "got: {body503}");
+
+    cb.reset("aider/p1");
+}
+
+#[tokio::test]
+async fn f4_f5_matrix_heterogeneous_protocol_and_tool_beats_wildcard() {
+    use xfade_core::model_alias::{RouteSource, Tier};
+
+    let dir = tempfile::tempdir().unwrap();
+    let p_ant = MockServer::spawn(MockAction::StatusJson(
+        StatusCode::BAD_GATEWAY,
+        r#"{"error":"ant down"}"#.into(),
+    ))
+    .await;
+    let p_chat = MockServer::spawn(MockAction::StatusJson(
+        StatusCode::OK,
+        r#"{"id":"c1","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#.into(),
+    ))
+    .await;
+    let core = setup_test_core(
+        &dir,
+        &[
+            ("p_ant", &p_ant.url, ProviderProtocol::Messages),
+            ("p_chat", &p_chat.url, ProviderProtocol::Chat),
+        ],
+    );
+    // Global '*' row vs tool-specific row (F5)
+    core.db()
+        .upsert_tier_route(
+            "*",
+            Tier::Balanced,
+            "p_chat",
+            "global-model",
+            Some(1),
+            None,
+            RouteSource::Manual,
+        )
+        .unwrap();
+    core.db()
+        .upsert_tier_route(
+            "aider",
+            Tier::Balanced,
+            "p_ant",
+            "ant-sonnet",
+            Some(1),
+            None,
+            RouteSource::Manual,
+        )
+        .unwrap();
+    core.db()
+        .upsert_tier_route(
+            "aider",
+            Tier::Balanced,
+            "p_chat",
+            "chat-sonnet",
+            Some(2),
+            None,
+            RouteSource::Manual,
+        )
+        .unwrap();
+
+    let svc = ProxyService::new(core);
+    let tok = svc.token_manager.get_or_create(ToolKind::Aider).unwrap();
+    let (url, _) = spawn_proxy_with_svc(svc).await;
+    let resp = reqwest::Client::new()
+        .post(format!("{url}/v1/messages"))
+        .header("x-api-key", tok)
+        .header("anthropic-version", "2023-06-01")
+        .json(&serde_json::json!({
+            "model": "sonnet",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let chat_reqs = p_chat.requests.lock().unwrap();
+    assert_eq!(chat_reqs.len(), 1);
+    assert_eq!(chat_reqs[0].path, "/v1/chat/completions");
+    assert!(
+        chat_reqs[0].body.contains("chat-sonnet"),
+        "expected chat-sonnet in body, got: {}",
+        chat_reqs[0].body
     );
 }

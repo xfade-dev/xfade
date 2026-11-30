@@ -356,6 +356,46 @@ pub async fn set_routes(
 }
 
 #[tauri::command]
+pub async fn get_tool_routes(
+    state: State<'_, AppState>,
+    tool: String,
+) -> CmdResult<Option<RoutesDto>> {
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let r = core.get_tool_routes(&tool)?;
+        let route_models = core.db().get_route_models()?;
+        Ok::<_, xfade_core::CoreError>(r.map(|(routes, model_override, target_protocol)| {
+            RoutesDto {
+                routes,
+                model_override,
+                target_protocol,
+                route_models,
+            }
+        }))
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)
+}
+
+#[tauri::command]
+pub async fn set_tool_routes(
+    state: State<'_, AppState>,
+    tool: String,
+    routes: Vec<String>,
+    model_override: Option<String>,
+    target_protocol: String,
+) -> CmdResult<()> {
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        core.set_tool_routes(&tool, &routes, model_override.as_deref(), &target_protocol)
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)
+}
+
+#[tauri::command]
 pub async fn clear_routes(state: State<'_, AppState>) -> CmdResult<()> {
     let core = state.core.clone();
     tauri::async_runtime::spawn_blocking(move || core.db().clear_routes())
@@ -759,7 +799,7 @@ pub async fn explain_route(
     state: State<'_, AppState>,
     tool: String,
     raw_model: String,
-) -> CmdResult<xfade_core::router::resolver::ResolvedRoute> {
+) -> CmdResult<xfade_core::router::execution::ExplainResult> {
     let core = state.core.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let rt = core.runtime_snapshot(std::time::Duration::from_millis(300));

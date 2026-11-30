@@ -22,7 +22,8 @@ pub mod store;
 pub use error::{CoreError, Result};
 pub use models::{Provider, ProviderProtocol, ToolKind};
 pub use service::{
-    AddProviderInput, CatalogRefreshReport, Core, ProviderCatalogStatus, RuntimeSnapshot,
+    AddProviderInput, CatalogRefreshReport, Core, ExecDiffEntry, ProviderCatalogStatus,
+    RuntimeSnapshot,
 };
 pub use store::config::{Config, SecretsBackend};
 pub use store::secrets::{FileStore, KeyringStore, SecretStore};

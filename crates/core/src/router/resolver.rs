@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -7,6 +7,7 @@ use crate::error::Result;
 use crate::model_alias::{
     classify_for_migration, normalize_model, MigrationPlacement, NormalizedModel, RouteSource, Tier,
 };
+use crate::router::state::RoutingState;
 use crate::store::db::Database;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +42,8 @@ pub struct RouteCandidate {
     #[serde(default)]
     pub circuit_open: Option<bool>,
     pub in_catalog: bool,
+    #[serde(default)]
+    pub from_global_tool: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,7 +77,6 @@ pub struct RouteRequestContext {
     pub tool: String,
     pub raw_model: String,
     pub session_key: Option<String>,
-    pub is_turn_boundary: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,13 +96,24 @@ pub trait RouteResolver: Send + Sync {
 /// SQLite-backed Tier Routing v2 resolver with `tool_routes` ordering,
 /// circuit-breaker awareness, catalog membership check, and `ContextHold`.
 pub struct DbRouteResolver {
-    db: Arc<Database>,
+    state: Arc<RoutingState>,
     tool_route_order: Vec<String>,
     open_circuits: Option<HashSet<String>>,
-    context_hold: Mutex<HashMap<String, (String, String)>>,
 }
 
 impl DbRouteResolver {
+    pub fn from_state(
+        state: Arc<RoutingState>,
+        tool_route_order: Vec<String>,
+        open_circuits: Option<HashSet<String>>,
+    ) -> Self {
+        Self {
+            state,
+            tool_route_order,
+            open_circuits,
+        }
+    }
+
     pub fn new(
         db: Arc<Database>,
         tool_route_order: Vec<String>,
@@ -114,12 +127,8 @@ impl DbRouteResolver {
         tool_route_order: Vec<String>,
         open_circuits: Option<HashSet<String>>,
     ) -> Self {
-        Self {
-            db,
-            tool_route_order,
-            open_circuits,
-            context_hold: Mutex::new(HashMap::new()),
-        }
+        let state = Arc::new(RoutingState::load(&db).expect("RoutingState::load should succeed"));
+        Self::from_state(state, tool_route_order, open_circuits)
     }
 
     fn provider_order_priority(&self, provider_id: &str, row_priority: Option<i32>) -> i32 {
@@ -147,13 +156,8 @@ impl DbRouteResolver {
         });
     }
 
-    fn catalog_set(&self) -> HashSet<(String, String)> {
-        self.db
-            .list_provider_catalog(None)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|r| (r.provider_id, r.model_id))
-            .collect()
+    fn catalog_set(&self) -> &HashSet<(String, String)> {
+        &self.state.catalog
     }
 }
 
@@ -211,9 +215,9 @@ impl RouteResolver for DbRouteResolver {
         let mut candidates: Vec<RouteCandidate> = Vec::new();
 
         // 1. Exact override (tool -> '*')
-        let mut exact_rows = self.db.get_overrides_for_model(tool, &norm.raw)?;
+        let mut exact_rows = self.state.get_overrides(tool, &norm.raw).to_vec();
         if exact_rows.is_empty() && tool != "*" {
-            exact_rows = self.db.get_overrides_for_model("*", &norm.raw)?;
+            exact_rows = self.state.get_overrides("*", &norm.raw).to_vec();
         }
         if !exact_rows.is_empty() {
             matched_layer = MatchLayer::ExactOverride;
@@ -230,6 +234,7 @@ impl RouteResolver for DbRouteResolver {
                     effective_priority: eff,
                     source: r.source,
                     in_catalog: in_cat,
+                    from_global_tool: r.tool == "*",
                 });
             }
             trace.push(ExplainStep {
@@ -240,9 +245,9 @@ impl RouteResolver for DbRouteResolver {
 
         // 2. Normalized override (tool -> '*')
         if candidates.is_empty() && !norm.canonical.is_empty() && norm.canonical != norm.raw {
-            let mut norm_rows = self.db.get_overrides_for_model(tool, &norm.canonical)?;
+            let mut norm_rows = self.state.get_overrides(tool, &norm.canonical).to_vec();
             if norm_rows.is_empty() && tool != "*" {
-                norm_rows = self.db.get_overrides_for_model("*", &norm.canonical)?;
+                norm_rows = self.state.get_overrides("*", &norm.canonical).to_vec();
             }
             if !norm_rows.is_empty() {
                 matched_layer = MatchLayer::NormalizedOverride;
@@ -260,6 +265,7 @@ impl RouteResolver for DbRouteResolver {
                         effective_priority: eff,
                         source: r.source,
                         in_catalog: in_cat,
+                        from_global_tool: r.tool == "*",
                     });
                 }
                 trace.push(ExplainStep {
@@ -278,31 +284,19 @@ impl RouteResolver for DbRouteResolver {
             if let Some(tier) = norm.inferred_tier {
                 let mut fallback_global = false;
                 let (primary_tool, alt_tool) = tool_alias_pair(tool);
-                let mut rows: Vec<_> = self
-                    .db
-                    .list_tier_routes(Some(primary_tool))?
-                    .into_iter()
-                    .filter(|r| r.tier == tier)
-                    .collect();
+                let mut rows = self.state.get_tier_routes(primary_tool, tier).to_vec();
                 if rows.is_empty() {
                     if let Some(alt) = alt_tool {
-                        rows = self
-                            .db
-                            .list_tier_routes(Some(alt))?
-                            .into_iter()
-                            .filter(|r| r.tier == tier)
-                            .collect();
+                        rows = self.state.get_tier_routes(alt, tier).to_vec();
                     }
                 }
                 if rows.is_empty() && tool != "*" {
                     rows = self
-                        .db
-                        .list_tier_routes(Some("*"))?
-                        .into_iter()
-                        .filter(|r| {
-                            r.tier == tier
-                                && is_compatible_global_tier_target(tool, &r.upstream_model)
-                        })
+                        .state
+                        .get_tier_routes("*", tier)
+                        .iter()
+                        .filter(|r| is_compatible_global_tier_target(tool, &r.upstream_model))
+                        .cloned()
                         .collect();
                     if !rows.is_empty() {
                         fallback_global = true;
@@ -327,6 +321,7 @@ impl RouteResolver for DbRouteResolver {
                             effective_priority: eff,
                             source: r.source,
                             in_catalog: in_cat,
+                            from_global_tool: fallback_global,
                         });
                     }
                     trace.push(ExplainStep {
@@ -360,64 +355,41 @@ impl RouteResolver for DbRouteResolver {
             });
         }
 
-        // 5. ContextHold: keep session locked within a turn unless boundary or circuit open
-        let mut sticky_locked = false;
-        if let Some(sess) = ctx.session_key.as_deref().filter(|s| !s.is_empty()) {
-            let mut guard = self.context_hold.lock().unwrap();
-            if !ctx.is_turn_boundary {
-                if let Some((held_pid, held_model)) = guard.get(sess).cloned() {
-                    if let Some(pos) = candidates.iter().position(|c| {
-                        c.provider_id == held_pid
-                            && c.upstream_model == held_model
-                            && !c.circuit_open.unwrap_or(false)
-                    }) {
-                        let held = candidates.remove(pos);
-                        candidates.insert(0, held);
-                        sticky_locked = true;
-                        trace.push(ExplainStep {
-                            stage: ExplainStage::ContextHold,
-                            detail: format!("locked to {held_pid}/{held_model}"),
-                        });
-                    }
-                }
-            }
-            if !sticky_locked {
-                if let Some(first_healthy) =
-                    candidates.iter().find(|c| !c.circuit_open.unwrap_or(false))
-                {
-                    guard.insert(
-                        sess.to_string(),
-                        (
-                            first_healthy.provider_id.clone(),
-                            first_healthy.upstream_model.clone(),
-                        ),
-                    );
-                }
-            }
-        }
-
         Ok(ResolvedRoute {
             tool: tool.to_string(),
             normalized: norm,
             matched_layer,
             candidates,
-            sticky_locked,
+            sticky_locked: false,
             trace,
         })
     }
 
     fn detect_redundant_overrides(&self, tool: &str) -> Result<Vec<RedundantOverride>> {
-        let mut overrides = self.db.list_model_overrides(Some(tool))?;
-        if tool != "*" {
-            overrides.extend(self.db.list_model_overrides(Some("*"))?);
-        }
+        let mut overrides: Vec<crate::store::db::ModelOverrideRow> = self
+            .state
+            .overrides
+            .iter()
+            .filter(|((t, _), _)| t == tool || (tool != "*" && t == "*"))
+            .flat_map(|(_, rows)| rows.iter().cloned())
+            .collect();
+        overrides.sort_by(|a, b| a.client_model.cmp(&b.client_model));
+
         let mut tier_map: HashMap<(Tier, String), String> = HashMap::new();
-        for r in self.db.list_tier_routes(Some("*"))? {
-            tier_map.insert((r.tier, r.provider_id), r.upstream_model);
+        for ((t, _), rows) in &self.state.tier_routes {
+            if t == "*" {
+                for r in rows {
+                    tier_map.insert((r.tier, r.provider_id.clone()), r.upstream_model.clone());
+                }
+            }
         }
         if tool != "*" {
-            for r in self.db.list_tier_routes(Some(tool))? {
-                tier_map.insert((r.tier, r.provider_id), r.upstream_model);
+            for ((t, _), rows) in &self.state.tier_routes {
+                if t == tool {
+                    for r in rows {
+                        tier_map.insert((r.tier, r.provider_id.clone()), r.upstream_model.clone());
+                    }
+                }
             }
         }
 
@@ -482,7 +454,6 @@ mod tests {
                 tool: "claude-code".into(),
                 raw_model: "claude-sonnet-5-5".into(),
                 session_key: Some("sess-1".into()),
-                is_turn_boundary: true,
             })
             .unwrap();
 
@@ -497,17 +468,22 @@ mod tests {
         assert_eq!(res.candidates[0].provider_id, "openrouter");
         assert_eq!(res.candidates[1].provider_id, "devops");
 
-        // Second call within same turn stays locked via ContextHold
-        let res2 = resolver
+        // DbRouteResolver is stateless; ContextHold is applied in router::execution::build.
+        assert!(!res.sticky_locked);
+        let mut open = HashSet::new();
+        open.insert("openrouter".to_string());
+        let resolver_cb =
+            DbRouteResolver::new(db, vec!["devops".into(), "openrouter".into()], open);
+        let res2 = resolver_cb
             .resolve(&RouteRequestContext {
                 tool: "claude-code".into(),
                 raw_model: "claude-sonnet-5-5".into(),
                 session_key: Some("sess-1".into()),
-                is_turn_boundary: false,
             })
             .unwrap();
-        assert!(res2.sticky_locked);
-        assert_eq!(res2.candidates[0].provider_id, "openrouter");
+        assert!(!res2.sticky_locked);
+        assert_eq!(res2.candidates[0].provider_id, "devops");
+        assert_eq!(res2.candidates[1].provider_id, "openrouter");
     }
 
     #[test]
@@ -574,7 +550,6 @@ mod tests {
                 tool: "codex".into(),
                 raw_model: "gpt-5".into(),
                 session_key: None,
-                is_turn_boundary: true,
             })
             .unwrap();
         assert_eq!(codex_res.matched_layer, MatchLayer::Passthrough);
@@ -586,7 +561,6 @@ mod tests {
                 tool: "agy".into(),
                 raw_model: "gemini-4-hydrogen".into(),
                 session_key: None,
-                is_turn_boundary: true,
             })
             .unwrap();
         assert_eq!(agy_res.matched_layer, MatchLayer::Passthrough);
@@ -598,7 +572,6 @@ mod tests {
                 tool: "claude".into(),
                 raw_model: "claude-sonnet-5-5".into(),
                 session_key: None,
-                is_turn_boundary: true,
             })
             .unwrap();
         assert!(matches!(claude_res.matched_layer, MatchLayer::Tier { .. }));
@@ -611,7 +584,6 @@ mod tests {
                 tool: "opencode".into(),
                 raw_model: "sonnet".into(),
                 session_key: None,
-                is_turn_boundary: true,
             })
             .unwrap();
         assert!(matches!(oc_res.matched_layer, MatchLayer::Tier { .. }));
@@ -634,7 +606,6 @@ mod tests {
                 tool: "omp".into(),
                 raw_model: "sonnet".into(),
                 session_key: None,
-                is_turn_boundary: true,
             })
             .unwrap();
         assert_eq!(omp_res.matched_layer, MatchLayer::Passthrough);

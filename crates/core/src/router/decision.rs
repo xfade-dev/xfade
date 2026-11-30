@@ -1,11 +1,14 @@
 //! Route planning and tiered routing decisions (Smart Fader).
 
+use serde::{Deserialize, Serialize};
+
 use crate::models::{Provider, ToolKind};
 use crate::router::classifier::{ClassifyCtx, Intent, IntentClassifier, KeywordClassifier};
 
 /// Provider tier: local model (cheap/fast) vs cloud (stronger), plus the
 /// fallback bucket label.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Tier {
     Local,
     Cloud,
@@ -25,7 +28,7 @@ pub struct HealthSignal {
 
 /// One executable route: which provider, with which model override, in which
 /// bucket.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteEntry {
     pub route_id: String,
     pub tool: ToolKind,

@@ -1,9 +1,31 @@
 import { useCallback, useEffect, useState } from "react";
 import type { Provider } from "../types";
-import { clearRoutes, getRoutes, listProviders, setRoutes as setRoutesApi } from "../api";
+import {
+  clearRoutes,
+  getRoutes,
+  getToolRoutes,
+  listProviders,
+  setRoutes as setRoutesApi,
+  setToolRoutes as setToolRoutesApi,
+} from "../api";
 import Toast from "./Toast";
 
+const ROUTE_TOOLS = [
+  "__global__",
+  "claude",
+  "codex",
+  "opencode",
+  "omp",
+  "aider",
+  "cline",
+  "agy",
+  "pi",
+  "openclaw",
+  "hermes",
+];
+
 export default function RoutesEditor() {
+  const [selectedTool, setSelectedTool] = useState<string>("__global__");
   const [allIds, setAllIds] = useState<string[]>([]);
   const [routes, setRoutes] = useState<string[]>([]);
   const [routeModels, setRouteModels] = useState<Record<string, string>>({});
@@ -12,7 +34,9 @@ export default function RoutesEditor() {
   const [toast, setToast] = useState<{ message: string; kind: "error" | "success" } | null>(null);
 
   const load = useCallback(() => {
-    Promise.all([listProviders(), getRoutes()])
+    const fetchRoutes =
+      selectedTool === "__global__" ? getRoutes() : getToolRoutes(selectedTool);
+    Promise.all([listProviders(), fetchRoutes])
       .then(([providers, r]) => {
         const uniqueIds = Array.from(
           new Set(providers.map((p: Provider) => p.id))
@@ -23,10 +47,15 @@ export default function RoutesEditor() {
           setRouteModels(r.route_models ?? {});
           setModelOverride(r.model_override ?? "");
           setTargetProtocol(r.target_protocol || "chat");
+        } else {
+          setRoutes([]);
+          setRouteModels({});
+          setModelOverride("");
+          setTargetProtocol("chat");
         }
       })
       .catch((e) => setToast({ message: String(e), kind: "error" }));
-  }, []);
+  }, [selectedTool]);
 
   useEffect(() => {
     load();
@@ -64,25 +93,34 @@ export default function RoutesEditor() {
 
   const save = async () => {
     try {
-      if (routes.length === 0) {
-        await clearRoutes();
-        setRouteModels({});
-        setModelOverride("");
-        setTargetProtocol("chat");
-        setToast({ message: "Routes cleared", kind: "success" });
-        return;
+      if (selectedTool === "__global__") {
+        if (routes.length === 0) {
+          await clearRoutes();
+          setRouteModels({});
+          setModelOverride("");
+          setTargetProtocol("chat");
+          setToast({ message: "Global routes cleared", kind: "success" });
+          return;
+        }
+        const cleanedModels: Record<string, string> = {};
+        for (const id of routes) {
+          const m = routeModels[id]?.trim();
+          if (m) cleanedModels[id] = m;
+        }
+        await setRoutesApi(
+          routes,
+          modelOverride.trim() || null,
+          targetProtocol,
+          cleanedModels
+        );
+      } else {
+        await setToolRoutesApi(
+          selectedTool,
+          routes,
+          modelOverride.trim() || null,
+          targetProtocol
+        );
       }
-      const cleanedModels: Record<string, string> = {};
-      for (const id of routes) {
-        const m = routeModels[id]?.trim();
-        if (m) cleanedModels[id] = m;
-      }
-      await setRoutesApi(
-        routes,
-        modelOverride.trim() || null,
-        targetProtocol,
-        cleanedModels
-      );
       setToast({
         message: "Routes saved (takes effect immediately)",
         kind: "success",
@@ -118,7 +156,18 @@ export default function RoutesEditor() {
             Enable providers, set failover priority, and optionally bind a per-route upstream model.
           </p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex items-center gap-2">
+          <select
+            className="border rounded px-2 py-1.5 text-sm font-mono"
+            value={selectedTool}
+            onChange={(e) => setSelectedTool(e.target.value)}
+          >
+            {ROUTE_TOOLS.map((t) => (
+              <option key={t} value={t}>
+                {t === "__global__" ? "Global (fallback)" : t}
+              </option>
+            ))}
+          </select>
           <button
             className="px-3 py-1.5 text-sm rounded bg-gray-900 text-white"
             onClick={save}
@@ -133,6 +182,12 @@ export default function RoutesEditor() {
           </button>
         </div>
       </div>
+
+      {selectedTool === "__global__" && (
+        <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded px-2.5 py-1.5 mb-3">
+          Tools with their own per-tool routes ignore global fallback settings.
+        </p>
+      )}
 
       <div className="grid grid-cols-2 gap-3 mb-4">
         <div>

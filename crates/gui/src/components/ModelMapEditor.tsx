@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import type {
+  ExplainResult,
   MatrixCellView,
   ModelMapTemplateDto,
   ModelMappingDto,
@@ -98,7 +99,7 @@ export default function ModelMapEditor() {
 
   // Live Explain
   const [explainQuery, setExplainQuery] = useState("claude-sonnet-5-5[1m]");
-  const [explainResult, setExplainResult] = useState<ResolvedRoute | null>(null);
+  const [explainResult, setExplainResult] = useState<ExplainResult | null>(null);
 
   const [toast, setToast] = useState<{ message: string; kind: "error" | "success" } | null>(null);
 
@@ -448,17 +449,32 @@ export default function ModelMapEditor() {
         {explainResult && (
           <div className="text-xs text-gray-700 bg-gray-50 rounded p-2 space-y-1">
             <div>
-              canonical: <span className="font-mono">{explainResult.normalized.canonical}</span> ·
-              layer: <span className="font-semibold">{explainResult.matched_layer.kind}</span>
+              mode: <span className="font-semibold">{explainResult.mode}</span>
+              {explainResult.resolved && (
+                <>
+                  {" · "}canonical:{" "}
+                  <span className="font-mono">{explainResult.resolved.normalized.canonical}</span>
+                  {" · "}layer:{" "}
+                  <span className="font-semibold">
+                    {explainResult.resolved.matched_layer.kind}
+                  </span>
+                </>
+              )}
             </div>
-            {explainResult.candidates.length > 0 ? (
+            {explainResult.entries.length > 0 ? (
               <div className="font-mono">
-                {explainResult.candidates
-                  .map((c, i) => `${i + 1}. ${c.provider_id}/${c.upstream_model}`)
+                {explainResult.entries
+                  .map((e, i) => `${i + 1}. ${e.route_id}/${e.model_override ?? "passthrough"}`)
                   .join("  →  ")}
               </div>
             ) : (
               <div className="text-amber-700">No candidates matched (passthrough)</div>
+            )}
+            {explainResult.excluded.length > 0 && (
+              <div className="text-amber-700 font-mono">
+                excluded:{" "}
+                {explainResult.excluded.map((ex) => `${ex.provider_id} (${ex.reason})`).join(", ")}
+              </div>
             )}
           </div>
         )}
