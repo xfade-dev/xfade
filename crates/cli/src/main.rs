@@ -510,7 +510,7 @@ enum ModelMapCmd {
 enum RouteCmd {
     /// List the Tier Routing v2 matrix for a tool
     List {
-        #[arg(long, default_value = "claude-code")]
+        #[arg(long, default_value = "claude")]
         tool: String,
         #[arg(long)]
         json: bool,
@@ -525,7 +525,7 @@ enum RouteCmd {
     /// Apply a preset RoutePlan to a tool's tier matrix
     Apply {
         preset: String,
-        #[arg(long, default_value = "claude-code")]
+        #[arg(long, default_value = "claude")]
         tool: String,
         #[arg(long, default_value = "*")]
         provider: String,
@@ -538,7 +538,7 @@ enum RouteCmd {
     },
     /// Suggest a RoutePlan using L1 local rules
     Suggest {
-        #[arg(long, default_value = "claude-code")]
+        #[arg(long, default_value = "claude")]
         tool: String,
         #[arg(long, default_value = "cost-first")]
         strategy: String,
@@ -549,7 +549,7 @@ enum RouteCmd {
     },
     /// Undo the last RoutePlan commit for a tool
     Undo {
-        #[arg(long, default_value = "claude-code")]
+        #[arg(long, default_value = "claude")]
         tool: String,
         #[arg(long)]
         snapshot: Option<String>,
@@ -2295,8 +2295,18 @@ fn cmd_catalog(core: &Core, cmd: CatalogCmd) -> Result<(), CoreError> {
         CatalogCmd::Refresh { provider } => {
             let rt = tokio::runtime::Runtime::new()
                 .map_err(|e| CoreError::Proxy(format!("failed to start tokio runtime: {e}")))?;
-            let count = rt.block_on(core.refresh_provider_catalog(provider.as_deref()))?;
-            println!("Refreshed {count} catalog model(s).");
+            let report = rt.block_on(core.refresh_provider_catalog(provider.as_deref()))?;
+            println!(
+                "Refreshed {} catalog model(s) across {} provider(s).",
+                report.total_models,
+                report.providers.len()
+            );
+            for p in &report.providers {
+                match &p.error {
+                    Some(err) => println!("  - {}: error: {err}", p.provider_id),
+                    None => println!("  - {}: {} model(s)", p.provider_id, p.models_count),
+                }
+            }
             Ok(())
         }
     }

@@ -257,6 +257,17 @@ export interface CommitReceipt {
   skipped_manual_cells: number;
 }
 
+export interface ProviderCatalogStatus {
+  provider_id: string;
+  models_count: number;
+  error: string | null;
+}
+
+export interface CatalogRefreshReport {
+  total_models: number;
+  providers: ProviderCatalogStatus[];
+}
+
 export interface ModelMapProfileDto {
   name: string;
   description: string;

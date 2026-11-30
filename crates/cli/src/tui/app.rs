@@ -958,8 +958,23 @@ impl App {
                     .get(tp.template_idx)
                     .map(|t| t.id.as_str())
                     .unwrap_or("template");
+                let has_v2_routes = !core
+                    .db()
+                    .list_tier_routes(Some(self.tool.as_str()))
+                    .unwrap_or_default()
+                    .is_empty()
+                    || !core
+                        .db()
+                        .list_tier_routes(Some("*"))
+                        .unwrap_or_default()
+                        .is_empty();
+                let v2_note = if has_v2_routes {
+                    "; note: v2 tier_routes active — use 'xfade route apply' to update v2 matrix"
+                } else {
+                    ""
+                };
                 self.message = Some(format!(
-                    "Applied {count} rule(s) from '{tpl_id}' ({})",
+                    "Applied {count} rule(s) from '{tpl_id}' ({}){v2_note}",
                     if tp.merge { "merge" } else { "replace" }
                 ));
             }
@@ -1327,9 +1342,24 @@ impl App {
             }
         };
         match res {
-            Ok(count) => {
+            Ok(report) => {
                 self.model_map_refresh_matrix(core);
-                self.message = Some(format!("Refreshed {count} catalog model(s)"));
+                let errs = report
+                    .providers
+                    .iter()
+                    .filter(|p| p.error.is_some())
+                    .count();
+                if errs > 0 {
+                    self.message = Some(format!(
+                        "Refreshed {} catalog model(s) ({errs} provider(s) failed)",
+                        report.total_models
+                    ));
+                } else {
+                    self.message = Some(format!(
+                        "Refreshed {} catalog model(s)",
+                        report.total_models
+                    ));
+                }
             }
             Err(e) => {
                 self.message = Some(format!("Catalog refresh failed: {e}"));
