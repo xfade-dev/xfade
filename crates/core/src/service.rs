@@ -694,15 +694,26 @@ impl Core {
         Arc::new(self.db.clone())
     }
 
+    fn canonical_tool_str(tool: &str) -> &str {
+        match tool.trim() {
+            "claude-code" => "claude",
+            "open-code" => "opencode",
+            "oh-my-pi" => "omp",
+            "open-claw" => "openclaw",
+            other => other,
+        }
+    }
+
     fn tool_provider_order(&self, tool: &str) -> Result<Vec<String>> {
+        let canon = Self::canonical_tool_str(tool);
         let mut order = Vec::new();
-        if let Ok(Some(tr)) = self.db.get_tool_routes(tool) {
+        if let Ok(Some(tr)) = self.db.get_tool_routes(canon) {
             order.extend(tr.0);
         } else if let Ok(Some(pr)) = self.db.get_routes() {
             order.extend(pr.0);
         }
         for p in self.list(None)? {
-            if (tool == "*" || p.tool.as_str() == tool) && !order.contains(&p.id) {
+            if (canon == "*" || p.tool.as_str() == canon) && !order.contains(&p.id) {
                 order.push(p.id);
             }
         }
@@ -710,7 +721,8 @@ impl Core {
     }
 
     fn providers_for_tool(&self, tool: &str) -> Result<Vec<Provider>> {
-        let parsed = ToolKind::ALL.into_iter().find(|k| k.as_str() == tool);
+        let canon = Self::canonical_tool_str(tool);
+        let parsed = ToolKind::ALL.into_iter().find(|k| k.as_str() == canon);
         self.list(parsed)
     }
 
