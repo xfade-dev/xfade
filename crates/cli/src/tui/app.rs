@@ -190,6 +190,20 @@ pub struct ProfilePickerState {
 }
 
 #[derive(Debug, Clone)]
+pub struct ExplainOverlayState {
+    pub query: String,
+    pub result: Option<xfade_core::router::resolver::ResolvedRoute>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SuggestOverlayState {
+    pub strategy_idx: usize,
+    pub strategies: Vec<xfade_core::router::plan::SuggestStrategy>,
+    pub plan: Option<xfade_core::router::plan::RoutePlan>,
+    pub preview: Option<xfade_core::router::plan::PlanPreview>,
+}
+
+#[derive(Debug, Clone)]
 pub struct ModelMapState {
     pub models_merge: bool,
     pub selected_row: usize,
@@ -198,6 +212,9 @@ pub struct ModelMapState {
     pub provider_choices: Vec<String>,
     pub template_picker: Option<TemplatePickerState>,
     pub profile_picker: Option<ProfilePickerState>,
+    pub matrix: Option<xfade_core::router::plan::RoutingMatrixView>,
+    pub explain_overlay: Option<ExplainOverlayState>,
+    pub suggest_overlay: Option<SuggestOverlayState>,
 }
 
 #[derive(Debug, Clone)]
@@ -614,6 +631,7 @@ impl App {
                 provider_choices.push(p.id.clone());
             }
         }
+        let matrix = core.get_routing_matrix(self.tool.as_str()).ok();
         self.model_map = Some(ModelMapState {
             models_merge,
             selected_row: 0,
@@ -622,6 +640,9 @@ impl App {
             provider_choices,
             template_picker: None,
             profile_picker: None,
+            matrix,
+            explain_overlay: None,
+            suggest_overlay: None,
         });
         self.message = None;
     }
@@ -1142,6 +1163,176 @@ impl App {
             }
             Err(e) => {
                 self.message = Some(format!("Error: {e}"));
+            }
+        }
+    }
+
+    pub fn model_map_refresh_matrix(&mut self, core: &Core) {
+        let matrix = core.get_routing_matrix(self.tool.as_str()).ok();
+        if let Some(mm) = self.model_map.as_mut() {
+            mm.matrix = matrix;
+        }
+    }
+
+    pub fn model_map_open_explain(&mut self, core: &Core) {
+        let default_query = "claude-sonnet-5-5[1m]".to_string();
+        let result = core.explain_route(self.tool.as_str(), &default_query).ok();
+        if let Some(mm) = self.model_map.as_mut() {
+            mm.template_picker = None;
+            mm.profile_picker = None;
+            mm.suggest_overlay = None;
+            mm.explain_overlay = Some(ExplainOverlayState {
+                query: default_query,
+                result,
+            });
+        }
+    }
+
+    pub fn model_map_close_explain(&mut self) {
+        if let Some(mm) = self.model_map.as_mut() {
+            mm.explain_overlay = None;
+        }
+    }
+
+    pub fn model_map_explain_char(&mut self, core: &Core, c: char) {
+        let tool_str = self.tool.as_str().to_string();
+        if let Some(ex) = self
+            .model_map
+            .as_mut()
+            .and_then(|mm| mm.explain_overlay.as_mut())
+        {
+            ex.query.push(c);
+            ex.result = core.explain_route(&tool_str, &ex.query).ok();
+        }
+    }
+
+    pub fn model_map_explain_backspace(&mut self, core: &Core) {
+        let tool_str = self.tool.as_str().to_string();
+        if let Some(ex) = self
+            .model_map
+            .as_mut()
+            .and_then(|mm| mm.explain_overlay.as_mut())
+        {
+            ex.query.pop();
+            ex.result = if ex.query.trim().is_empty() {
+                None
+            } else {
+                core.explain_route(&tool_str, &ex.query).ok()
+            };
+        }
+    }
+
+    pub fn model_map_open_suggest(&mut self, core: &Core) {
+        use xfade_core::router::plan::{ApplyOptions, SuggestStrategy};
+        let strategies = vec![
+            SuggestStrategy::CostFirst,
+            SuggestStrategy::QualityFirst,
+            SuggestStrategy::LocalFastCloudFlagship,
+        ];
+        let plan = core
+            .suggest_route_plan(self.tool.as_str(), strategies[0])
+            .ok();
+        let preview = plan
+            .as_ref()
+            .and_then(|p| core.preview_route_plan(p, &ApplyOptions::default()).ok());
+        if let Some(mm) = self.model_map.as_mut() {
+            mm.template_picker = None;
+            mm.profile_picker = None;
+            mm.explain_overlay = None;
+            mm.suggest_overlay = Some(SuggestOverlayState {
+                strategy_idx: 0,
+                strategies,
+                plan,
+                preview,
+            });
+        }
+    }
+
+    pub fn model_map_close_suggest(&mut self) {
+        if let Some(mm) = self.model_map.as_mut() {
+            mm.suggest_overlay = None;
+        }
+    }
+
+    pub fn model_map_suggest_cycle_strategy(&mut self, core: &Core) {
+        use xfade_core::router::plan::ApplyOptions;
+        let tool_str = self.tool.as_str().to_string();
+        if let Some(sg) = self
+            .model_map
+            .as_mut()
+            .and_then(|mm| mm.suggest_overlay.as_mut())
+        {
+            sg.strategy_idx = (sg.strategy_idx + 1) % sg.strategies.len();
+            let strat = sg.strategies[sg.strategy_idx];
+            sg.plan = core.suggest_route_plan(&tool_str, strat).ok();
+            sg.preview = sg
+                .plan
+                .as_ref()
+                .and_then(|p| core.preview_route_plan(p, &ApplyOptions::default()).ok());
+        }
+    }
+
+    pub fn model_map_suggest_commit(&mut self, core: &Core) {
+        use xfade_core::router::plan::ApplyOptions;
+        let plan = self
+            .model_map
+            .as_ref()
+            .and_then(|mm| mm.suggest_overlay.as_ref())
+            .and_then(|sg| sg.plan.clone());
+        let Some(plan) = plan else {
+            self.message = Some("No suggested plan available (press c to refresh catalog)".into());
+            return;
+        };
+        match core.commit_route_plan(&plan, &ApplyOptions::default()) {
+            Ok(receipt) => {
+                if let Some(mm) = self.model_map.as_mut() {
+                    mm.suggest_overlay = None;
+                }
+                self.model_map_refresh_matrix(core);
+                self.message = Some(format!(
+                    "Committed {} suggested cell(s) [undo: {}]",
+                    receipt.applied_cells, receipt.undo_snapshot_id
+                ));
+            }
+            Err(e) => {
+                self.message = Some(format!("Suggest commit failed: {e}"));
+            }
+        }
+    }
+
+    pub fn model_map_undo(&mut self, core: &Core) {
+        match core.undo_route_change(self.tool.as_str(), None) {
+            Ok(receipt) => {
+                self.model_map_refresh_matrix(core);
+                self.message = Some(format!(
+                    "Undone route change ({} cell(s) restored)",
+                    receipt.applied_cells
+                ));
+            }
+            Err(e) => {
+                self.message = Some(format!("Undo failed: {e}"));
+            }
+        }
+    }
+
+    pub fn model_map_refresh_catalog(&mut self, core: &Core) {
+        let res = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt.block_on(core.refresh_provider_catalog(None)),
+            Err(e) => {
+                self.message = Some(format!("Catalog refresh failed: {e}"));
+                return;
+            }
+        };
+        match res {
+            Ok(count) => {
+                self.model_map_refresh_matrix(core);
+                self.message = Some(format!("Refreshed {count} catalog model(s)"));
+            }
+            Err(e) => {
+                self.message = Some(format!("Catalog refresh failed: {e}"));
             }
         }
     }
@@ -3105,6 +3296,73 @@ mod tests {
         assert_eq!(
             saved["claude-sonnet-5-5[1m]"]["custom-gw"],
             "claude-sonnet-5-5"
+        );
+    }
+
+    #[test]
+    fn model_map_explain_suggest_and_undo_overlays_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = test_core(&dir);
+        core.add_provider(
+            Provider::new(
+                "devops",
+                ToolKind::ClaudeCode,
+                Some("https://api.anthropic.com".into()),
+            ),
+            Some("sk-devops"),
+        )
+        .unwrap();
+        core.db()
+            .upsert_provider_catalog_batch(
+                "devops",
+                &[
+                    "claude-opus-5-5".into(),
+                    "claude-sonnet-5-5".into(),
+                    "claude-haiku-5-5".into(),
+                ],
+            )
+            .unwrap();
+
+        let mut app = App::new(ToolKind::ClaudeCode, &core);
+        app.start_model_map(&core);
+
+        // Open L1 suggest, cycle strategy, commit
+        app.model_map_open_suggest(&core);
+        assert!(app.model_map.as_ref().unwrap().suggest_overlay.is_some());
+        app.model_map_suggest_cycle_strategy(&core);
+        app.model_map_suggest_commit(&core);
+        assert!(app.model_map.as_ref().unwrap().suggest_overlay.is_none());
+        assert_eq!(
+            core.db()
+                .list_tier_routes(Some(ToolKind::ClaudeCode.as_str()))
+                .unwrap()
+                .len(),
+            3
+        );
+
+        // Open Explain overlay and verify resolution
+        app.model_map_open_explain(&core);
+        let ex = app
+            .model_map
+            .as_ref()
+            .unwrap()
+            .explain_overlay
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            ex.result.as_ref().unwrap().candidates[0].provider_id,
+            "devops"
+        );
+        app.model_map_close_explain();
+
+        // Undo restores empty matrix
+        app.model_map_undo(&core);
+        assert_eq!(
+            core.db()
+                .list_tier_routes(Some(ToolKind::ClaudeCode.as_str()))
+                .unwrap()
+                .len(),
+            0
         );
     }
 }

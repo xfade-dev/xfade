@@ -11,6 +11,10 @@ This project follows [Semantic Versioning](https://semver.org/).
 - **feat(core,plan)**: Add declarative `RoutePlan` pipeline (`router/plan.rs`) with `PlanValidator`, `PlanSimulator` (7d offline replay), `ScopedReplace` + `manual` cell protection, pre-apply `undo` snapshots, L1 `suggest_route_plan`, and 8 unified facade methods on `Core`.
 - **feat(cli,route)**: Add `xfade route list|explain|apply|suggest|undo` and `xfade catalog refresh` commands.
 
+### Tier Routing v2 Dual-End UI (Phase 2)
+- **feat(tui,route)**: Upgrade `ModelMapState` with responsive Tier × Provider matrix / collapsed tier rows, `?` live `explain` overlay, `g` L1 `suggest` overlay with 7d impact replay, `u` one-key undo, and `c` catalog refresh.
+- **feat(gui,route)**: Register 9 Tier Routing v2 Tauri commands (`get_routing_matrix`, `explain_route`, `build_preset_plan`, `suggest_route_plan`, `preview_route_plan`, `commit_route_plan`, `undo_route_change`, `refresh_provider_catalog`, `list_model_overrides`) and refactor `ModelMapEditor.tsx` into a Tier × Provider matrix with Catalog age/refresh, cell editor, Preset/Suggest preview drawer, Explain bar, and collapsible Overrides/7d-Unmatched drawer.
+
 ## v0.15.3 — 2026-11-30
 
 ### Phase 0: Template Isolation, Family-Only Claude Template & Hyphenated IDs

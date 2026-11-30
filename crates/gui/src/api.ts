@@ -1,21 +1,28 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AddProviderInput,
+  CommitReceipt,
   ConfigDto,
   ConfigInput,
   ModelMapDto,
   ModelMapProfileDto,
   ModelMapTemplateDto,
   ModelMappingDto,
+  ModelOverrideRow,
+  PlanPreview,
   PresetDto,
   Provider,
   ProviderProtocol,
   ProxyStatus,
   RequestLog,
+  ResolvedRoute,
+  RoutePlan,
   RoutesDto,
+  RoutingMatrixView,
   SecurityDoctorReport,
   StatsGroupBy,
   StatsRow,
+  SuggestStrategy,
   TemplatePreviewDto,
   TemplateSyncDto,
   ToolKind,
@@ -172,3 +179,40 @@ export const deleteModelMapProfile = (name: string) =>
 export const securityDoctor = () => invoke<SecurityDoctorReport>("security_doctor");
 
 export const securityDoctorFix = () => invoke<string[]>("security_doctor_fix");
+
+export const getRoutingMatrix = (tool: string) =>
+  invoke<RoutingMatrixView>("get_routing_matrix", { tool });
+
+export const explainRoute = (tool: string, rawModel: string) =>
+  invoke<ResolvedRoute>("explain_route", { tool, rawModel });
+
+export const buildPresetPlan = (
+  presetId: string,
+  tool: string,
+  providerId?: string,
+  replaceAll = false
+) =>
+  invoke<RoutePlan>("build_preset_plan", {
+    presetId,
+    tool,
+    providerId: providerId ?? null,
+    replaceAll,
+  });
+
+export const suggestRoutePlan = (tool: string, strategy: SuggestStrategy) =>
+  invoke<RoutePlan>("suggest_route_plan", { tool, strategy });
+
+export const previewRoutePlan = (plan: RoutePlan, forceOverwriteManual = false) =>
+  invoke<PlanPreview>("preview_route_plan", { plan, forceOverwriteManual });
+
+export const commitRoutePlan = (plan: RoutePlan, forceOverwriteManual = false) =>
+  invoke<CommitReceipt>("commit_route_plan", { plan, forceOverwriteManual });
+
+export const undoRouteChange = (tool: string, snapshotId?: string) =>
+  invoke<CommitReceipt>("undo_route_change", { tool, snapshotId: snapshotId ?? null });
+
+export const refreshProviderCatalog = (providerId?: string) =>
+  invoke<number>("refresh_provider_catalog", { providerId: providerId ?? null });
+
+export const listModelOverrides = (tool?: string) =>
+  invoke<ModelOverrideRow[]>("list_model_overrides", { tool: tool ?? null });

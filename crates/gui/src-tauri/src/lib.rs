@@ -62,6 +62,15 @@ pub fn run() {
             commands::delete_model_map_profile,
             commands::security_doctor,
             commands::security_doctor_fix,
+            commands::get_routing_matrix,
+            commands::explain_route,
+            commands::build_preset_plan,
+            commands::suggest_route_plan,
+            commands::preview_route_plan,
+            commands::commit_route_plan,
+            commands::undo_route_change,
+            commands::refresh_provider_catalog,
+            commands::list_model_overrides,
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {

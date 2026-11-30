@@ -98,6 +98,165 @@ export interface TemplateSyncDto {
   output_path: string;
 }
 
+export type RouteSource = "manual" | "preset" | "probe" | "ai";
+export type SuggestStrategy = "quality_first" | "cost_first" | "local_fast_cloud_flagship";
+
+export interface MatrixCellView {
+  tier: ModelTier;
+  provider_id: string;
+  upstream_model: string;
+  priority: number | null;
+  source: RouteSource;
+  in_catalog: boolean;
+  circuit_open: boolean;
+}
+
+export interface RedundantOverride {
+  tool: string;
+  client_model: string;
+  provider_id: string;
+  upstream_model: string;
+  covered_by_tier: ModelTier;
+}
+
+export interface UnmatchedModelSummary {
+  model: string;
+  count: number;
+}
+
+export interface RoutingMatrixView {
+  tool: string;
+  provider_order: string[];
+  cells: MatrixCellView[];
+  override_count: number;
+  redundant_overrides: RedundantOverride[];
+  recent_unmatched: UnmatchedModelSummary[];
+  catalog_fetched_at: number | null;
+  latest_undo_snapshot_id: string | null;
+}
+
+export interface ModelOverrideRow {
+  tool: string;
+  client_model: string;
+  provider_id: string;
+  upstream_model: string;
+  priority: number | null;
+  source: RouteSource;
+  updated_at: number;
+}
+
+export interface RouteCandidate {
+  provider_id: string;
+  upstream_model: string;
+  effective_priority: number;
+  source: RouteSource;
+  circuit_open: boolean;
+  in_catalog: boolean;
+}
+
+export interface ResolvedRoute {
+  tool: string;
+  normalized: {
+    raw: string;
+    canonical: string;
+    min_context: number | null;
+    inferred_tier: ModelTier | null;
+  };
+  matched_layer:
+    | { kind: "exact_override" }
+    | { kind: "normalized_override" }
+    | { kind: "tier"; tier: ModelTier; fallback_global_tool: boolean }
+    | { kind: "passthrough" };
+  candidates: RouteCandidate[];
+  sticky_locked: boolean;
+  trace: { stage: string; detail: string }[];
+}
+
+export interface RoutePlan {
+  plan_version: number;
+  tool: string;
+  scope:
+    | { kind: "partial_upsert" }
+    | { kind: "scoped_replace"; tiers: ModelTier[]; providers: string[] }
+    | { kind: "replace_all_tool" };
+  origin:
+    | { kind: "preset"; preset_id: string }
+    | { kind: "manual" }
+    | { kind: "auto_rule"; strategy: string }
+    | { kind: "ai_assisted"; model: string; prompt: string | null };
+  cell_ops: Array<
+    | {
+        op: "upsert";
+        tier: ModelTier;
+        provider_id: string;
+        upstream_model: string;
+        priority: number | null;
+        weight: number | null;
+      }
+    | { op: "remove"; tier: ModelTier; provider_id: string }
+  >;
+  override_ops: Array<
+    | {
+        op: "upsert";
+        client_model: string;
+        provider_id: string;
+        upstream_model: string;
+        priority: number | null;
+      }
+    | { op: "remove"; client_model: string; provider_id: string }
+  >;
+  rationale: { target: string; reason: string; confidence: number }[];
+}
+
+export interface CellDiffEntry {
+  tier: ModelTier;
+  provider_id: string;
+  action:
+    | { action: "add"; after: string; priority: number | null }
+    | {
+        action: "update";
+        before: string;
+        after: string;
+        before_priority: number | null;
+        after_priority: number | null;
+      }
+    | { action: "remove"; before: string }
+    | { action: "kept_manual"; current: string; skipped_proposed: string }
+    | { action: "unchanged"; current: string };
+}
+
+export interface ValidationIssue {
+  severity: "error" | "warning";
+  code: string;
+  target: string;
+  message: string;
+}
+
+export interface ImpactReport {
+  window_days: number;
+  replayed_requests: number;
+  unmatched_before: number;
+  unmatched_after: number;
+  estimated_cost_usd_before: number;
+  estimated_cost_usd_after: number;
+  high_risk_changes: number;
+}
+
+export interface PlanPreview {
+  tool: string;
+  cell_diffs: CellDiffEntry[];
+  override_diffs_count: number;
+  issues: ValidationIssue[];
+  impact: ImpactReport | null;
+  can_commit: boolean;
+}
+
+export interface CommitReceipt {
+  undo_snapshot_id: string;
+  applied_cells: number;
+  skipped_manual_cells: number;
+}
+
 export interface ModelMapProfileDto {
   name: string;
   description: string;
