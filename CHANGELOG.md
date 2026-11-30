@@ -2,7 +2,7 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## v0.15.3 — 2026-11-30
 
 ### Phase 0: Template Isolation, Family-Only Claude Template & Hyphenated IDs
 - **fix(core,model-map)**: Support `XFADE_CONFIG_DIR` in `custom_templates_path()` (and isolate CLI integration tests via `XFADE_CONFIG_DIR`) so tests never read host `~/.config/xfade/model_map_templates.json`.
