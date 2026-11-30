@@ -554,6 +554,17 @@ enum RouteCmd {
         #[arg(long)]
         snapshot: Option<String>,
     },
+    /// Remove a single cell from a tool's tier matrix
+    Remove {
+        #[arg(long, default_value = "claude")]
+        tool: String,
+        #[arg(long)]
+        tier: String,
+        #[arg(long)]
+        provider: String,
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2287,6 +2298,70 @@ fn cmd_route(core: &Core, cmd: RouteCmd) -> Result<(), CoreError> {
             );
             Ok(())
         }
+        RouteCmd::Remove {
+            tool,
+            tier,
+            provider,
+            yes,
+        } => {
+            use xfade_core::model_alias::Tier;
+            use xfade_core::router::plan::{
+                ApplyOptions, ApplyScope, PlanOrigin, RouteCellOp, RoutePlan,
+            };
+
+            let parsed_tier = match tier.trim().to_ascii_lowercase().as_str() {
+                "flagship" => Tier::Flagship,
+                "balanced" => Tier::Balanced,
+                "fast" => Tier::Fast,
+                "aux" => Tier::Aux,
+                other => {
+                    return Err(CoreError::ConfigParse {
+                        path: "tier".into(),
+                        msg: format!(
+                            "unknown tier '{other}' (expected flagship, balanced, fast, or aux)"
+                        ),
+                    });
+                }
+            };
+            let plan = RoutePlan {
+                plan_version: 1,
+                tool: tool.clone(),
+                scope: ApplyScope::PartialUpsert,
+                origin: PlanOrigin::Manual,
+                cell_ops: vec![RouteCellOp::Remove {
+                    tier: parsed_tier,
+                    provider_id: provider.clone(),
+                }],
+                override_ops: Vec::new(),
+                rationale: Vec::new(),
+            };
+            let opts = ApplyOptions::default();
+            let preview = core.preview_route_plan(&plan, &opts)?;
+            println!(
+                "Preview remove {}/{} for '{}': {} diff(s), {} issue(s)",
+                parsed_tier.as_str(),
+                provider,
+                tool,
+                preview.cell_diffs.len(),
+                preview.issues.len()
+            );
+            for issue in &preview.issues {
+                println!(
+                    "  [{:?}] {} ({}): {}",
+                    issue.severity, issue.code, issue.target, issue.message
+                );
+            }
+            if !yes {
+                println!("Dry-run preview only; pass --yes to commit.");
+                return Ok(());
+            }
+            let receipt = core.commit_route_plan(&plan, &opts)?;
+            println!(
+                "Committed removal (applied_cells={}, undo snapshot: {})",
+                receipt.applied_cells, receipt.undo_snapshot_id
+            );
+            Ok(())
+        }
     }
 }
 
@@ -3885,7 +3960,7 @@ mod tests {
             &core,
             ModelMapTemplateCmd::Apply {
                 template_id: "claude-code-standard".into(),
-                provider: "deepseek".into(),
+                provider: "anthropic".into(),
                 probe: false,
                 replace: true,
                 merge: false,
@@ -3900,7 +3975,7 @@ mod tests {
             &core,
             ModelMapTemplateCmd::Apply {
                 template_id: "claude-code-standard".into(),
-                provider: "deepseek".into(),
+                provider: "anthropic".into(),
                 probe: false,
                 replace: true,
                 merge: false,
