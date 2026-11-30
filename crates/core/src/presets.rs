@@ -25,7 +25,7 @@ fn p(id: &str, label: &str, base_url: Option<&str>, extra: serde_json::Value) ->
     }
 }
 
-/// OpenAI-protocol presets shared by Pi/OMP/Aider/Cline (OpenRouter/Kimi/DeepSeek).
+/// OpenAI-protocol presets shared by Pi/OMP/Aider/Cline (OpenRouter/Kimi/DeepSeek/GLM/Qwen/MiniMax).
 fn openai_presets() -> Vec<Preset> {
     vec![
         p(
@@ -45,6 +45,24 @@ fn openai_presets() -> Vec<Preset> {
             "DeepSeek",
             Some("https://api.deepseek.com"),
             serde_json::Value::Null,
+        ),
+        p(
+            "glm-direct",
+            "GLM (Zhipu direct)",
+            Some("https://open.bigmodel.cn/api/paas/v4"),
+            serde_json::json!({"model": "glm-5.3"}),
+        ),
+        p(
+            "qwen",
+            "Qwen (DashScope)",
+            Some("https://dashscope.aliyuncs.com/compatible-mode/v1"),
+            serde_json::json!({"model": "qwen3.8-max"}),
+        ),
+        p(
+            "minimax",
+            "MiniMax",
+            Some("https://api.minimax.chat/v1"),
+            serde_json::json!({"model": "MiniMax-M3.1-Flash"}),
         ),
     ]
 }
@@ -99,6 +117,24 @@ pub fn presets_for(tool: ToolKind) -> Vec<Preset> {
                     Some("https://api.moonshot.cn/v1"),
                     serde_json::json!({"wire_api": "responses"}),
                 ),
+                p(
+                    "glm-direct",
+                    "GLM (Zhipu direct)",
+                    Some("https://open.bigmodel.cn/api/paas/v4"),
+                    serde_json::json!({"wire_api": "chat", "model": "glm-5.3"}),
+                ),
+                p(
+                    "qwen",
+                    "Qwen (DashScope)",
+                    Some("https://dashscope.aliyuncs.com/compatible-mode/v1"),
+                    serde_json::json!({"wire_api": "chat", "model": "qwen3.8-max"}),
+                ),
+                p(
+                    "minimax",
+                    "MiniMax",
+                    Some("https://api.minimax.chat/v1"),
+                    serde_json::json!({"wire_api": "chat", "model": "MiniMax-M3.1-Flash"}),
+                ),
             ]);
         }
         ToolKind::OpenCode => {
@@ -114,6 +150,24 @@ pub fn presets_for(tool: ToolKind) -> Vec<Preset> {
                     "Kimi (Moonshot)",
                     Some("https://api.moonshot.cn/v1"),
                     serde_json::Value::Null,
+                ),
+                p(
+                    "glm-direct",
+                    "GLM (Zhipu direct)",
+                    Some("https://open.bigmodel.cn/api/paas/v4"),
+                    serde_json::json!({"model": "glm-5.3"}),
+                ),
+                p(
+                    "qwen",
+                    "Qwen (DashScope)",
+                    Some("https://dashscope.aliyuncs.com/compatible-mode/v1"),
+                    serde_json::json!({"model": "qwen3.8-max"}),
+                ),
+                p(
+                    "minimax",
+                    "MiniMax",
+                    Some("https://api.minimax.chat/v1"),
+                    serde_json::json!({"model": "MiniMax-M3.1-Flash"}),
                 ),
             ]);
         }
@@ -140,6 +194,24 @@ pub fn presets_for(tool: ToolKind) -> Vec<Preset> {
                     Some("https://api.deepseek.com"),
                     serde_json::json!({"model": "deepseek-chat"}),
                 ),
+                p(
+                    "glm-direct",
+                    "GLM (Zhipu direct)",
+                    Some("https://open.bigmodel.cn/api/paas/v4"),
+                    serde_json::json!({"model": "glm-5.3"}),
+                ),
+                p(
+                    "qwen",
+                    "Qwen (DashScope)",
+                    Some("https://dashscope.aliyuncs.com/compatible-mode/v1"),
+                    serde_json::json!({"model": "qwen3.8-max"}),
+                ),
+                p(
+                    "minimax",
+                    "MiniMax",
+                    Some("https://api.minimax.chat/v1"),
+                    serde_json::json!({"model": "MiniMax-M3.1-Flash"}),
+                ),
             ]);
         }
         ToolKind::OpenClaw => {
@@ -162,6 +234,24 @@ pub fn presets_for(tool: ToolKind) -> Vec<Preset> {
                     Some("https://api.deepseek.com"),
                     serde_json::json!({"model": "deepseek-chat"}),
                 ),
+                p(
+                    "glm-direct",
+                    "GLM (Zhipu direct)",
+                    Some("https://open.bigmodel.cn/api/paas/v4"),
+                    serde_json::json!({"model": "glm-5.3"}),
+                ),
+                p(
+                    "qwen",
+                    "Qwen (DashScope)",
+                    Some("https://dashscope.aliyuncs.com/compatible-mode/v1"),
+                    serde_json::json!({"model": "qwen3.8-max"}),
+                ),
+                p(
+                    "minimax",
+                    "MiniMax",
+                    Some("https://api.minimax.chat/v1"),
+                    serde_json::json!({"model": "MiniMax-M3.1-Flash"}),
+                ),
             ]);
         }
         ToolKind::Agy => {
@@ -169,7 +259,7 @@ pub fn presets_for(tool: ToolKind) -> Vec<Preset> {
                 "google-ai-studio",
                 "Google AI Studio (Gemini API)",
                 Some("https://generativelanguage.googleapis.com"),
-                serde_json::json!({"model": "gemini-2.5-pro"}),
+                serde_json::json!({"model": "gemini-4-hydrogen"}),
             )]);
         }
     }

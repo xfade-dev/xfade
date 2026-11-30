@@ -17,6 +17,7 @@ import type {
   StatsGroupBy,
   StatsRow,
   TemplatePreviewDto,
+  TemplateSyncDto,
   ToolKind,
   UpdateProviderInput,
 } from "./types";
@@ -135,6 +136,12 @@ export const setModelsMerge = (enabled: boolean) =>
 
 export const listModelMapTemplates = () =>
   invoke<ModelMapTemplateDto[]>("list_model_map_templates");
+
+export const syncModelMapTemplates = (url?: string, dryRun = false) =>
+  invoke<TemplateSyncDto>("sync_model_map_templates", {
+    url: url ?? null,
+    dry_run: dryRun,
+  });
 
 export const previewModelMapTemplate = (
   templateId: string,

@@ -482,6 +482,18 @@ enum ModelMapCmd {
         #[command(subcommand)]
         cmd: ModelMapProfileCmd,
     },
+    /// Synchronize model map templates from OpenRouter catalog or a remote templates JSON
+    Sync {
+        /// Custom OpenRouter-compatible models URL or remote model_map_templates.json URL
+        #[arg(long)]
+        url: Option<String>,
+        /// Preview synced template updates without writing ~/.config/xfade/model_map_templates.json
+        #[arg(long)]
+        dry_run: bool,
+        /// Remove synced custom templates file and restore built-in defaults
+        #[arg(long, conflicts_with = "url")]
+        reset: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2125,7 +2137,48 @@ fn cmd_model_map(core: &Core, cmd: ModelMapCmd) -> Result<(), CoreError> {
         }
         ModelMapCmd::Template { cmd } => cmd_model_map_template(core, cmd),
         ModelMapCmd::Profile { cmd } => cmd_model_map_profile(core, cmd),
+        ModelMapCmd::Sync {
+            url,
+            dry_run,
+            reset,
+        } => cmd_model_map_sync(url.as_deref(), dry_run, reset),
     }
+}
+
+fn cmd_model_map_sync(url: Option<&str>, dry_run: bool, reset: bool) -> Result<(), CoreError> {
+    use xfade_core::model_map_templates::{
+        reset_custom_templates, sync_model_map_templates, TemplateSyncSource,
+    };
+    if reset {
+        let removed = reset_custom_templates()?;
+        if removed {
+            println!("Removed synced model map templates; restored built-in defaults.");
+        } else {
+            println!("No synced model map templates file found; already using built-in defaults.");
+        }
+        return Ok(());
+    }
+    let target = url.unwrap_or(xfade_core::proxy::DEFAULT_OPENROUTER_MODELS_URL);
+    println!("Syncing model map templates from {target}...");
+    let rt = tokio::runtime::Runtime::new()
+        .map_err(|e| CoreError::Proxy(format!("failed to start tokio runtime: {e}")))?;
+    let res = rt.block_on(sync_model_map_templates(url, dry_run))?;
+    let kind_str = match res.source_kind {
+        TemplateSyncSource::OpenRouterCatalog => "OpenRouter catalog",
+        TemplateSyncSource::RemoteManifest => "remote template manifest",
+    };
+    if dry_run {
+        println!(
+            "Dry-run ({kind_str}, {} models inspected): {} template(s) would be written to {}",
+            res.models_inspected, res.templates_updated, res.output_path
+        );
+    } else {
+        println!(
+            "Synced {} template(s) from {kind_str} ({} models inspected) -> {}",
+            res.templates_updated, res.models_inspected, res.output_path
+        );
+    }
+    Ok(())
 }
 
 fn cmd_model_map_template(core: &Core, cmd: ModelMapTemplateCmd) -> Result<(), CoreError> {
@@ -3410,6 +3463,32 @@ mod tests {
                 cmd: ModelMapCmd::Clear,
             }) => {}
             _ => panic!("expected ModelMapCmd::Clear"),
+        }
+
+        // Test sync
+        let cli_sync = Cli::try_parse_from([
+            "xfade",
+            "model-map",
+            "sync",
+            "--url",
+            "https://example.com/models.json",
+            "--dry-run",
+        ])
+        .unwrap();
+        match cli_sync.cmd {
+            Some(Cmd::ModelMap {
+                cmd:
+                    ModelMapCmd::Sync {
+                        url,
+                        dry_run,
+                        reset,
+                    },
+            }) => {
+                assert_eq!(url.as_deref(), Some("https://example.com/models.json"));
+                assert!(dry_run);
+                assert!(!reset);
+            }
+            _ => panic!("expected ModelMapCmd::Sync"),
         }
     }
 

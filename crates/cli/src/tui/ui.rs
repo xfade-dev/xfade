@@ -1538,6 +1538,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 ("↑/↓", "template"),
                 ("←/→", "provider"),
                 ("p", "probe"),
+                ("s", "sync"),
                 ("Space", "mode"),
                 ("Enter", "apply"),
                 ("Esc", "back"),

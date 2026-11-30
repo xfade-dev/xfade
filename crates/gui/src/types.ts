@@ -88,6 +88,16 @@ export interface TemplatePreviewDto {
   probe_error: string | null;
 }
 
+export type TemplateSyncSource = "open_router_catalog" | "remote_manifest";
+
+export interface TemplateSyncDto {
+  source_url: string;
+  source_kind: TemplateSyncSource;
+  templates_updated: number;
+  models_inspected: number;
+  output_path: string;
+}
+
 export interface ModelMapProfileDto {
   name: string;
   description: string;

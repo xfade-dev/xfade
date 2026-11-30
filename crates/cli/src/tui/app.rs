@@ -861,6 +861,42 @@ impl App {
         }
     }
 
+    pub fn model_map_template_sync(&mut self) {
+        let res = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt.block_on(xfade_core::model_map_templates::sync_model_map_templates(
+                None, false,
+            )),
+            Err(e) => {
+                self.message = Some(format!("Sync failed: {e}"));
+                return;
+            }
+        };
+        match res {
+            Ok(stats) => {
+                let updated = xfade_core::model_map_templates::all_templates();
+                if let Some(mm) = self.model_map.as_mut() {
+                    if let Some(tp) = mm.template_picker.as_mut() {
+                        tp.templates = updated;
+                        if tp.template_idx >= tp.templates.len() {
+                            tp.template_idx = 0;
+                        }
+                    }
+                }
+                self.model_map_template_refresh_preview();
+                self.message = Some(format!(
+                    "Synced {} template(s) ({} models inspected)",
+                    stats.templates_updated, stats.models_inspected
+                ));
+            }
+            Err(e) => {
+                self.message = Some(format!("Template sync failed: {e}"));
+            }
+        }
+    }
+
     pub fn model_map_template_apply(&mut self, core: &Core) {
         let Some(tp) = self
             .model_map

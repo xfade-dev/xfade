@@ -20,6 +20,7 @@ import {
   setModelMapping,
   setModelsMerge,
   switchModelMapProfile,
+  syncModelMapTemplates,
 } from "../api";
 import Toast from "./Toast";
 
@@ -68,6 +69,7 @@ export default function ModelMapEditor() {
   const [probeError, setProbeError] = useState<string | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [applying, setApplying] = useState(false);
+  const [syncingTemplates, setSyncingTemplates] = useState(false);
   const datalistId = useId();
 
   const load = useCallback(() => {
@@ -432,12 +434,43 @@ export default function ModelMapEditor() {
           <div className="bg-white rounded-lg shadow-xl w-[720px] max-w-full max-h-[90vh] flex flex-col p-5">
             <div className="flex items-center justify-between mb-3">
               <h3 className="text-lg font-semibold">Apply Model Map Template</h3>
-              <button
-                className="text-sm text-gray-500 hover:text-gray-800"
-                onClick={() => setTplOpen(false)}
-              >
-                ✕
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  className="px-2.5 py-1 text-xs rounded border border-gray-300 text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+                  disabled={syncingTemplates}
+                  onClick={async () => {
+                    setSyncingTemplates(true);
+                    try {
+                      const res = await syncModelMapTemplates();
+                      const list = await listModelMapTemplates();
+                      setTemplates(list);
+                      const nextId = list.some((t) => t.id === tplId)
+                        ? tplId
+                        : list[0]?.id ?? "";
+                      setTplId(nextId);
+                      if (nextId) {
+                        await runPreview(nextId, tplProvider, tplProvider !== "*");
+                      }
+                      setToast({
+                        message: `Synced ${res.templates_updated} templates (${res.models_inspected} models)`,
+                        kind: "success",
+                      });
+                    } catch (e) {
+                      setToast({ message: String(e), kind: "error" });
+                    } finally {
+                      setSyncingTemplates(false);
+                    }
+                  }}
+                >
+                  {syncingTemplates ? "Syncing…" : "Sync Latest"}
+                </button>
+                <button
+                  className="text-sm text-gray-500 hover:text-gray-800"
+                  onClick={() => setTplOpen(false)}
+                >
+                  ✕
+                </button>
+              </div>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-3">
