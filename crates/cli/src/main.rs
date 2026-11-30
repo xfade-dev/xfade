@@ -3622,7 +3622,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(core.db().get_model_mappings().unwrap().len(), 6);
+        assert_eq!(core.db().get_model_mappings().unwrap().len(), 3);
         assert_eq!(core.db().list_model_map_profiles().unwrap().len(), 1);
 
         // 8. Profile ls / save / use / rm
@@ -3636,7 +3636,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(core.db().get_model_mappings().unwrap().len(), 6);
+        assert_eq!(core.db().get_model_mappings().unwrap().len(), 3);
         cmd_model_map_profile(
             &core,
             ModelMapProfileCmd::Rm {

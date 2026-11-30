@@ -2,6 +2,13 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Phase 0: Template Isolation, Family-Only Claude Template & Hyphenated IDs
+- **fix(core,model-map)**: Support `XFADE_CONFIG_DIR` in `custom_templates_path()` (and isolate CLI integration tests via `XFADE_CONFIG_DIR`) so tests never read host `~/.config/xfade/model_map_templates.json`.
+- **fix(core,model-map)**: Prevent stale/corrupt `model_map_templates.json` entries from overwriting built-in template IDs (`all_templates_from_path`), ensuring binary upgrades immediately expose updated built-in templates.
+- **fix(core,model-map)**: Converge `claude-code-standard` to family-only rules (`opus`, `sonnet`, `haiku`) and use Anthropic's hyphenated IDs (`claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`) in built-in vendor fallbacks.
+
 ## v0.15.2 — 2026-11-30
 
 ### Versioned Alias Normalization, Claude Family Fallback, Replace Safety & Test Daemon Isolation

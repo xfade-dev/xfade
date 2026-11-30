@@ -99,15 +99,22 @@ fn rule(
     }
 }
 
-/// Built-in templates shipped with `xfade`, merged with optional user templates
-/// from `~/.config/xfade/model_map_templates.json`.
+/// Built-in templates shipped with `xfade`, merged with optional user-defined
+/// custom templates from `$XFADE_CONFIG_DIR/xfade/model_map_templates.json`
+/// (or `~/.config/xfade/model_map_templates.json`).
+///
+/// Built-in template IDs always come from the current binary so stale snapshots
+/// on disk never shadow upgraded built-in defaults.
 pub fn all_templates() -> Vec<ModelMapTemplate> {
+    let path = custom_templates_path();
+    all_templates_from_path(path.as_deref())
+}
+
+pub fn all_templates_from_path(custom_path: Option<&std::path::Path>) -> Vec<ModelMapTemplate> {
     let mut templates = builtin_templates();
-    if let Some(custom) = load_custom_templates() {
+    if let Some(custom) = custom_path.and_then(load_custom_templates_from) {
         for t in custom {
-            if let Some(pos) = templates.iter().position(|existing| existing.id == t.id) {
-                templates[pos] = t;
-            } else {
+            if !templates.iter().any(|existing| existing.id == t.id) {
                 templates.push(t);
             }
         }
@@ -122,8 +129,8 @@ pub fn find_template(id: &str) -> Option<ModelMapTemplate> {
 
 pub fn builtin_templates() -> Vec<ModelMapTemplate> {
     let opus_vendors: &[(&str, &str)] = &[
-        ("anthropic", "claude-opus-5.5"),
-        ("openrouter", "anthropic/claude-opus-5.5"),
+        ("anthropic", "claude-opus-5-5"),
+        ("openrouter", "anthropic/claude-opus-5-5"),
         ("deepseek", "deepseek-v4-pro"),
         ("glm", "glm-5.3"),
         ("kimi", "kimi-k3.1-pro"),
@@ -133,8 +140,8 @@ pub fn builtin_templates() -> Vec<ModelMapTemplate> {
         ("minimax", "MiniMax-M3"),
     ];
     let sonnet_vendors: &[(&str, &str)] = &[
-        ("anthropic", "claude-sonnet-5.5"),
-        ("openrouter", "anthropic/claude-sonnet-5.5"),
+        ("anthropic", "claude-sonnet-5-5"),
+        ("openrouter", "anthropic/claude-sonnet-5-5"),
         ("deepseek", "deepseek-v4.1-flash"),
         ("glm", "glm-5.3"),
         ("kimi", "kimi-k2.5"),
@@ -144,8 +151,8 @@ pub fn builtin_templates() -> Vec<ModelMapTemplate> {
         ("minimax", "MiniMax-M3"),
     ];
     let haiku_vendors: &[(&str, &str)] = &[
-        ("anthropic", "claude-haiku-5.5"),
-        ("openrouter", "anthropic/claude-haiku-5.5"),
+        ("anthropic", "claude-haiku-5-5"),
+        ("openrouter", "anthropic/claude-haiku-5-5"),
         ("deepseek", "deepseek-v4.1-flash"),
         ("glm", "glm-5.3-flash"),
         ("kimi", "kimi-k2.5"),
@@ -159,48 +166,26 @@ pub fn builtin_templates() -> Vec<ModelMapTemplate> {
         ModelMapTemplate {
             id: "claude-code-standard".into(),
             name: "Claude Code Standard".into(),
-            description: "Map Opus/Sonnet/Haiku aliases (full & short) to matched upstream models"
-                .into(),
+            description: "Map Opus/Sonnet/Haiku family aliases to matched upstream models".into(),
             client_tool: Some(ToolKind::ClaudeCode),
             rules: vec![
-                rule(
-                    "claude-opus-4",
-                    ModelTier::Flagship,
-                    &[
-                        "claude-opus-5.5",
-                        "claude-opus-5",
-                        "claude-opus-4",
-                        "claude-opus",
-                    ],
-                    opus_vendors,
-                ),
                 rule(
                     "opus",
                     ModelTier::Flagship,
                     &[
+                        "claude-opus-5-5",
                         "claude-opus-5.5",
                         "claude-opus-5",
                         "claude-opus-4",
                         "claude-opus",
                     ],
                     opus_vendors,
-                ),
-                rule(
-                    "claude-sonnet-4",
-                    ModelTier::Balanced,
-                    &[
-                        "claude-sonnet-5.5",
-                        "claude-sonnet-5",
-                        "claude-sonnet-4",
-                        "claude-3-7-sonnet",
-                        "claude-sonnet",
-                    ],
-                    sonnet_vendors,
                 ),
                 rule(
                     "sonnet",
                     ModelTier::Balanced,
                     &[
+                        "claude-sonnet-5-5",
                         "claude-sonnet-5.5",
                         "claude-sonnet-5",
                         "claude-sonnet-4",
@@ -210,21 +195,10 @@ pub fn builtin_templates() -> Vec<ModelMapTemplate> {
                     sonnet_vendors,
                 ),
                 rule(
-                    "claude-haiku-4-5",
-                    ModelTier::Fast,
-                    &[
-                        "claude-haiku-5.5",
-                        "claude-haiku-5",
-                        "claude-haiku-4-5",
-                        "claude-3-5-haiku",
-                        "claude-haiku",
-                    ],
-                    haiku_vendors,
-                ),
-                rule(
                     "haiku",
                     ModelTier::Fast,
                     &[
+                        "claude-haiku-5-5",
                         "claude-haiku-5.5",
                         "claude-haiku-5",
                         "claude-haiku-4-5",
@@ -253,7 +227,7 @@ pub fn builtin_templates() -> Vec<ModelMapTemplate> {
                         ("deepseek", "deepseek-v4-pro"),
                         ("kimi", "kimi-k3.1-pro"),
                         ("glm", "glm-5.3"),
-                        ("anthropic", "claude-opus-5.5"),
+                        ("anthropic", "claude-opus-5-5"),
                         ("gemini", "gemini-4-carbon"),
                         ("qwen", "qwen3.8-max"),
                         ("minimax", "MiniMax-M3"),
@@ -269,7 +243,7 @@ pub fn builtin_templates() -> Vec<ModelMapTemplate> {
                         ("deepseek", "deepseek-v4.1-flash"),
                         ("kimi", "kimi-k2.5"),
                         ("glm", "glm-5.3"),
-                        ("anthropic", "claude-sonnet-5.5"),
+                        ("anthropic", "claude-sonnet-5-5"),
                         ("gemini", "gemini-4-hydrogen"),
                         ("qwen", "qwen-max"),
                         ("minimax", "MiniMax-M3"),
@@ -285,7 +259,7 @@ pub fn builtin_templates() -> Vec<ModelMapTemplate> {
                         ("deepseek", "deepseek-v4.1-flash"),
                         ("kimi", "kimi-k2.5"),
                         ("glm", "glm-5.3-flash"),
-                        ("anthropic", "claude-haiku-5.5"),
+                        ("anthropic", "claude-haiku-5-5"),
                         ("gemini", "gemini-4-carbon"),
                         ("qwen", "qwen3.8-flash"),
                         ("minimax", "MiniMax-M3.1-Flash"),
@@ -301,7 +275,7 @@ pub fn builtin_templates() -> Vec<ModelMapTemplate> {
                         ("deepseek", "deepseek-v4.1-flash"),
                         ("kimi", "kimi-k2.5"),
                         ("glm", "glm-5.3-flash"),
-                        ("anthropic", "claude-haiku-5.5"),
+                        ("anthropic", "claude-haiku-5-5"),
                         ("gemini", "gemini-4-carbon"),
                         ("qwen", "qwen3.8-flash"),
                         ("minimax", "MiniMax-M3.1-Flash"),
@@ -322,7 +296,7 @@ pub fn builtin_templates() -> Vec<ModelMapTemplate> {
                     &[
                         ("gemini", "gemini-4-neon"),
                         ("openrouter", "google/gemini-4-neon"),
-                        ("anthropic", "claude-opus-5.5"),
+                        ("anthropic", "claude-opus-5-5"),
                         ("openai", "gpt-6.2-astra"),
                         ("deepseek", "deepseek-v4-pro"),
                     ],
@@ -340,7 +314,7 @@ pub fn builtin_templates() -> Vec<ModelMapTemplate> {
                     &[
                         ("gemini", "gemini-4-hydrogen"),
                         ("openrouter", "google/gemini-4-hydrogen"),
-                        ("anthropic", "claude-sonnet-5.5"),
+                        ("anthropic", "claude-sonnet-5-5"),
                         ("openai", "gpt-6.2-sol"),
                         ("deepseek", "deepseek-v4.1-flash"),
                     ],
@@ -357,7 +331,7 @@ pub fn builtin_templates() -> Vec<ModelMapTemplate> {
                     &[
                         ("gemini", "gemini-4-carbon"),
                         ("openrouter", "google/gemini-4-carbon"),
-                        ("anthropic", "claude-haiku-5.5"),
+                        ("anthropic", "claude-haiku-5-5"),
                         ("openai", "gpt-6-luna"),
                         ("deepseek", "deepseek-v4.1-flash"),
                         ("glm", "glm-5.3-flash"),
@@ -482,12 +456,14 @@ pub fn builtin_templates() -> Vec<ModelMapTemplate> {
 }
 
 fn custom_templates_path() -> Option<PathBuf> {
-    let base = dirs::config_dir()?;
+    let base = std::env::var_os("XFADE_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::config_dir)?;
     Some(base.join("xfade").join("model_map_templates.json"))
 }
 
-fn load_custom_templates() -> Option<Vec<ModelMapTemplate>> {
-    let path = custom_templates_path()?;
+fn load_custom_templates_from(path: &std::path::Path) -> Option<Vec<ModelMapTemplate>> {
     let raw = std::fs::read_to_string(path).ok()?;
     serde_json::from_str::<Vec<ModelMapTemplate>>(&raw).ok()
 }
@@ -1152,7 +1128,7 @@ mod tests {
             Some("https://openrouter.ai/api/v1"),
             &catalog,
         );
-        assert_eq!(resolved.len(), 6);
+        assert_eq!(resolved.len(), 3);
         let sonnet = resolved
             .iter()
             .find(|r| r.client_alias == "sonnet")
@@ -1371,5 +1347,56 @@ mod tests {
                 .upstream_model,
             "MiniMax-M3.1-Flash"
         );
+    }
+
+    #[test]
+    fn all_templates_ignores_corrupt_and_stale_builtin_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let corrupt_path = dir.path().join("corrupt.json");
+        std::fs::write(&corrupt_path, "{not valid json!!!").unwrap();
+        let from_corrupt = all_templates_from_path(Some(&corrupt_path));
+        assert!(from_corrupt.iter().any(|t| t.id == "claude-code-standard"));
+
+        // Stale snapshot attempting to overwrite built-in "claude-code-standard" with old 4-1 models
+        let stale_path = dir.path().join("stale.json");
+        let stale_json = serde_json::json!([
+            {
+                "id": "claude-code-standard",
+                "name": "Stale Snapshot",
+                "description": "Old",
+                "client_tool": "claude-code",
+                "rules": [
+                    {
+                        "client_alias": "claude-opus-4",
+                        "tier": "flagship",
+                        "preferred_patterns": ["claude-opus-4-1"],
+                        "vendor_fallbacks": { "anthropic": "claude-opus-4-1" }
+                    }
+                ]
+            },
+            {
+                "id": "user-custom-tpl",
+                "name": "User Custom",
+                "description": "Custom",
+                "client_tool": "claude-code",
+                "rules": []
+            }
+        ]);
+        std::fs::write(&stale_path, stale_json.to_string()).unwrap();
+
+        let merged = all_templates_from_path(Some(&stale_path));
+        let cc = merged
+            .iter()
+            .find(|t| t.id == "claude-code-standard")
+            .unwrap();
+        assert_eq!(cc.rules.len(), 3);
+        assert_eq!(
+            cc.rules[0]
+                .vendor_fallbacks
+                .get("anthropic")
+                .map(String::as_str),
+            Some("claude-opus-5-5")
+        );
+        assert!(merged.iter().any(|t| t.id == "user-custom-tpl"));
     }
 }
