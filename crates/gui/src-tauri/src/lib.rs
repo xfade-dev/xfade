@@ -64,6 +64,8 @@ pub fn run() {
             commands::security_doctor_fix,
             commands::get_routing_matrix,
             commands::explain_route,
+            commands::get_tool_routes,
+            commands::set_tool_routes,
             commands::build_preset_plan,
             commands::suggest_route_plan,
             commands::preview_route_plan,

@@ -77,6 +77,11 @@ pub struct ProxyService {
     /// TTL snapshot of per-provider health (error rate / latency) so the
     /// Smart Fader doesn't run a GROUP BY on every request.
     health_cache: Mutex<HealthSnapshot>,
+    /// In-memory snapshot of all routing tables and proxy toggles, invalidated
+    /// via `(PRAGMA data_version, Database::routing_gen())`.
+    routing_cache: std::sync::RwLock<Arc<crate::router::state::RoutingState>>,
+    /// Cross-request session stickiness for `MatrixAuthoritative` routing.
+    pub context_hold: Mutex<crate::router::execution::ContextHold>,
 }
 
 /// Window for health aggregation and how long a snapshot stays fresh.
@@ -123,6 +128,10 @@ impl ProxyService {
             .build()
             .expect("reqwest Client::builder should not fail");
         let token_manager = Arc::new(TokenManager::new(Arc::new(core.db().clone())));
+        let initial_state = Arc::new(
+            crate::router::state::RoutingState::load(core.db())
+                .expect("RoutingState::load should succeed on ProxyService::new"),
+        );
         Self {
             core,
             token_manager,
@@ -135,14 +144,43 @@ impl ProxyService {
             default_router: Arc::new(crate::router::DefaultRouter),
             smart_router: Arc::new(crate::router::SmartRouter::default()),
             health_cache: Mutex::new(HealthSnapshot::default()),
+            routing_cache: std::sync::RwLock::new(initial_state),
+            context_hold: Mutex::new(crate::router::execution::ContextHold::default()),
         }
     }
 
-    /// Pick the active router: re-read from the DB on every request so
-    /// `xfade proxy smart on/off` reaches a running daemon immediately.
-    /// Read failure falls back to the static router (fail-safe).
-    fn active_router(&self) -> &dyn crate::router::Router {
-        if self.core.db().smart_enabled().unwrap_or(false) {
+    /// Return a consistent [`RoutingState`] snapshot, reloading only when
+    /// `(PRAGMA data_version, Database::routing_gen())` changes (or when
+    /// `XFADE_ROUTING_CACHE=0` is set for diagnostics).
+    pub fn routing_state(&self) -> Arc<crate::router::state::RoutingState> {
+        let bypass = std::env::var_os("XFADE_ROUTING_CACHE").is_some_and(|v| v == "0");
+        let cur_key = (
+            self.core.db().data_version().unwrap_or(0),
+            self.core.db().routing_gen(),
+        );
+        if !bypass {
+            let guard = self.routing_cache.read().unwrap();
+            if guard.generation == cur_key {
+                return Arc::clone(&guard);
+            }
+        }
+        let mut guard = self.routing_cache.write().unwrap();
+        let recheck_key = (
+            self.core.db().data_version().unwrap_or(0),
+            self.core.db().routing_gen(),
+        );
+        if !bypass && guard.generation == recheck_key {
+            return Arc::clone(&guard);
+        }
+        if let Ok(fresh) = crate::router::state::RoutingState::load(self.core.db()) {
+            *guard = Arc::new(fresh);
+        }
+        Arc::clone(&guard)
+    }
+
+    /// Pick the active router from the cached routing snapshot.
+    fn active_router(&self, smart_enabled: bool) -> &dyn crate::router::Router {
+        if smart_enabled {
             &*self.smart_router
         } else {
             &*self.default_router

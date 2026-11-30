@@ -486,72 +486,43 @@ struct PreparedBodies {
     convert_path: bool,
 }
 
-/// Resolve routes and the provider map. Returns a 503 response if no routes.
+/// Resolve routes and the provider map from the cached [`RoutingState`].
+/// Returns a 503 response if no routes.
 fn resolve_routes<'a>(
-    svc: &'a ProxyService,
-    providers: &'a [crate::models::Provider],
+    state: &'a crate::router::state::RoutingState,
     client_tool: Option<ToolKind>,
 ) -> Result<ResolvedRoutes<'a>, Box<Response>> {
-    let tool_routes = match client_tool {
-        Some(tool) => svc.core.db().get_tool_routes(tool.as_str()).ok().flatten(),
-        None => None,
-    };
-    let (routes, model_override, target_protocol) = match tool_routes {
-        Some(r) if !r.0.is_empty() => r,
-        _ => match svc.core.db().get_routes() {
-            Ok(Some(r)) if !r.0.is_empty() => r,
-            _ => {
-                return Err(Box::new(
-                    Response::builder()
-                        .status(StatusCode::SERVICE_UNAVAILABLE)
-                        .header(axum::http::header::CONTENT_TYPE, "application/json")
-                        .body(
-                            r#"{"error":{"code":"no_routes_configured","message":"no routes configured; use `xfade proxy use <name>`"}}"#
-                                .into(),
-                        )
-                        .unwrap(),
-                ));
-            }
-        },
+    let (routes, model_override, target_protocol) = match state
+        .effective_routes_for_tool(client_tool)
+    {
+        Some(cfg) => cfg.clone(),
+        None => {
+            return Err(Box::new(
+                Response::builder()
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(
+                        r#"{"error":{"code":"no_routes_configured","message":"no routes configured; use `xfade proxy use <name>`"}}"#
+                            .into(),
+                    )
+                    .unwrap(),
+            ));
+        }
     };
     let provider_map: std::collections::HashMap<(ToolKind, String), &crate::models::Provider> =
-        providers
+        state
+            .providers
             .iter()
             .map(|p| ((p.tool, p.id.clone()), p))
             .collect();
-    // These two are independent config toggles read per request (same
-    // pattern as `smart_enabled()` via `active_router()`), so CLI changes
-    // take effect on a running daemon immediately.
-    let route_models = svc.core.db().get_route_models().unwrap_or_default();
-    let failover_4xx = svc.core.db().get_failover_4xx().unwrap_or(false);
     Ok(ResolvedRoutes {
         routes,
         model_override,
         target_protocol,
         provider_map,
-        route_models,
-        failover_4xx,
+        route_models: state.route_models.clone(),
+        failover_4xx: state.failover_4xx,
     })
-}
-
-/// Built-in gateway fallback mappings for auxiliary client models (e.g. `agy`
-/// interactive title generation) when no explicit `model_mappings`,
-/// `route_models`, or `model_override` is configured. Users can override this
-/// anytime via `xfade model-map set <client_model> "*" <upstream_model>`.
-fn default_gateway_model_fallback(
-    client_model: Option<&str>,
-    client_tool: Option<ToolKind>,
-    endpoint: &str,
-) -> Option<String> {
-    let is_agy_or_gemini =
-        client_tool == Some(ToolKind::Agy) || matches!(endpoint, "gemini" | "gemini_stream");
-    if !is_agy_or_gemini {
-        return None;
-    }
-    match client_model {
-        Some("gemini-3.1-flash-lite-preview") => Some("gemini-3.8-flash".to_string()),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
@@ -1441,6 +1412,24 @@ async fn run_streaming_pre_commit(
 /// Execute the failover loop: try each route in order, skipping open circuits.
 /// Returns the final response (success or last error).
 #[allow(clippy::too_many_arguments)]
+struct HoldFailureGuard<'a> {
+    hold: &'a Mutex<crate::router::execution::ContextHold>,
+    key: Option<&'a (String, String, String)>,
+    provider_id: &'a str,
+    armed: bool,
+}
+
+impl Drop for HoldFailureGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Some(hk) = self.key {
+                self.hold.lock().unwrap().release(hk, self.provider_id);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn failover_loop(
     svc: &ProxyService,
     session_id: Option<&str>,
@@ -1457,6 +1446,9 @@ async fn failover_loop(
     failover_4xx: bool,
     client_tool: Option<ToolKind>,
     log_meta: &RouteLogMeta,
+    hold_key: Option<&(String, String, String)>,
+    hold_gen: (i64, u64),
+    hold_window: Duration,
 ) -> Response {
     let inbound_proto = endpoint_to_inbound_protocol(endpoint);
     let mut last_err: Option<(StatusCode, String, Option<axum::http::HeaderValue>)> = None;
@@ -1467,6 +1459,12 @@ async fn failover_loop(
 
     'routes: for entry in entries {
         let route_id = entry.route_id.as_str();
+        let mut hold_guard = HoldFailureGuard {
+            hold: &svc.context_hold,
+            key: hold_key,
+            provider_id: route_id,
+            armed: true,
+        };
         let cb_key = super::circuit_key(entry.tool, route_id);
         if !svc.circuit_breaker.allow_request(&cb_key) {
             continue;
@@ -2011,6 +2009,16 @@ async fn failover_loop(
                         None
                     };
                     let effective_model = entry.model_override.clone().or_else(|| model.clone());
+                    hold_guard.armed = false;
+                    if let Some(hk) = hold_key {
+                        svc.context_hold.lock().unwrap().record(
+                            hk.clone(),
+                            route_id.to_string(),
+                            entry.model_override.clone().unwrap_or_default(),
+                            hold_gen,
+                            hold_window,
+                        );
+                    }
                     return handle_success_non_streaming(
                         svc,
                         session_id,
@@ -2097,6 +2105,16 @@ async fn failover_loop(
                         .unwrap_or_else(|| format!("req_{:016x}", rand::random::<u64>()));
 
                     let effective_model = entry.model_override.clone().or_else(|| model.clone());
+                    hold_guard.armed = false;
+                    if let Some(hk) = hold_key {
+                        svc.context_hold.lock().unwrap().record(
+                            hk.clone(),
+                            route_id.to_string(),
+                            entry.model_override.clone().unwrap_or_default(),
+                            hold_gen,
+                            hold_window,
+                        );
+                    }
                     return handle_success_streaming_committed(
                         svc,
                         session_id,
@@ -2237,8 +2255,8 @@ async fn forward_with_failover(
 ) -> Response {
     let start = Instant::now();
 
-    // Stage 1: resolve routes and providers.
-    let providers = svc.core.list(None).unwrap_or_default();
+    // Stage 1: resolve routes and providers from cached RoutingState.
+    let state = svc.routing_state();
     let ResolvedRoutes {
         routes,
         model_override,
@@ -2246,7 +2264,7 @@ async fn forward_with_failover(
         provider_map,
         route_models,
         failover_4xx,
-    } = match resolve_routes(svc, &providers, client_tool) {
+    } = match resolve_routes(&state, client_tool) {
         Ok(r) => r,
         Err(resp) => {
             session_failed(svc, session_id);
@@ -2254,41 +2272,56 @@ async fn forward_with_failover(
         }
     };
 
-    // Stage 2: plan the route entries — Stage 0 for the Smart Fader:
-    // extract the last user message and let the active router classify the
-    // intent and order the tiers (static order while the Smart Fader is
-    // off). Providers listed in the route config but no longer registered
-    // are dropped here, same as the old in-loop skip.
-    let route_providers: Vec<&crate::models::Provider> = routes
-        .iter()
-        .filter_map(|id| resolve_provider(&provider_map, &providers, client_tool, id))
-        .collect();
-    let router = svc.active_router();
-    // Prompt extraction (parse + 4KB copy of the last user turn) only pays
-    // off when the router actually classifies; the static path skips it.
+    // Stage 2: unified ExecutionPlan (Legacy router.plan + v2 matrix/override resolution).
+    let router = svc.active_router(state.smart_enabled);
     let prompt_text = if router.is_smart() {
         parsed.map_or(String::new(), |v| extract_prompt_text(v, endpoint))
     } else {
         String::new()
     };
-    let classify_ctx = crate::router::classifier::ClassifyCtx {
+    let is_circuit_open_fn =
+        |p: &crate::models::Provider| svc.circuit_open(&super::circuit_key(p.tool, &p.id));
+    let health_fn = |id: &str| svc.health_signal(id);
+    let open_circuits_for_resolver: std::collections::HashSet<String> = state
+        .providers
+        .iter()
+        .filter(|p| {
+            client_tool.is_none_or(|ct| p.tool == ct)
+                && svc.circuit_open(&super::circuit_key(p.tool, &p.id))
+        })
+        .map(|p| p.id.clone())
+        .collect();
+
+    let hold_window = Duration::from_secs(crate::sessions::SESSION_STICKY_WINDOW_SECS as u64);
+    let exec_plan = crate::router::execution::build(crate::router::execution::ExecutionInput {
+        state: &state,
+        client_tool,
         endpoint,
-        model: model.as_deref(),
-        prompt: &prompt_text,
+        raw_model: model.as_deref(),
+        session_id,
+        prompt_text: &prompt_text,
+        routes: &routes,
+        route_models: &route_models,
+        model_override: model_override.as_deref(),
+        providers: &state.providers,
+        provider_map: &provider_map,
+        router,
+        is_circuit_open: &is_circuit_open_fn,
+        health_signal: &health_fn,
+        open_circuits_for_resolver: Some(open_circuits_for_resolver),
+        context_hold: Some(&svc.context_hold),
+        context_hold_window: hold_window,
+    });
+
+    let log_meta = RouteLogMeta {
+        route_match_status: Some(exec_plan.log_meta.route_match_status),
+        matched_tier: exec_plan.log_meta.matched_tier.clone(),
+        match_layer: exec_plan.log_meta.match_layer.clone(),
     };
-    let mut plan = router.plan(
-        &classify_ctx,
-        &route_providers,
-        model_override.as_deref(),
-        &|p: &crate::models::Provider| svc.circuit_open(&super::circuit_key(p.tool, &p.id)),
-        &|id: &str| svc.health_signal(id),
-    );
-    if plan.entries.is_empty() {
+
+    if exec_plan.entries.is_empty() {
         session_failed(svc, session_id);
-        let cb_keys: Vec<String> = route_providers
-            .iter()
-            .map(|p| super::circuit_key(p.tool, &p.id))
-            .collect();
+        let cb_keys = exec_plan.unavailable_cb_keys.unwrap_or_default();
         return build_unavailable_503_response(
             svc,
             session_id,
@@ -2297,113 +2330,8 @@ async fn forward_with_failover(
             client_tool,
             &cb_keys,
             start,
-            None,
+            Some(&log_meta),
         );
-    }
-
-    // Stage 2b: resolve each route's effective model override. The router
-    // plans with the single global override; here:
-    // 1. Explicit model mappings (e.g. `sonnet` -> anthropic=claude-3-7-sonnet, deepseek=deepseek-chat)
-    // 2. Per-provider override (`--route-model id=model`)
-    // 3. Global override (`--model`)
-    // 4. Passthrough (None)
-    // `failover_loop` already caches prepared bodies keyed by each
-    // entry's model_override, so heterogeneous upstreams each get their own
-    // correctly rewritten request body.
-    let tool_str = client_tool.map(|t| t.as_str()).unwrap_or("*");
-    let v2_resolved = model.as_deref().and_then(|sel| {
-        use crate::router::resolver::{
-            DbRouteResolver, MatchLayer, RouteRequestContext, RouteResolver,
-        };
-        let order: Vec<String> = plan.entries.iter().map(|e| e.route_id.clone()).collect();
-        let open_circuits: std::collections::HashSet<String> = route_providers
-            .iter()
-            .filter(|p| svc.circuit_open(&super::circuit_key(p.tool, &p.id)))
-            .map(|p| p.id.clone())
-            .collect();
-        let resolver = DbRouteResolver::new(svc.core.db_arc(), order, open_circuits);
-        resolver
-            .resolve(&RouteRequestContext {
-                tool: tool_str.to_string(),
-                raw_model: sel.to_string(),
-                session_key: session_id.map(str::to_string),
-                is_turn_boundary: false,
-            })
-            .ok()
-            .filter(|r| {
-                !matches!(r.matched_layer, MatchLayer::Passthrough) && !r.candidates.is_empty()
-            })
-    });
-
-    let legacy_mappings = if v2_resolved.is_some() {
-        None
-    } else {
-        model
-            .as_deref()
-            .and_then(|sel| crate::model_alias::resolve_client_mappings(svc.core.db(), sel))
-    };
-    let log_meta = if model.is_none() {
-        RouteLogMeta {
-            route_match_status: Some("none"),
-            matched_tier: None,
-            match_layer: None,
-        }
-    } else if let Some(ref resolved) = v2_resolved {
-        RouteLogMeta {
-            route_match_status: Some("matched"),
-            matched_tier: resolved
-                .normalized
-                .inferred_tier
-                .map(|t| t.as_str().to_string()),
-            match_layer: Some(resolved.matched_layer.label().to_string()),
-        }
-    } else if legacy_mappings.is_some() {
-        RouteLogMeta {
-            route_match_status: Some("legacy"),
-            matched_tier: None,
-            match_layer: None,
-        }
-    } else {
-        RouteLogMeta {
-            route_match_status: Some("unmatched"),
-            matched_tier: None,
-            match_layer: None,
-        }
-    };
-    let client_mappings = if let Some(ref resolved) = v2_resolved {
-        let mut map = crate::store::db::ProviderModelMap::new();
-        for c in &resolved.candidates {
-            map.insert(c.provider_id.clone(), c.upstream_model.clone());
-        }
-        Some(map)
-    } else {
-        legacy_mappings
-    };
-    for entry in &mut plan.entries {
-        entry.model_override = crate::router::decision::resolve_effective_model(
-            &entry.route_id,
-            model.as_deref(),
-            client_mappings.as_ref(),
-            &route_models,
-            model_override.as_deref(),
-        )
-        .or_else(|| default_gateway_model_fallback(model.as_deref(), client_tool, endpoint));
-    }
-
-    // Stage 2c: model→route pinning (aggregated `/v1/models`). Off by default.
-    // If the request matched an explicit client model mapping alias, Stage 2c is strictly
-    // bypassed so all planned failover routes are preserved with their respective mapped models.
-    if client_mappings.is_none() && svc.core.db().models_merge_enabled().unwrap_or(false) {
-        if let Some(sel) = model.as_deref() {
-            let mr = svc.core.db().model_route_for(sel).unwrap_or_default();
-            if let Some(mr) = mr {
-                if let Some(pos) = plan.entries.iter().position(|e| e.route_id == mr.route_id) {
-                    let mut pinned = plan.entries.remove(pos);
-                    pinned.model_override = Some(mr.upstream_model);
-                    plan.entries.insert(0, pinned);
-                }
-            }
-        }
     }
 
     let req_model = model.clone().unwrap_or_default();
@@ -2413,7 +2341,7 @@ async fn forward_with_failover(
         svc,
         session_id,
         method,
-        &plan.entries,
+        &exec_plan.entries,
         &provider_map,
         endpoint,
         &target_protocol,
@@ -2425,6 +2353,9 @@ async fn forward_with_failover(
         failover_4xx,
         client_tool,
         &log_meta,
+        exec_plan.hold_key.as_ref(),
+        exec_plan.generation,
+        hold_window,
     )
     .await
 }
@@ -2866,19 +2797,20 @@ async fn aggregate_models(
     headers: &HeaderMap,
     client_tool: Option<ToolKind>,
 ) -> Response {
-    let providers = svc.core.list(None).unwrap_or_default();
+    let state = svc.routing_state();
     let ResolvedRoutes {
         routes,
         provider_map,
         ..
-    } = match resolve_routes(svc, &providers, client_tool) {
+    } = match resolve_routes(&state, client_tool) {
         Ok(r) => r,
         Err(resp) => return *resp,
     };
 
     let mut probes = Vec::new();
     for route_id in &routes {
-        let Some(provider) = resolve_provider(&provider_map, &providers, client_tool, route_id)
+        let Some(provider) =
+            resolve_provider(&provider_map, &state.providers, client_tool, route_id)
         else {
             continue;
         };
@@ -3363,6 +3295,9 @@ data: [DONE]\n\n";
             false,
             Some(ToolKind::ClaudeCode),
             &RouteLogMeta::default(),
+            None,
+            (0, 0),
+            Duration::from_secs(1800),
         )
         .await;
 
@@ -3448,6 +3383,9 @@ data: [DONE]\n\n";
             false,
             Some(ToolKind::ClaudeCode),
             &RouteLogMeta::default(),
+            None,
+            (0, 0),
+            Duration::from_secs(1800),
         )
         .await;
 

@@ -31,6 +31,8 @@ import {
   securityDoctorFix,
   getRoutingMatrix,
   explainRoute,
+  getToolRoutes,
+  setToolRoutes,
   buildPresetPlan,
   suggestRoutePlan,
   previewRoutePlan,
@@ -112,6 +114,8 @@ describe("api", () => {
   it("tier routing v2 wrappers call expected commands", async () => {
     expect(await getRoutingMatrix("claude-code")).toBe("get_routing_matrix");
     expect(await explainRoute("claude-code", "claude-sonnet-5-5[1m]")).toBe("explain_route");
+    expect(await getToolRoutes("claude")).toBe("get_tool_routes");
+    expect(await setToolRoutes("claude", ["devops"], null, "chat")).toBe("set_tool_routes");
     expect(await buildPresetPlan("claude-code-standard", "claude-code", "devops")).toBe(
       "build_preset_plan"
     );

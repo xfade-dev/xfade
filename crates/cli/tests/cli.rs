@@ -1651,8 +1651,12 @@ fn route_apply_scope_flags_and_alias_normalization_cli() {
         .unwrap();
     assert!(explain_out.status.success());
     let explain_json: serde_json::Value = serde_json::from_slice(&explain_out.stdout).unwrap();
-    assert!(explain_json.get("normalized").is_some());
-    assert!(explain_json.get("matched_layer").is_some());
-    assert!(explain_json.get("candidates").is_some());
-    assert!(explain_json.get("trace").is_some());
+    assert!(explain_json.get("mode").is_some());
+    assert!(explain_json.get("entries").is_some());
+    assert!(explain_json.get("excluded").is_some());
+    let resolved = explain_json.get("resolved").unwrap();
+    assert!(resolved.get("normalized").is_some());
+    assert!(resolved.get("matched_layer").is_some());
+    assert!(resolved.get("candidates").is_some());
+    assert!(resolved.get("trace").is_some());
 }

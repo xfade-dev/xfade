@@ -397,6 +397,12 @@ enum ProxyCmd {
         #[arg(value_parser = ["on", "off"])]
         state: String,
     },
+    /// Toggle authoritative Tier Routing v2 execution (on|off|status).
+    #[command(name = "routing-v2")]
+    RoutingV2 {
+        #[arg(value_parser = ["on", "off", "status"])]
+        state: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -572,6 +578,15 @@ enum RouteCmd {
         provider: String,
         #[arg(long)]
         yes: bool,
+    },
+    /// Compare Legacy vs Tier Routing v2 execution plans across recent request logs
+    ExecDiff {
+        #[arg(long)]
+        tool: Option<String>,
+        #[arg(long, default_value_t = 14)]
+        days: u32,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1404,6 +1419,24 @@ fn run(cli: Cli) -> Result<(), CoreError> {
                 }
                 Ok(())
             }
+            ProxyCmd::RoutingV2 { state } => {
+                let core = build_core()?;
+                match state.as_str() {
+                    "on" => {
+                        core.set_routing_v2_exec_enabled(true)?;
+                        println!("routing-v2: on — matrix authoritative execution enabled");
+                    }
+                    "off" => {
+                        core.set_routing_v2_exec_enabled(false)?;
+                        println!("routing-v2: off — reverted to 0.16.1 legacy execution");
+                    }
+                    _ => {
+                        let on = core.routing_v2_exec_enabled()?;
+                        println!("routing-v2: {}", if on { "on" } else { "off" });
+                    }
+                }
+                Ok(())
+            }
         },
         Cmd::Stats { since, by } => {
             let since_ts = parse_since(&since)?;
@@ -2193,31 +2226,31 @@ fn cmd_route(core: &Core, cmd: RouteCmd) -> Result<(), CoreError> {
                 println!("{}", serde_json::to_string_pretty(&res)?);
                 return Ok(());
             }
-            println!(
-                "Model '{}' -> canonical='{}', tier={:?}, layer={}",
-                res.normalized.raw,
-                res.normalized.canonical,
-                res.normalized.inferred_tier,
-                res.matched_layer.label()
-            );
-            for (i, c) in res.candidates.iter().enumerate() {
-                let circuit_str = match c.circuit_open {
-                    Some(true) => "true",
-                    Some(false) => "false",
-                    None => "?",
-                };
+            println!("Mode: {:?}", res.mode);
+            if let Some(ref resolved) = res.resolved {
                 println!(
-                    "  {}. {} -> {} (prio={}, source={}, circuit_open={})",
-                    i + 1,
-                    c.provider_id,
-                    c.upstream_model,
-                    c.effective_priority,
-                    c.source.as_str(),
-                    circuit_str
+                    "Model '{}' -> canonical='{}', tier={:?}, layer={}",
+                    resolved.normalized.raw,
+                    resolved.normalized.canonical,
+                    resolved.normalized.inferred_tier,
+                    resolved.matched_layer.label()
                 );
             }
-            for step in &res.trace {
-                println!("  [{:?}] {}", step.stage, step.detail);
+            for (i, e) in res.entries.iter().enumerate() {
+                println!(
+                    "  {}. {} -> {}",
+                    i + 1,
+                    e.route_id,
+                    e.model_override.as_deref().unwrap_or("(passthrough)")
+                );
+            }
+            for ex in &res.excluded {
+                println!("  [excluded] {}: {:?}", ex.provider_id, ex.reason);
+            }
+            if let Some(ref resolved) = res.resolved {
+                for step in &resolved.trace {
+                    println!("  [{:?}] {}", step.stage, step.detail);
+                }
             }
             Ok(())
         }
@@ -2392,6 +2425,27 @@ fn cmd_route(core: &Core, cmd: RouteCmd) -> Result<(), CoreError> {
                 "Committed removal (applied_cells={}, undo snapshot: {})",
                 receipt.applied_cells, receipt.undo_snapshot_id
             );
+            Ok(())
+        }
+        RouteCmd::ExecDiff { tool, days, json } => {
+            let diffs = core.route_exec_diff(tool.as_deref(), days)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&diffs)?);
+                return Ok(());
+            }
+            if diffs.is_empty() {
+                println!("No execution plan differences across last {days} day(s).");
+                return Ok(());
+            }
+            println!(
+                "Found {} (tool, model) pair(s) with execution differences over last {days} day(s):",
+                diffs.len()
+            );
+            for d in &diffs {
+                println!("  [{}: {}]", d.tool, d.model);
+                println!("    legacy: {}", d.legacy.join(" -> "));
+                println!("    v2:     {}", d.v2.join(" -> "));
+            }
             Ok(())
         }
     }

@@ -5,6 +5,7 @@ import type {
   CommitReceipt,
   ConfigDto,
   ConfigInput,
+  ExplainResult,
   ModelMapDto,
   ModelMapProfileDto,
   ModelMapTemplateDto,
@@ -93,6 +94,22 @@ export const setRoutes = (
   });
 
 export const clearRoutes = () => invoke<void>("clear_routes");
+
+export const getToolRoutes = (tool: string) =>
+  invoke<RoutesDto | null>("get_tool_routes", { tool });
+
+export const setToolRoutes = (
+  tool: string,
+  routes: string[],
+  modelOverride: string | null,
+  targetProtocol: string
+) =>
+  invoke<void>("set_tool_routes", {
+    tool,
+    routes,
+    modelOverride,
+    targetProtocol,
+  });
 
 export const stats = (since: string, by: StatsGroupBy) =>
   invoke<StatsRow[]>("stats", { since, by });
@@ -185,7 +202,7 @@ export const getRoutingMatrix = (tool: string) =>
   invoke<RoutingMatrixView>("get_routing_matrix", { tool });
 
 export const explainRoute = (tool: string, rawModel: string) =>
-  invoke<ResolvedRoute>("explain_route", { tool, rawModel });
+  invoke<ExplainResult>("explain_route", { tool, rawModel });
 
 export const buildPresetPlan = (
   presetId: string,

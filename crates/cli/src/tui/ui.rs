@@ -1316,44 +1316,56 @@ fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
             Line::from(""),
         ];
         if let Some(res) = ex.result.as_ref() {
-            lines.push(Line::from(vec![
-                Span::styled("  Canonical: ", Style::default().fg(Color::DarkGray)),
-                Span::styled(&res.normalized.canonical, Style::default().fg(Color::Cyan)),
-                Span::styled(
-                    format!("   Layer: {}", res.matched_layer.label()),
-                    Style::default().fg(Color::Green),
-                ),
-            ]));
-            lines.push(Line::from(""));
-            if res.candidates.is_empty() {
+            if let Some(resolved) = res.resolved.as_ref() {
+                lines.push(Line::from(vec![
+                    Span::styled("  Canonical: ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        &resolved.normalized.canonical,
+                        Style::default().fg(Color::Cyan),
+                    ),
+                    Span::styled(
+                        format!(
+                            "   Layer: {}   Mode: {:?}",
+                            resolved.matched_layer.label(),
+                            res.mode
+                        ),
+                        Style::default().fg(Color::Green),
+                    ),
+                ]));
+                lines.push(Line::from(""));
+            }
+            if res.entries.is_empty() {
                 lines.push(Line::from(Span::styled(
                     "  (no candidates matched; request passes through)",
                     Style::default().fg(Color::Yellow),
                 )));
             } else {
-                for (i, c) in res.candidates.iter().enumerate() {
-                    let badge = match c.circuit_open {
-                        Some(true) => "OPEN",
-                        None => "?",
-                        Some(false) if c.in_catalog => "cat",
-                        Some(false) => "unprobed",
-                    };
+                for (i, e) in res.entries.iter().enumerate() {
                     lines.push(Line::from(format!(
-                        "  {}. {:<14} -> {:<28} [{} / {}]",
+                        "  {}. {:<14} -> {}",
                         i + 1,
-                        c.provider_id,
-                        c.upstream_model,
-                        c.source.as_str(),
-                        badge
+                        e.route_id,
+                        e.model_override.as_deref().unwrap_or("(passthrough)")
                     )));
                 }
             }
-            lines.push(Line::from(""));
-            for step in &res.trace {
+            for ex_route in &res.excluded {
                 lines.push(Line::from(Span::styled(
-                    format!("  [{:?}] {}", step.stage, step.detail),
-                    Style::default().fg(Color::DarkGray),
+                    format!(
+                        "  [excluded] {}: {:?}",
+                        ex_route.provider_id, ex_route.reason
+                    ),
+                    Style::default().fg(Color::Yellow),
                 )));
+            }
+            if let Some(resolved) = res.resolved.as_ref() {
+                lines.push(Line::from(""));
+                for step in &resolved.trace {
+                    lines.push(Line::from(Span::styled(
+                        format!("  [{:?}] {}", step.stage, step.detail),
+                        Style::default().fg(Color::DarkGray),
+                    )));
+                }
             }
         }
         let block = Block::default()

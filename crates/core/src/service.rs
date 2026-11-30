@@ -60,6 +60,15 @@ pub struct ProviderCatalogStatus {
     pub error: Option<String>,
 }
 
+/// Diff entry produced by [`Core::route_exec_diff`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ExecDiffEntry {
+    pub tool: String,
+    pub model: String,
+    pub legacy: Vec<String>,
+    pub v2: Vec<String>,
+}
+
 /// Runtime daemon circuit state snapshot for offline/online `explain` and `route list`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RuntimeSnapshot {
@@ -786,18 +795,206 @@ impl Core {
         tool: &str,
         raw_model: &str,
         runtime: Option<&RuntimeSnapshot>,
-    ) -> Result<crate::router::resolver::ResolvedRoute> {
-        use crate::router::resolver::{DbRouteResolver, RouteRequestContext, RouteResolver};
+    ) -> Result<crate::router::execution::ExplainResult> {
         let canon = Self::canonical_tool_str(tool);
-        let order = self.tool_provider_order(canon)?;
+        let parsed_tool = ToolKind::ALL.into_iter().find(|k| k.as_str() == canon);
+        let state = std::sync::Arc::new(crate::router::state::RoutingState::load(&self.db)?);
+        let (routes, model_override, _target_protocol) = state
+            .effective_routes_for_tool(parsed_tool)
+            .cloned()
+            .unwrap_or_default();
+        let mut provider_map: std::collections::HashMap<(ToolKind, String), &Provider> =
+            std::collections::HashMap::new();
+        for p in &state.providers {
+            provider_map.insert((p.tool, p.id.clone()), p);
+        }
         let open_circuits = runtime.map(|rt| rt.open_circuits_for_tool(canon));
-        let resolver = DbRouteResolver::new_with_runtime(self.db_arc(), order, open_circuits);
-        resolver.resolve(&RouteRequestContext {
-            tool: canon.to_string(),
-            raw_model: raw_model.to_string(),
-            session_key: None,
-            is_turn_boundary: true,
+        let router: Box<dyn crate::router::decision::Router> = if state.smart_enabled {
+            Box::new(crate::router::decision::SmartRouter::default())
+        } else {
+            Box::new(crate::router::decision::DefaultRouter)
+        };
+        let is_circuit_open_fn = |p: &Provider| {
+            open_circuits
+                .as_ref()
+                .is_some_and(|set| set.contains(&p.id))
+        };
+        let health_fn = |_: &str| None;
+
+        let exec_plan = crate::router::execution::build(crate::router::execution::ExecutionInput {
+            state: &state,
+            client_tool: parsed_tool,
+            endpoint: "messages",
+            raw_model: Some(raw_model),
+            session_id: None,
+            prompt_text: "",
+            routes: &routes,
+            route_models: &state.route_models,
+            model_override: model_override.as_deref(),
+            providers: &state.providers,
+            provider_map: &provider_map,
+            router: &*router,
+            is_circuit_open: &is_circuit_open_fn,
+            health_signal: &health_fn,
+            open_circuits_for_resolver: open_circuits.clone(),
+            context_hold: None,
+            context_hold_window: std::time::Duration::from_secs(1800),
+        });
+
+        Ok(crate::router::execution::ExplainResult {
+            mode: exec_plan.mode,
+            entries: exec_plan.entries,
+            excluded: exec_plan.excluded,
+            resolved: exec_plan.resolved,
         })
+    }
+
+    pub fn routing_v2_exec_enabled(&self) -> Result<bool> {
+        self.db.routing_v2_exec_enabled()
+    }
+
+    pub fn set_routing_v2_exec_enabled(&self, on: bool) -> Result<()> {
+        self.db.set_routing_v2_exec_enabled(on)
+    }
+
+    pub fn get_tool_routes(&self, tool: &str) -> Result<Option<crate::store::db::RoutesConfig>> {
+        let canon = Self::canonical_tool_str(tool);
+        self.db.get_tool_routes(canon)
+    }
+
+    pub fn set_tool_routes(
+        &self,
+        tool: &str,
+        routes: &[String],
+        model_override: Option<&str>,
+        target_protocol: &str,
+    ) -> Result<()> {
+        let canon = Self::canonical_tool_str(tool);
+        self.db
+            .set_tool_routes(canon, routes, model_override, target_protocol)
+    }
+
+    /// Compare Legacy vs v2 MatrixAuthoritative execution plans for distinct `(tool, model)`
+    /// pairs seen in `request_logs` over the last `days`.
+    pub fn route_exec_diff(
+        &self,
+        tool_filter: Option<&str>,
+        days: u32,
+    ) -> Result<Vec<ExecDiffEntry>> {
+        let since = (time::OffsetDateTime::now_utc() - time::Duration::days(days as i64))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_default();
+        let logs = self.db.recent_request_logs(5000)?;
+        let filter_canon = tool_filter.map(Self::canonical_tool_str);
+        let mut pairs: std::collections::BTreeSet<(String, String)> =
+            std::collections::BTreeSet::new();
+        for l in logs {
+            if l.ts < since {
+                continue;
+            }
+            let Some(m) = l.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let t = Self::canonical_tool_str(&l.tool).to_string();
+            if let Some(fc) = filter_canon {
+                if t != fc {
+                    continue;
+                }
+            }
+            pairs.insert((t, m.to_string()));
+        }
+
+        let base_state = crate::router::state::RoutingState::load(&self.db)?;
+        let mut legacy_val = base_state.clone();
+        legacy_val.routing_v2_exec = false;
+        let legacy_state = std::sync::Arc::new(legacy_val);
+        let mut v2_val = base_state;
+        v2_val.routing_v2_exec = true;
+        let v2_state = std::sync::Arc::new(v2_val);
+
+        let mut provider_map: std::collections::HashMap<(ToolKind, String), &Provider> =
+            std::collections::HashMap::new();
+        for p in &v2_state.providers {
+            provider_map.insert((p.tool, p.id.clone()), p);
+        }
+        let router = crate::router::decision::DefaultRouter;
+        let is_circuit_open_fn = |_: &Provider| false;
+        let health_fn = |_: &str| None;
+
+        let mut diffs = Vec::new();
+        for (tool, model) in pairs {
+            let parsed_tool = ToolKind::ALL.into_iter().find(|k| k.as_str() == tool);
+            let (routes, model_override, _) = v2_state
+                .effective_routes_for_tool(parsed_tool)
+                .cloned()
+                .unwrap_or_default();
+
+            let legacy =
+                crate::router::execution::build(crate::router::execution::ExecutionInput {
+                    state: &legacy_state,
+                    client_tool: parsed_tool,
+                    endpoint: "messages",
+                    raw_model: Some(&model),
+                    session_id: None,
+                    prompt_text: "",
+                    routes: &routes,
+                    route_models: &legacy_state.route_models,
+                    model_override: model_override.as_deref(),
+                    providers: &legacy_state.providers,
+                    provider_map: &provider_map,
+                    router: &router,
+                    is_circuit_open: &is_circuit_open_fn,
+                    health_signal: &health_fn,
+                    open_circuits_for_resolver: Some(std::collections::HashSet::new()),
+                    context_hold: None,
+                    context_hold_window: std::time::Duration::from_secs(1800),
+                });
+            let v2 = crate::router::execution::build(crate::router::execution::ExecutionInput {
+                state: &v2_state,
+                client_tool: parsed_tool,
+                endpoint: "messages",
+                raw_model: Some(&model),
+                session_id: None,
+                prompt_text: "",
+                routes: &routes,
+                route_models: &v2_state.route_models,
+                model_override: model_override.as_deref(),
+                providers: &v2_state.providers,
+                provider_map: &provider_map,
+                router: &router,
+                is_circuit_open: &is_circuit_open_fn,
+                health_signal: &health_fn,
+                open_circuits_for_resolver: Some(std::collections::HashSet::new()),
+                context_hold: None,
+                context_hold_window: std::time::Duration::from_secs(1800),
+            });
+
+            let legacy_seq: Vec<(String, Option<String>)> = legacy
+                .entries
+                .iter()
+                .map(|e| (e.route_id.clone(), e.model_override.clone()))
+                .collect();
+            let v2_seq: Vec<(String, Option<String>)> = v2
+                .entries
+                .iter()
+                .map(|e| (e.route_id.clone(), e.model_override.clone()))
+                .collect();
+            if legacy_seq != v2_seq {
+                diffs.push(ExecDiffEntry {
+                    tool,
+                    model,
+                    legacy: legacy_seq
+                        .into_iter()
+                        .map(|(p, m)| format!("{p}:{}", m.unwrap_or_else(|| "-".into())))
+                        .collect(),
+                    v2: v2_seq
+                        .into_iter()
+                        .map(|(p, m)| format!("{p}:{}", m.unwrap_or_else(|| "-".into())))
+                        .collect(),
+                });
+            }
+        }
+        Ok(diffs)
     }
 
     /// Probe the running daemon's `/__xfade/status` endpoint to capture open circuits.

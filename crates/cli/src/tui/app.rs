@@ -192,7 +192,7 @@ pub struct ProfilePickerState {
 #[derive(Debug, Clone)]
 pub struct ExplainOverlayState {
     pub query: String,
-    pub result: Option<xfade_core::router::resolver::ResolvedRoute>,
+    pub result: Option<xfade_core::router::execution::ExplainResult>,
 }
 
 #[derive(Debug, Clone)]
@@ -3393,7 +3393,14 @@ mod tests {
             .as_ref()
             .unwrap();
         assert_eq!(
-            ex.result.as_ref().unwrap().candidates[0].provider_id,
+            ex.result
+                .as_ref()
+                .unwrap()
+                .resolved
+                .as_ref()
+                .unwrap()
+                .candidates[0]
+                .provider_id,
             "devops"
         );
         app.model_map_close_explain();
