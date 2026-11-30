@@ -2,6 +2,12 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## v0.16.1 — 2026-11-30
+
+### Tier Routing v2 Hotfixes (P0-1 / P0-2 / P1-3)
+- **fix(core,model-alias)**: Guard `infer_openai_tier()` with explicit OpenAI/Codex prefixes and `-mini` / `-nano` suffix boundaries so `gemini-*` models (which contain the substring `mini`) are never misclassified as `Tier::Fast`.
+- **fix(core,router)**: Prevent `codex` and `agy` from falling back to incompatible `tool='*'` rows in `DbRouteResolver::resolve`, align `claude`/`claude-code` (`opencode`/`open-code`, `omp`/`oh-my-pi`, `openclaw`/`open-claw`) lookup aliases across `DbRouteResolver` and `Core`, and merge `tool='*'` fallback rows into `build_routing_matrix_view()` so `route list` / TUI / GUI display migrated global rows properly.
+
 ## v0.16.0 — 2026-11-30
 
 ### Tier Routing v2 Foundation (Phase 1)
