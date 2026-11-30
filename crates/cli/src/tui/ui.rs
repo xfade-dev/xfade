@@ -1225,6 +1225,10 @@ fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
             )),
             Line::from(""),
         ];
+        let has_probe_cache = prov != "*"
+            && app.model_probes.get(prov).is_some_and(
+                |p| matches!(p, crate::tui::app::ModelProbeResult::Models(m) if !m.is_empty()),
+            );
         for r in &tp.preview {
             let (src_label, src_color) = match r.match_source {
                 xfade_core::model_map_templates::MatchSource::ProbeExact => ("probe", Color::Green),
@@ -1233,11 +1237,19 @@ fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
                     ("fallback", Color::DarkGray)
                 }
                 xfade_core::model_map_templates::MatchSource::Unmatched => {
-                    ("unmatched", Color::Red)
+                    if prov != "*" && !has_probe_cache {
+                        ("not probed", Color::Yellow)
+                    } else {
+                        ("unmatched", Color::Red)
+                    }
                 }
             };
             let upstream = if r.upstream_model.is_empty() {
-                "(unmatched)"
+                if prov != "*" && !has_probe_cache {
+                    "(not probed — press p)"
+                } else {
+                    "(unmatched)"
+                }
             } else {
                 r.upstream_model.as_str()
             };

@@ -2280,15 +2280,9 @@ async fn forward_with_failover(
     // `failover_loop` already caches prepared bodies keyed by each
     // entry's model_override, so heterogeneous upstreams each get their own
     // correctly rewritten request body.
-    let client_mappings = if let Some(sel) = model.as_deref() {
-        svc.core
-            .db()
-            .get_mappings_for_client_model(sel)
-            .ok()
-            .filter(|m| !m.is_empty())
-    } else {
-        None
-    };
+    let client_mappings = model
+        .as_deref()
+        .and_then(|sel| crate::model_alias::resolve_client_mappings(svc.core.db(), sel));
     for entry in &mut plan.entries {
         entry.model_override = crate::router::decision::resolve_effective_model(
             &entry.route_id,

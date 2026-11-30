@@ -277,6 +277,109 @@ async fn test_heterogeneous_model_mapping_golden_cascade() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_versioned_claude_alias_normalization_and_family_fallback() {
+    let srv = MockServer::spawn(MockAction::StatusJson(
+        StatusCode::OK,
+        serde_json::json!({
+            "id": "msg_ok",
+            "type": "message",
+            "role": "assistant",
+            "model": "upstream",
+            "content": [{"type": "text", "text": "ok"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 5, "output_tokens": 2}
+        })
+        .to_string(),
+    ))
+    .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let data = dir.path().join("data");
+    let core = Core::with_paths(
+        &home,
+        &data,
+        Arc::new(xfade_core::store::secrets::MockStore::default()),
+    )
+    .unwrap();
+    let p = Provider::new("devops", ToolKind::ClaudeCode, Some(srv.url.clone()))
+        .with_protocol(ProviderProtocol::Messages);
+    core.add_provider(p, Some("sk-devops")).unwrap();
+    core.db()
+        .set_routes(&["devops".to_string()], None, "failover")
+        .unwrap();
+
+    // Family mapping: sonnet -> upstream-sonnet; wildcard "*" for haiku
+    core.db()
+        .set_model_mapping("sonnet", "devops", "upstream-sonnet")
+        .unwrap();
+    core.db()
+        .set_model_mapping("haiku", "*", "wildcard-haiku")
+        .unwrap();
+
+    let proxy_url = spawn_proxy(core.clone()).await;
+    let client = reqwest::Client::new();
+    let send_model = |m: &str| {
+        let client = client.clone();
+        let proxy_url = proxy_url.clone();
+        let m = m.to_string();
+        async move {
+            let resp = client
+                .post(format!("{proxy_url}/v1/messages"))
+                .header("content-type", "application/json")
+                .header("x-api-key", "test-client-key")
+                .header("anthropic-version", "2023-06-01")
+                .json(&serde_json::json!({
+                    "model": m,
+                    "messages": [{"role": "user", "content": "hi"}]
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+    };
+
+    // 1. claude-sonnet-5-5 -> upstream-sonnet (family fallback)
+    send_model("claude-sonnet-5-5").await;
+    // 2. claude-sonnet-5-5[1m] -> upstream-sonnet (normalized + family fallback)
+    send_model("claude-sonnet-5-5[1m]").await;
+    // 3. claude-haiku-5-5[1m] -> wildcard-haiku (wildcard "*" under family fallback)
+    send_model("claude-haiku-5-5[1m]").await;
+    // 4. claude-opus-5-5 -> passthrough (no opus mapping configured)
+    send_model("claude-opus-5-5").await;
+    // 5. gpt-6.2 -> passthrough (non-Claude model unaffected by Claude family fallback)
+    send_model("gpt-6.2").await;
+
+    // 6. Exact mapping overrides family mapping
+    core.db()
+        .set_model_mapping("claude-sonnet-5-5", "devops", "exact-target")
+        .unwrap();
+    send_model("claude-sonnet-5-5").await;
+
+    let reqs = srv.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 6);
+    let models: Vec<String> = reqs
+        .iter()
+        .map(|r| {
+            let v: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+            v["model"].as_str().unwrap().to_string()
+        })
+        .collect();
+    assert_eq!(
+        models,
+        vec![
+            "upstream-sonnet",
+            "upstream-sonnet",
+            "wildcard-haiku",
+            "claude-opus-5-5",
+            "gpt-6.2",
+            "exact-target",
+        ]
+    );
+}
+
 #[test]
 fn test_cli_model_map_commands_e2e() {
     let dir = tempfile::tempdir().unwrap();
