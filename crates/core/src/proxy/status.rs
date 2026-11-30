@@ -13,6 +13,14 @@ pub struct CircuitDto {
     pub state: CircuitState,
 }
 
+/// Whether a status DTO represents a circuit that still blocks routing (matches [`ProxyService::circuit_open`]).
+pub fn circuit_dto_blocks_routing(c: &CircuitDto) -> bool {
+    match c.state {
+        CircuitState::Closed | CircuitState::HalfOpen => false,
+        CircuitState::Open => c.cooldown_remaining_secs.unwrap_or(0) > 0,
+    }
+}
+
 /// `Circuit` → `CircuitDto`: convert `cooldown_until_secs` into remaining cooldown seconds.
 /// Shared by core and GUI to avoid duplicating the logic.
 pub fn circuit_to_dto(provider_id: &str, c: &Circuit) -> CircuitDto {
@@ -126,5 +134,33 @@ mod tests {
         let json = r#"{"provider_id":"p1","fails":0,"cooldown_remaining_secs":null}"#;
         let dto: CircuitDto = serde_json::from_str(json).unwrap();
         assert_eq!(dto.state, CircuitState::Closed);
+    }
+
+    #[test]
+    fn circuit_dto_blocks_routing_matches_proxy_circuit_open_semantics() {
+        assert!(!circuit_dto_blocks_routing(&CircuitDto {
+            provider_id: "p".into(),
+            fails: 0,
+            cooldown_remaining_secs: None,
+            state: CircuitState::Closed,
+        }));
+        assert!(!circuit_dto_blocks_routing(&CircuitDto {
+            provider_id: "p".into(),
+            fails: 1,
+            cooldown_remaining_secs: Some(30),
+            state: CircuitState::HalfOpen,
+        }));
+        assert!(circuit_dto_blocks_routing(&CircuitDto {
+            provider_id: "p".into(),
+            fails: 3,
+            cooldown_remaining_secs: Some(12),
+            state: CircuitState::Open,
+        }));
+        assert!(!circuit_dto_blocks_routing(&CircuitDto {
+            provider_id: "p".into(),
+            fails: 3,
+            cooldown_remaining_secs: Some(0),
+            state: CircuitState::Open,
+        }));
     }
 }
