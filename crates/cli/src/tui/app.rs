@@ -918,6 +918,11 @@ impl App {
                 )
             })
             .collect();
+        if !tp.merge && entries.is_empty() {
+            self.message =
+                Some("0 rules resolved; press p to probe models, or switch to Merge".into());
+            return;
+        }
         match core.db().apply_model_mappings_batch(&entries, !tp.merge) {
             Ok(count) => {
                 let (rows, models_merge) = Self::load_model_map_rows(core);
@@ -3055,5 +3060,51 @@ mod tests {
             .unwrap()
             .profiles
             .is_empty());
+    }
+
+    #[test]
+    fn model_map_template_replace_refuses_zero_resolved_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = test_core(&dir);
+        core.add_provider(
+            Provider::new(
+                "custom-gw",
+                ToolKind::ClaudeCode,
+                Some("https://custom.example.com".into()),
+            ),
+            Some("sk-custom"),
+        )
+        .unwrap();
+        core.db()
+            .set_model_mapping("claude-sonnet-5-5[1m]", "custom-gw", "claude-sonnet-5-5")
+            .unwrap();
+
+        let mut app = App::new(ToolKind::ClaudeCode, &core);
+        app.start_model_map(&core);
+        // Open template picker for "custom-gw" without probing -> all rules unmatched
+        app.model_map_open_template();
+        let tp = app
+            .model_map
+            .as_ref()
+            .unwrap()
+            .template_picker
+            .as_ref()
+            .unwrap();
+        assert!(!tp.merge);
+        assert!(tp.preview.iter().all(|r| r.upstream_model.is_empty()));
+
+        app.model_map_template_apply(&core);
+        // Template picker stays open with guidance message, and DB mapping is preserved
+        assert!(app.model_map.as_ref().unwrap().template_picker.is_some());
+        assert!(app
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("0 rules resolved"));
+        let saved = core.db().get_model_mappings().unwrap();
+        assert_eq!(
+            saved["claude-sonnet-5-5[1m]"]["custom-gw"],
+            "claude-sonnet-5-5"
+        );
     }
 }

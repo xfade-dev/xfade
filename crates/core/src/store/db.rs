@@ -1175,12 +1175,34 @@ impl Database {
     }
 
     /// Apply a batch of `(client_model, provider_id, upstream_model)` rules in a single transaction.
-    /// When `replace` is true, existing rules are cleared first.
+    /// When `replace` is true, existing rules are cleared first, unless `entries` contains no valid
+    /// non-empty rules (in which case it refuses to wipe existing mappings).
     pub fn apply_model_mappings_batch(
         &self,
         entries: &[(String, String, String)],
         replace: bool,
     ) -> Result<usize> {
+        let valid: Vec<(&str, &str, &str)> = entries
+            .iter()
+            .filter_map(|(alias, provider_id, upstream_model)| {
+                let a = alias.trim();
+                let p = provider_id.trim();
+                let u = upstream_model.trim();
+                if a.is_empty() || p.is_empty() || u.is_empty() {
+                    None
+                } else {
+                    Some((a, p, u))
+                }
+            })
+            .collect();
+
+        if replace && valid.is_empty() {
+            return Err(CoreError::ConfigParse {
+                path: "model_mappings".into(),
+                msg: "refusing to replace all model mappings with 0 resolved rules; use `clear` to remove all mappings".into(),
+            });
+        }
+
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         if replace {
@@ -1193,13 +1215,7 @@ impl Database {
                  VALUES (?1, ?2, ?3)
                  ON CONFLICT(client_model, provider_id) DO UPDATE SET upstream_model = excluded.upstream_model",
             )?;
-            for (alias, provider_id, upstream_model) in entries {
-                let a = alias.trim();
-                let p = provider_id.trim();
-                let u = upstream_model.trim();
-                if a.is_empty() || p.is_empty() || u.is_empty() {
-                    continue;
-                }
+            for (a, p, u) in valid {
                 stmt.execute(params![a, p, u])?;
                 count += 1;
             }
@@ -2741,6 +2757,11 @@ mod tests {
 
         assert!(db.delete_model_map_profile("glm-only").unwrap());
         assert!(!db.delete_model_map_profile("glm-only").unwrap());
+
+        // Replace with empty entries must refuse and preserve existing mappings
+        let err = db.apply_model_mappings_batch(&[], true).unwrap_err();
+        assert!(err.to_string().contains("refusing to replace"));
+        assert_eq!(db.get_model_mappings().unwrap().len(), 2);
     }
 
     #[test]
