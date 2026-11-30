@@ -284,6 +284,14 @@ fn event_loop(
                 .model_map
                 .as_ref()
                 .is_some_and(|mm| mm.profile_picker.is_some());
+            let in_explain = app
+                .model_map
+                .as_ref()
+                .is_some_and(|mm| mm.explain_overlay.is_some());
+            let in_suggest = app
+                .model_map
+                .as_ref()
+                .is_some_and(|mm| mm.suggest_overlay.is_some());
             if is_editing {
                 match key.code {
                     KeyCode::Esc => app.cancel_edit(),
@@ -335,6 +343,20 @@ fn event_loop(
                         _ => {}
                     }
                 }
+            } else if in_explain {
+                match key.code {
+                    KeyCode::Esc => app.model_map_close_explain(),
+                    KeyCode::Backspace => app.model_map_explain_backspace(core),
+                    KeyCode::Char(c) => app.model_map_explain_char(core, c),
+                    _ => {}
+                }
+            } else if in_suggest {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => app.model_map_close_suggest(),
+                    KeyCode::Char(' ') => app.model_map_suggest_cycle_strategy(core),
+                    KeyCode::Enter => app.model_map_suggest_commit(core),
+                    _ => {}
+                }
             } else {
                 match key.code {
                     KeyCode::Esc | KeyCode::Char('q') => app.cancel_edit(),
@@ -346,6 +368,10 @@ fn event_loop(
                     KeyCode::Char(' ') => app.model_map_toggle_merge(core),
                     KeyCode::Char('t') => app.model_map_open_template(),
                     KeyCode::Char('p') => app.model_map_open_profile(core),
+                    KeyCode::Char('?') => app.model_map_open_explain(core),
+                    KeyCode::Char('g') => app.model_map_open_suggest(core),
+                    KeyCode::Char('u') => app.model_map_undo(core),
+                    KeyCode::Char('c') => app.model_map_refresh_catalog(core),
                     _ => {}
                 }
             }

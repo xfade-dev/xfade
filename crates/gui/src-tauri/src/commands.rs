@@ -739,6 +739,145 @@ pub async fn security_doctor_fix(state: State<'_, AppState>) -> CmdResult<Vec<St
         .map_err(err)
 }
 
+#[tauri::command]
+pub async fn get_routing_matrix(
+    state: State<'_, AppState>,
+    tool: String,
+) -> CmdResult<xfade_core::router::plan::RoutingMatrixView> {
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || core.get_routing_matrix(&tool))
+        .await
+        .map_err(err)?
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn explain_route(
+    state: State<'_, AppState>,
+    tool: String,
+    raw_model: String,
+) -> CmdResult<xfade_core::router::resolver::ResolvedRoute> {
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || core.explain_route(&tool, &raw_model))
+        .await
+        .map_err(err)?
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn build_preset_plan(
+    state: State<'_, AppState>,
+    preset_id: String,
+    tool: String,
+    provider_id: Option<String>,
+    replace_all: Option<bool>,
+) -> CmdResult<xfade_core::router::plan::RoutePlan> {
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        use xfade_core::router::plan::ApplyScope;
+        let scope = if replace_all.unwrap_or(false) || provider_id.as_deref() == Some("*") {
+            ApplyScope::ReplaceAllTool
+        } else if let Some(ref pid) = provider_id {
+            ApplyScope::ScopedReplace {
+                tiers: vec![],
+                providers: vec![pid.clone()],
+            }
+        } else {
+            ApplyScope::PartialUpsert
+        };
+        core.build_preset_plan(&preset_id, &tool, scope, provider_id.as_deref())
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)
+}
+
+#[tauri::command]
+pub async fn suggest_route_plan(
+    state: State<'_, AppState>,
+    tool: String,
+    strategy: xfade_core::router::plan::SuggestStrategy,
+) -> CmdResult<xfade_core::router::plan::RoutePlan> {
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || core.suggest_route_plan(&tool, strategy))
+        .await
+        .map_err(err)?
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn preview_route_plan(
+    state: State<'_, AppState>,
+    plan: xfade_core::router::plan::RoutePlan,
+    force_overwrite_manual: Option<bool>,
+) -> CmdResult<xfade_core::router::plan::PlanPreview> {
+    let core = state.core.clone();
+    let opts = xfade_core::router::plan::ApplyOptions {
+        force_overwrite_manual: force_overwrite_manual.unwrap_or(false),
+        dry_run_days: 7,
+    };
+    tauri::async_runtime::spawn_blocking(move || core.preview_route_plan(&plan, &opts))
+        .await
+        .map_err(err)?
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn commit_route_plan(
+    state: State<'_, AppState>,
+    plan: xfade_core::router::plan::RoutePlan,
+    force_overwrite_manual: Option<bool>,
+) -> CmdResult<xfade_core::router::plan::CommitReceipt> {
+    let core = state.core.clone();
+    let opts = xfade_core::router::plan::ApplyOptions {
+        force_overwrite_manual: force_overwrite_manual.unwrap_or(false),
+        dry_run_days: 7,
+    };
+    tauri::async_runtime::spawn_blocking(move || core.commit_route_plan(&plan, &opts))
+        .await
+        .map_err(err)?
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn undo_route_change(
+    state: State<'_, AppState>,
+    tool: String,
+    snapshot_id: Option<String>,
+) -> CmdResult<xfade_core::router::plan::CommitReceipt> {
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        core.undo_route_change(&tool, snapshot_id.as_deref())
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)
+}
+
+#[tauri::command]
+pub async fn refresh_provider_catalog(
+    state: State<'_, AppState>,
+    provider_id: Option<String>,
+) -> CmdResult<usize> {
+    state
+        .core
+        .refresh_provider_catalog(provider_id.as_deref())
+        .await
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn list_model_overrides(
+    state: State<'_, AppState>,
+    tool: Option<String>,
+) -> CmdResult<Vec<xfade_core::store::db::ModelOverrideRow>> {
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || core.db().list_model_overrides(tool.as_deref()))
+        .await
+        .map_err(err)?
+        .map_err(err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

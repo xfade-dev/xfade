@@ -1310,6 +1310,120 @@ fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
         return;
     }
 
+    if let Some(ex) = mm.explain_overlay.as_ref() {
+        let mut lines = vec![
+            input_line("Explain model:", ex.query.clone(), true, false, false),
+            Line::from(""),
+        ];
+        if let Some(res) = ex.result.as_ref() {
+            lines.push(Line::from(vec![
+                Span::styled("  Canonical: ", Style::default().fg(Color::DarkGray)),
+                Span::styled(&res.normalized.canonical, Style::default().fg(Color::Cyan)),
+                Span::styled(
+                    format!("   Layer: {}", res.matched_layer.label()),
+                    Style::default().fg(Color::Green),
+                ),
+            ]));
+            lines.push(Line::from(""));
+            if res.candidates.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "  (no candidates matched; request passes through)",
+                    Style::default().fg(Color::Yellow),
+                )));
+            } else {
+                for (i, c) in res.candidates.iter().enumerate() {
+                    let badge = if c.circuit_open {
+                        "OPEN"
+                    } else if c.in_catalog {
+                        "cat"
+                    } else {
+                        "unprobed"
+                    };
+                    lines.push(Line::from(format!(
+                        "  {}. {:<14} -> {:<28} [{} / {}]",
+                        i + 1,
+                        c.provider_id,
+                        c.upstream_model,
+                        c.source.as_str(),
+                        badge
+                    )));
+                }
+            }
+            lines.push(Line::from(""));
+            for step in &res.trace {
+                lines.push(Line::from(Span::styled(
+                    format!("  [{:?}] {}", step.stage, step.detail),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+        }
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(" Route Explain · Live Resolver ");
+        f.render_widget(Paragraph::new(lines).block(block), area);
+        return;
+    }
+
+    if let Some(sg) = mm.suggest_overlay.as_ref() {
+        let strat = sg
+            .strategies
+            .get(sg.strategy_idx)
+            .map(|s| s.as_str())
+            .unwrap_or("cost_first");
+        let mut lines = vec![
+            Line::from(vec![
+                Span::styled("  Strategy: ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    strat,
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("  (Space to switch)", Style::default().fg(Color::DarkGray)),
+            ]),
+            Line::from(""),
+        ];
+        if let Some(prev) = sg.preview.as_ref() {
+            if let Some(imp) = prev.impact.as_ref() {
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "  Impact ({}d): {} reqs | unmatched {} -> {} | est ${:.2} -> ${:.2}",
+                        imp.window_days,
+                        imp.replayed_requests,
+                        imp.unmatched_before,
+                        imp.unmatched_after,
+                        imp.estimated_cost_usd_before,
+                        imp.estimated_cost_usd_after
+                    ),
+                    Style::default().fg(Color::Cyan),
+                )));
+                lines.push(Line::from(""));
+            }
+        }
+        if let Some(plan) = sg.plan.as_ref() {
+            if plan.rationale.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "  (no catalog models available; press Esc then c to refresh catalog)",
+                    Style::default().fg(Color::Yellow),
+                )));
+            } else {
+                for r in &plan.rationale {
+                    lines.push(Line::from(format!(
+                        "  * {:<22} ({:.0}%)  {}",
+                        r.target,
+                        r.confidence * 100.0,
+                        r.reason
+                    )));
+                }
+            }
+        }
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(" L1 Route Suggest · Press Enter to Commit ");
+        f.render_widget(Paragraph::new(lines).block(block), area);
+        return;
+    }
+
     if let Some(ed) = mm.editing.as_ref() {
         let mut lines = vec![
             input_line(
@@ -1376,13 +1490,87 @@ fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(Color::DarkGray),
         )
     };
-    let mut lines = vec![
-        Line::from(vec![
-            Span::styled("  models-merge: ", Style::default().fg(Color::DarkGray)),
-            merge_badge,
-        ]),
-        Line::from(""),
-    ];
+    let mut lines = vec![Line::from(vec![
+        Span::styled("  models-merge: ", Style::default().fg(Color::DarkGray)),
+        merge_badge,
+    ])];
+    if let Some(view) = mm.matrix.as_ref() {
+        let unmatched_cnt: u64 = view.recent_unmatched.iter().map(|u| u.count).sum();
+        let cat_label = if view.catalog_fetched_at.is_some() {
+            "cached"
+        } else {
+            "none (press c)"
+        };
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  7d unmatched: {} | catalog: {} | overrides: {} (redundant: {})",
+                unmatched_cnt,
+                cat_label,
+                view.override_count,
+                view.redundant_overrides.len()
+            ),
+            Style::default().fg(Color::DarkGray),
+        )));
+        lines.push(Line::from(""));
+
+        if !view.cells.is_empty() {
+            let provs: Vec<String> = view.provider_order.iter().take(3).cloned().collect();
+            if area.width >= 110 && !provs.is_empty() && view.provider_order.len() <= 3 {
+                let mut header = format!("  {:<10}", "TIER");
+                for p in &provs {
+                    header.push_str(&format!(" {:<28}", p));
+                }
+                lines.push(Line::from(Span::styled(
+                    header,
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                )));
+                for tier in xfade_core::model_alias::Tier::ALL {
+                    let mut row_str = format!("  {:<10}", tier.as_str());
+                    for p in &provs {
+                        let cell_txt = view
+                            .cells
+                            .iter()
+                            .find(|c| c.tier == tier && &c.provider_id == p)
+                            .map(|c| {
+                                let src = match c.source {
+                                    xfade_core::model_alias::RouteSource::Manual => "M",
+                                    xfade_core::model_alias::RouteSource::Preset => "P",
+                                    xfade_core::model_alias::RouteSource::Probe => "R",
+                                    xfade_core::model_alias::RouteSource::Ai => "A",
+                                };
+                                format!("{} [{}]", c.upstream_model, src)
+                            })
+                            .unwrap_or_else(|| "—".into());
+                        row_str.push_str(&format!(" {:<28}", cell_txt));
+                    }
+                    lines.push(Line::from(row_str));
+                }
+            } else {
+                for tier in xfade_core::model_alias::Tier::ALL {
+                    let matching: Vec<_> = view.cells.iter().filter(|c| c.tier == tier).collect();
+                    if let Some(first) = matching.first() {
+                        let extra = if matching.len() > 1 {
+                            format!(" (+{} fallbacks)", matching.len() - 1)
+                        } else {
+                            String::new()
+                        };
+                        lines.push(Line::from(format!(
+                            "  {:<9} -> {}/{}{}",
+                            tier.as_str(),
+                            first.provider_id,
+                            first.upstream_model,
+                            extra
+                        )));
+                    }
+                }
+            }
+            lines.push(Line::from(""));
+        }
+    } else {
+        lines.push(Line::from(""));
+    }
     if mm.rows.is_empty() {
         lines.push(Line::from(Span::styled(
             "  (no model mappings configured; press [a] to add)",
@@ -1568,15 +1756,21 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                     ("Esc", "back"),
                 ])
             }
+        } else if mm.explain_overlay.is_some() {
+            keycap_line(&[("type", "model"), ("Backspace", "del"), ("Esc", "back")])
+        } else if mm.suggest_overlay.is_some() {
+            keycap_line(&[("Space", "strategy"), ("Enter", "commit"), ("Esc", "back")])
         } else {
             keycap_line(&[
                 ("j/k", "move"),
                 ("a", "add"),
                 ("e", "edit"),
                 ("d", "del"),
-                ("t", "template"),
-                ("p", "profile"),
-                ("Space", "merge"),
+                ("t", "tpl"),
+                ("?", "explain"),
+                ("g", "suggest"),
+                ("u", "undo"),
+                ("c", "catalog"),
                 ("Esc", "close"),
             ])
         }

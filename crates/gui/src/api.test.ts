@@ -29,6 +29,15 @@ import {
   deleteModelMapProfile,
   securityDoctor,
   securityDoctorFix,
+  getRoutingMatrix,
+  explainRoute,
+  buildPresetPlan,
+  suggestRoutePlan,
+  previewRoutePlan,
+  commitRoutePlan,
+  undoRouteChange,
+  refreshProviderCatalog,
+  listModelOverrides,
   stats,
 } from "./api";
 
@@ -98,6 +107,29 @@ describe("api", () => {
   it("security doctor wrappers call expected commands", async () => {
     expect(await securityDoctor()).toBe("security_doctor");
     expect(await securityDoctorFix()).toBe("security_doctor_fix");
+  });
+
+  it("tier routing v2 wrappers call expected commands", async () => {
+    expect(await getRoutingMatrix("claude-code")).toBe("get_routing_matrix");
+    expect(await explainRoute("claude-code", "claude-sonnet-5-5[1m]")).toBe("explain_route");
+    expect(await buildPresetPlan("claude-code-standard", "claude-code", "devops")).toBe(
+      "build_preset_plan"
+    );
+    expect(await suggestRoutePlan("claude-code", "cost_first")).toBe("suggest_route_plan");
+    expect(await undoRouteChange("claude-code")).toBe("undo_route_change");
+    expect(await refreshProviderCatalog()).toBe("refresh_provider_catalog");
+    expect(await listModelOverrides("claude-code")).toBe("list_model_overrides");
+    const dummyPlan = {
+      plan_version: 1,
+      tool: "claude-code",
+      scope: { kind: "partial_upsert" as const },
+      origin: { kind: "manual" as const },
+      cell_ops: [],
+      override_ops: [],
+      rationale: [],
+    };
+    expect(await previewRoutePlan(dummyPlan)).toBe("preview_route_plan");
+    expect(await commitRoutePlan(dummyPlan)).toBe("commit_route_plan");
   });
 
   it("stats calls invoke stats", async () => {
