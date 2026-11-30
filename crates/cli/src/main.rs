@@ -514,6 +514,9 @@ enum RouteCmd {
         tool: String,
         #[arg(long)]
         json: bool,
+        /// Skip probing running daemon for live circuit state
+        #[arg(long)]
+        offline: bool,
     },
     /// Explain how a client model name resolves through overrides and tier matrix
     Explain {
@@ -521,6 +524,9 @@ enum RouteCmd {
         model: String,
         #[arg(long)]
         json: bool,
+        /// Skip probing running daemon for live circuit state
+        #[arg(long)]
+        offline: bool,
     },
     /// Apply a preset RoutePlan to a tool's tier matrix
     Apply {
@@ -531,6 +537,8 @@ enum RouteCmd {
         provider: String,
         #[arg(long)]
         force: bool,
+        #[arg(long, conflicts_with = "replace_all")]
+        replace: bool,
         #[arg(long)]
         replace_all: bool,
         #[arg(long)]
@@ -2116,10 +2124,19 @@ fn cmd_egress(core: &Core, cmd: Option<EgressCmd>) -> Result<(), CoreError> {
 }
 
 fn cmd_route(core: &Core, cmd: RouteCmd) -> Result<(), CoreError> {
-    use xfade_core::router::plan::{ApplyOptions, ApplyScope, CellDiffAction, SuggestStrategy};
+    use xfade_core::router::plan::{ApplyOptions, CellDiffAction, SuggestStrategy};
     match cmd {
-        RouteCmd::List { tool, json } => {
-            let view = core.get_routing_matrix(&tool)?;
+        RouteCmd::List {
+            tool,
+            json,
+            offline,
+        } => {
+            let runtime = if offline {
+                None
+            } else {
+                core.runtime_snapshot(std::time::Duration::from_millis(300))
+            };
+            let view = core.get_routing_matrix(&tool, runtime.as_ref())?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&view)?);
                 return Ok(());
@@ -2132,30 +2149,46 @@ fn cmd_route(core: &Core, cmd: RouteCmd) -> Result<(), CoreError> {
                 view.recent_unmatched.len()
             );
             println!(
-                "{:<12} {:<16} {:<28} {:<8} {:<8} CATALOG",
-                "TIER", "PROVIDER", "UPSTREAM MODEL", "PRIO", "SOURCE"
+                "{:<12} {:<16} {:<28} {:<8} {:<8} {:<8} CIRCUIT",
+                "TIER", "PROVIDER", "UPSTREAM MODEL", "PRIO", "SOURCE", "CATALOG"
             );
-            println!("{}", "─".repeat(86));
+            println!("{}", "─".repeat(94));
             for c in &view.cells {
                 let prio = c
                     .priority
                     .map(|p| p.to_string())
                     .unwrap_or_else(|| "-".into());
                 let cat = if c.in_catalog { "yes" } else { "no" };
+                let circuit = match c.circuit_open {
+                    Some(true) => "open",
+                    Some(false) => "closed",
+                    None => "?",
+                };
                 println!(
-                    "{:<12} {:<16} {:<28} {:<8} {:<8} {}",
+                    "{:<12} {:<16} {:<28} {:<8} {:<8} {:<8} {}",
                     c.tier.as_str(),
                     c.provider_id,
                     c.upstream_model,
                     prio,
                     c.source.as_str(),
-                    cat
+                    cat,
+                    circuit
                 );
             }
             Ok(())
         }
-        RouteCmd::Explain { tool, model, json } => {
-            let res = core.explain_route(&tool, &model)?;
+        RouteCmd::Explain {
+            tool,
+            model,
+            json,
+            offline,
+        } => {
+            let runtime = if offline {
+                None
+            } else {
+                core.runtime_snapshot(std::time::Duration::from_millis(300))
+            };
+            let res = core.explain_route(&tool, &model, runtime.as_ref())?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
                 return Ok(());
@@ -2168,6 +2201,11 @@ fn cmd_route(core: &Core, cmd: RouteCmd) -> Result<(), CoreError> {
                 res.matched_layer.label()
             );
             for (i, c) in res.candidates.iter().enumerate() {
+                let circuit_str = match c.circuit_open {
+                    Some(true) => "true",
+                    Some(false) => "false",
+                    None => "?",
+                };
                 println!(
                     "  {}. {} -> {} (prio={}, source={}, circuit_open={})",
                     i + 1,
@@ -2175,7 +2213,7 @@ fn cmd_route(core: &Core, cmd: RouteCmd) -> Result<(), CoreError> {
                     c.upstream_model,
                     c.effective_priority,
                     c.source.as_str(),
-                    c.circuit_open
+                    circuit_str
                 );
             }
             for step in &res.trace {
@@ -2188,18 +2226,12 @@ fn cmd_route(core: &Core, cmd: RouteCmd) -> Result<(), CoreError> {
             tool,
             provider,
             force,
+            replace,
             replace_all,
             yes,
         } => {
-            let scope = if replace_all || provider == "*" {
-                ApplyScope::ReplaceAllTool
-            } else {
-                ApplyScope::ScopedReplace {
-                    tiers: vec![],
-                    providers: vec![provider.clone()],
-                }
-            };
-            let plan = core.build_preset_plan(&preset, &tool, scope, Some(&provider))?;
+            let plan =
+                core.build_preset_plan(&preset, &tool, replace, replace_all, Some(&provider))?;
             let opts = ApplyOptions {
                 force_overwrite_manual: force,
                 dry_run_days: 7,
@@ -2641,7 +2673,7 @@ fn cmd_model_map_template(core: &Core, cmd: ModelMapTemplateCmd) -> Result<(), C
                     r.client_alias,
                     r.provider_id,
                     model_disp,
-                    r.tier.label(),
+                    r.tier.as_str(),
                     src
                 );
             }

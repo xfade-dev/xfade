@@ -60,6 +60,30 @@ pub struct ProviderCatalogStatus {
     pub error: Option<String>,
 }
 
+/// Runtime daemon circuit state snapshot for offline/online `explain` and `route list`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuntimeSnapshot {
+    pub open_circuit_keys: std::collections::HashSet<String>,
+}
+
+impl RuntimeSnapshot {
+    pub fn open_circuits_for_tool(&self, tool: &str) -> std::collections::HashSet<String> {
+        let canon = Core::canonical_tool_str(tool);
+        let mut out = std::collections::HashSet::new();
+        for key in &self.open_circuit_keys {
+            if let Some((t, pid)) = key.split_once('/') {
+                if Core::canonical_tool_str(t) == canon || canon == "*" {
+                    out.insert(pid.to_string());
+                }
+            } else {
+                // Legacy circuit key without `tool/` prefix
+                out.insert(key.clone());
+            }
+        }
+        out
+    }
+}
+
 /// Structured summary returned by [`Core::refresh_provider_catalog`].
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct CatalogRefreshReport {
@@ -741,14 +765,19 @@ impl Core {
         self.list(parsed)
     }
 
-    pub fn get_routing_matrix(&self, tool: &str) -> Result<crate::router::plan::RoutingMatrixView> {
+    pub fn get_routing_matrix(
+        &self,
+        tool: &str,
+        runtime: Option<&RuntimeSnapshot>,
+    ) -> Result<crate::router::plan::RoutingMatrixView> {
         let canon = Self::canonical_tool_str(tool);
         let order = self.tool_provider_order(canon)?;
+        let open_circuits = runtime.map(|rt| rt.open_circuits_for_tool(canon));
         crate::router::plan::build_routing_matrix_view(
             &self.db_arc(),
             canon,
             order,
-            &std::collections::HashSet::new(),
+            open_circuits.as_ref(),
         )
     }
 
@@ -756,11 +785,13 @@ impl Core {
         &self,
         tool: &str,
         raw_model: &str,
+        runtime: Option<&RuntimeSnapshot>,
     ) -> Result<crate::router::resolver::ResolvedRoute> {
         use crate::router::resolver::{DbRouteResolver, RouteRequestContext, RouteResolver};
         let canon = Self::canonical_tool_str(tool);
         let order = self.tool_provider_order(canon)?;
-        let resolver = DbRouteResolver::new(self.db_arc(), order, std::collections::HashSet::new());
+        let open_circuits = runtime.map(|rt| rt.open_circuits_for_tool(canon));
+        let resolver = DbRouteResolver::new_with_runtime(self.db_arc(), order, open_circuits);
         resolver.resolve(&RouteRequestContext {
             tool: canon.to_string(),
             raw_model: raw_model.to_string(),
@@ -769,11 +800,37 @@ impl Core {
         })
     }
 
+    /// Probe the running daemon's `/__xfade/status` endpoint to capture open circuits.
+    /// Returns `None` if `daemon.json` is missing or the daemon is unreachable/unauthorized.
+    pub fn runtime_snapshot(&self, timeout: std::time::Duration) -> Option<RuntimeSnapshot> {
+        let cfg = crate::daemon::read(&self.data_dir)?;
+        let token = cfg
+            .auth_token
+            .filter(|t| !t.is_empty())
+            .or_else(|| {
+                std::fs::read_to_string(crate::daemon::token_file_path(&self.data_dir)).ok()
+            })
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let status = crate::daemon_spawner::probe_status(cfg.port, token.as_deref(), timeout)?;
+        let open_circuit_keys = status
+            .circuits
+            .into_iter()
+            .filter(|c| {
+                matches!(c.state, crate::proxy::circuit_breaker::CircuitState::Open)
+                    || c.cooldown_remaining_secs.is_some()
+            })
+            .map(|c| c.provider_id)
+            .collect();
+        Some(RuntimeSnapshot { open_circuit_keys })
+    }
+
     pub fn build_preset_plan(
         &self,
         preset_id: &str,
         tool: &str,
-        scope: crate::router::plan::ApplyScope,
+        replace: bool,
+        replace_all: bool,
         target_provider: Option<&str>,
     ) -> Result<crate::router::plan::RoutePlan> {
         let canon = Self::canonical_tool_str(tool);
@@ -783,7 +840,8 @@ impl Core {
             &providers,
             preset_id,
             canon,
-            scope,
+            replace,
+            replace_all,
             target_provider,
         )
     }

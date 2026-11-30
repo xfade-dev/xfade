@@ -745,10 +745,13 @@ pub async fn get_routing_matrix(
     tool: String,
 ) -> CmdResult<xfade_core::router::plan::RoutingMatrixView> {
     let core = state.core.clone();
-    tauri::async_runtime::spawn_blocking(move || core.get_routing_matrix(&tool))
-        .await
-        .map_err(err)?
-        .map_err(err)
+    tauri::async_runtime::spawn_blocking(move || {
+        let rt = core.runtime_snapshot(std::time::Duration::from_millis(300));
+        core.get_routing_matrix(&tool, rt.as_ref())
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)
 }
 
 #[tauri::command]
@@ -758,10 +761,13 @@ pub async fn explain_route(
     raw_model: String,
 ) -> CmdResult<xfade_core::router::resolver::ResolvedRoute> {
     let core = state.core.clone();
-    tauri::async_runtime::spawn_blocking(move || core.explain_route(&tool, &raw_model))
-        .await
-        .map_err(err)?
-        .map_err(err)
+    tauri::async_runtime::spawn_blocking(move || {
+        let rt = core.runtime_snapshot(std::time::Duration::from_millis(300));
+        core.explain_route(&tool, &raw_model, rt.as_ref())
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)
 }
 
 #[tauri::command]
@@ -770,22 +776,18 @@ pub async fn build_preset_plan(
     preset_id: String,
     tool: String,
     provider_id: Option<String>,
+    replace: Option<bool>,
     replace_all: Option<bool>,
 ) -> CmdResult<xfade_core::router::plan::RoutePlan> {
     let core = state.core.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        use xfade_core::router::plan::ApplyScope;
-        let scope = if replace_all.unwrap_or(false) || provider_id.as_deref() == Some("*") {
-            ApplyScope::ReplaceAllTool
-        } else if let Some(ref pid) = provider_id {
-            ApplyScope::ScopedReplace {
-                tiers: vec![],
-                providers: vec![pid.clone()],
-            }
-        } else {
-            ApplyScope::PartialUpsert
-        };
-        core.build_preset_plan(&preset_id, &tool, scope, provider_id.as_deref())
+        core.build_preset_plan(
+            &preset_id,
+            &tool,
+            replace.unwrap_or(false),
+            replace_all.unwrap_or(false),
+            provider_id.as_deref(),
+        )
     })
     .await
     .map_err(err)?

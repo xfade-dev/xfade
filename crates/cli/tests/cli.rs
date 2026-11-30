@@ -1535,3 +1535,124 @@ async fn test_cli_pricing_sync_custom_url() {
         .stdout(predicate::str::contains("$3.0000"))
         .stdout(predicate::str::contains("$15.0000"));
 }
+
+#[test]
+fn route_apply_scope_flags_and_alias_normalization_cli() {
+    let home = tempfile::tempdir().unwrap();
+
+    // Register two Anthropic-compatible providers under claude
+    xfade(home.path())
+        .args([
+            "add",
+            "ant-a",
+            "--tool",
+            "claude",
+            "--base-url",
+            "https://api.anthropic.com",
+            "--key",
+            "sk-a",
+        ])
+        .assert()
+        .success();
+    xfade(home.path())
+        .args([
+            "add",
+            "ant-b",
+            "--tool",
+            "claude",
+            "--base-url",
+            "https://api.anthropic.com",
+            "--key",
+            "sk-b",
+        ])
+        .assert()
+        .success();
+
+    // Dry-run without --yes does not write to DB
+    xfade(home.path())
+        .args([
+            "route",
+            "apply",
+            "claude-code-standard",
+            "--tool",
+            "claude-code",
+            "--provider",
+            "ant-a",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Dry-run preview only"));
+
+    let empty_list = xfade(home.path())
+        .args(["route", "list", "--tool", "claude", "--json"])
+        .output()
+        .unwrap();
+    let empty_json: serde_json::Value = serde_json::from_slice(&empty_list.stdout).unwrap();
+    assert_eq!(empty_json["tool"], "claude");
+    assert_eq!(empty_json["cells"].as_array().unwrap().len(), 0);
+
+    // Commit with --tool claude-code, then verify visible under --tool claude
+    xfade(home.path())
+        .args([
+            "route",
+            "apply",
+            "claude-code-standard",
+            "--tool",
+            "claude-code",
+            "--provider",
+            "ant-a",
+            "--yes",
+        ])
+        .assert()
+        .success();
+
+    // Default apply (PartialUpsert) with --provider * must NOT delete existing ant-a cells
+    let default_preview = xfade(home.path())
+        .args(["route", "apply", "claude-code-standard", "--tool", "claude"])
+        .output()
+        .unwrap();
+    assert!(default_preview.status.success());
+    let stdout = String::from_utf8_lossy(&default_preview.stdout);
+    assert!(
+        !stdout.contains("  - "),
+        "default apply must not delete cells: {stdout}"
+    );
+
+    // Undo restores empty state
+    xfade(home.path())
+        .args(["route", "undo", "--tool", "claude"])
+        .assert()
+        .success();
+    let after_undo = xfade(home.path())
+        .args(["route", "list", "--tool", "claude", "--json"])
+        .output()
+        .unwrap();
+    let after_undo_json: serde_json::Value = serde_json::from_slice(&after_undo.stdout).unwrap();
+    assert_eq!(after_undo_json["cells"].as_array().unwrap().len(), 0);
+
+    // Re-apply and verify explain --json structure
+    xfade(home.path())
+        .args([
+            "route",
+            "apply",
+            "claude-code-standard",
+            "--tool",
+            "claude",
+            "--provider",
+            "ant-a",
+            "--yes",
+        ])
+        .assert()
+        .success();
+
+    let explain_out = xfade(home.path())
+        .args(["route", "explain", "claude", "sonnet", "--json"])
+        .output()
+        .unwrap();
+    assert!(explain_out.status.success());
+    let explain_json: serde_json::Value = serde_json::from_slice(&explain_out.stdout).unwrap();
+    assert!(explain_json.get("normalized").is_some());
+    assert!(explain_json.get("matched_layer").is_some());
+    assert!(explain_json.get("candidates").is_some());
+    assert!(explain_json.get("trace").is_some());
+}

@@ -46,3 +46,19 @@ jobs:
       - name: test
         working-directory: crates/gui
         run: npm test
+
+  isolation:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-14]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux dependencies (dbus for keyring)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config netcat-openbsd
+      - name: Run isolation guard
+        run: bash scripts/ci/isolation-guard.sh

@@ -103,6 +103,54 @@ fn raw_get_health(port: u16, timeout: Duration) -> RawHealth {
     RawHealth::Response(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// Probe `GET /__xfade/status` on `127.0.0.1:{port}` within `timeout`.
+/// Returns `None` if the daemon is unreachable, times out, fails auth, or returns non-200.
+pub fn probe_status(
+    port: u16,
+    auth_token: Option<&str>,
+    timeout: Duration,
+) -> Option<crate::proxy::status::StatusDto> {
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().ok()?;
+    let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let auth_header = auth_token
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
+    let req = format!(
+        "GET /__xfade/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth_header}Connection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let _ = stream.flush();
+
+    let mut buf = Vec::new();
+    let mut temp = [0u8; 4096];
+    loop {
+        match stream.read(&mut temp) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&temp[..n]);
+                if buf.len() > 262_144 {
+                    break;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+
+    let raw = String::from_utf8_lossy(&buf);
+    let (head, body) = raw.split_once("\r\n\r\n")?;
+    let status_line = head.lines().next()?;
+    if !status_line.starts_with("HTTP/1.1 200") && !status_line.starts_with("HTTP/1.0 200") {
+        return None;
+    }
+    serde_json::from_str::<crate::proxy::status::StatusDto>(body.trim()).ok()
+}
+
 static DAEMON_EXE_OVERRIDE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 static ALLOW_CURRENT_EXE_FALLBACK: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
@@ -347,5 +395,65 @@ mod tests {
             probe_health(port, Duration::from_millis(50)),
             ProbeResult::Unreachable
         );
+    }
+
+    #[test]
+    fn probe_status_returns_none_when_unreachable_quickly() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let start = std::time::Instant::now();
+        assert!(probe_status(port, None, Duration::from_millis(200)).is_none());
+        assert!(start.elapsed() < Duration::from_millis(400));
+    }
+
+    #[test]
+    fn probe_status_rejects_wrong_auth_token_and_accepts_valid_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("Authorization: Bearer good-tok") {
+                    let dto = crate::proxy::status::StatusDto {
+                        running: true,
+                        host: "127.0.0.1".into(),
+                        port,
+                        auth_enabled: true,
+                        routes: vec![],
+                        model_override: None,
+                        target_protocol: "anthropic".into(),
+                        models_merge: false,
+                        version: "0.16.2".into(),
+                        circuits: vec![crate::proxy::status::CircuitDto {
+                            provider_id: "claude/devops".into(),
+                            fails: 3,
+                            cooldown_remaining_secs: Some(30),
+                            state: crate::proxy::circuit_breaker::CircuitState::Open,
+                        }],
+                    };
+                    let body = serde_json::to_string(&dto).unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+            }
+        });
+
+        assert!(probe_status(port, Some("bad-tok"), Duration::from_millis(300)).is_none());
+        let status = probe_status(port, Some("good-tok"), Duration::from_millis(300)).unwrap();
+        assert_eq!(status.circuits.len(), 1);
+        assert_eq!(status.circuits[0].provider_id, "claude/devops");
+        let _ = handle.join();
     }
 }

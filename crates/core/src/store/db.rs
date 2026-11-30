@@ -1688,6 +1688,7 @@ impl Database {
     }
 
     /// Upsert a single cell in `tier_routes`.
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert_tier_route(
         &self,
         tool: &str,

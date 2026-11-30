@@ -1332,12 +1332,11 @@ fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
                 )));
             } else {
                 for (i, c) in res.candidates.iter().enumerate() {
-                    let badge = if c.circuit_open {
-                        "OPEN"
-                    } else if c.in_catalog {
-                        "cat"
-                    } else {
-                        "unprobed"
+                    let badge = match c.circuit_open {
+                        Some(true) => "OPEN",
+                        None => "?",
+                        Some(false) if c.in_catalog => "cat",
+                        Some(false) => "unprobed",
                     };
                     lines.push(Line::from(format!(
                         "  {}. {:<14} -> {:<28} [{} / {}]",

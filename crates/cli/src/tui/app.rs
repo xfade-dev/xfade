@@ -631,7 +631,10 @@ impl App {
                 provider_choices.push(p.id.clone());
             }
         }
-        let matrix = core.get_routing_matrix(self.tool.as_str()).ok();
+        let runtime = core.runtime_snapshot(std::time::Duration::from_millis(150));
+        let matrix = core
+            .get_routing_matrix(self.tool.as_str(), runtime.as_ref())
+            .ok();
         self.model_map = Some(ModelMapState {
             models_merge,
             selected_row: 0,
@@ -1183,7 +1186,10 @@ impl App {
     }
 
     pub fn model_map_refresh_matrix(&mut self, core: &Core) {
-        let matrix = core.get_routing_matrix(self.tool.as_str()).ok();
+        let runtime = core.runtime_snapshot(std::time::Duration::from_millis(150));
+        let matrix = core
+            .get_routing_matrix(self.tool.as_str(), runtime.as_ref())
+            .ok();
         if let Some(mm) = self.model_map.as_mut() {
             mm.matrix = matrix;
         }
@@ -1191,7 +1197,10 @@ impl App {
 
     pub fn model_map_open_explain(&mut self, core: &Core) {
         let default_query = "claude-sonnet-5-5[1m]".to_string();
-        let result = core.explain_route(self.tool.as_str(), &default_query).ok();
+        let runtime = core.runtime_snapshot(std::time::Duration::from_millis(150));
+        let result = core
+            .explain_route(self.tool.as_str(), &default_query, runtime.as_ref())
+            .ok();
         if let Some(mm) = self.model_map.as_mut() {
             mm.template_picker = None;
             mm.profile_picker = None;
@@ -1217,7 +1226,7 @@ impl App {
             .and_then(|mm| mm.explain_overlay.as_mut())
         {
             ex.query.push(c);
-            ex.result = core.explain_route(&tool_str, &ex.query).ok();
+            ex.result = core.explain_route(&tool_str, &ex.query, None).ok();
         }
     }
 
@@ -1232,7 +1241,7 @@ impl App {
             ex.result = if ex.query.trim().is_empty() {
                 None
             } else {
-                core.explain_route(&tool_str, &ex.query).ok()
+                core.explain_route(&tool_str, &ex.query, None).ok()
             };
         }
     }
