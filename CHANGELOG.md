@@ -2,7 +2,7 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## v0.16.0 — 2026-11-30
 
 ### Tier Routing v2 Foundation (Phase 1)
 - **feat(core,paths)**: Add `AppPaths` (`crates/core/src/paths.rs`) with explicit constructor → `XFADE_CONFIG_DIR`/`XFADE_DATA_DIR` → platform default resolution.
