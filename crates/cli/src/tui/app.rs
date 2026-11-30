@@ -3225,18 +3225,22 @@ mod tests {
         let core = test_core(&dir);
         core.add_provider(
             Provider::new(
-                "ds",
+                "anthropic",
                 ToolKind::ClaudeCode,
-                Some("https://api.deepseek.com".into()),
+                Some("https://api.anthropic.com".into()),
             ),
-            Some("sk-ds"),
+            Some("sk-ant"),
         )
         .unwrap();
 
         let mut app = App::new(ToolKind::ClaudeCode, &core);
         app.model_probes.insert(
-            "ds".into(),
-            ModelProbeResult::Models(vec!["deepseek-chat".into(), "deepseek-reasoner".into()]),
+            "anthropic".into(),
+            ModelProbeResult::Models(vec![
+                "claude-opus-5-5".into(),
+                "claude-sonnet-5-5".into(),
+                "claude-haiku-5-5".into(),
+            ]),
         );
         app.start_model_map(&core);
 

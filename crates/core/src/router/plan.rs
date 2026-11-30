@@ -554,6 +554,30 @@ pub fn preview_route_plan(
                         ),
                     });
                 }
+                let cost_saver = matches!(
+                    &plan.origin,
+                    PlanOrigin::Preset { preset_id } if preset_id == "cost-saver"
+                );
+                if !cost_saver {
+                    if let Some(src) =
+                        crate::model_alias::normalize_model(&plan.tool, upstream_model)
+                            .inferred_tier
+                    {
+                        // Tier enum order: Flagship < Balanced < Fast < Aux
+                        if src > *tier {
+                            issues.push(ValidationIssue {
+                                severity: IssueSeverity::Error,
+                                code: "TIER_DOWNGRADE".into(),
+                                target: format!("{}/{}", tier.as_str(), provider_id),
+                                message: format!(
+                                    "'{upstream_model}' has tier {} which is lower than target tier {}; downgrade is only allowed for cost-saver",
+                                    src.as_str(),
+                                    tier.as_str()
+                                ),
+                            });
+                        }
+                    }
+                }
                 if open_circuits.contains(provider_id) && *priority == Some(1) {
                     issues.push(ValidationIssue {
                         severity: IssueSeverity::Warning,
@@ -1155,5 +1179,145 @@ mod tests {
                 ..
             } if client_model == "o4-mini" && provider_id == "openai"
         )));
+    }
+
+    fn make_single_upsert_plan(
+        origin: PlanOrigin,
+        tier: Tier,
+        provider_id: &str,
+        upstream_model: &str,
+    ) -> RoutePlan {
+        RoutePlan {
+            plan_version: 1,
+            tool: "claude".into(),
+            scope: ApplyScope::PartialUpsert,
+            origin,
+            cell_ops: vec![RouteCellOp::Upsert {
+                tier,
+                provider_id: provider_id.into(),
+                upstream_model: upstream_model.into(),
+                priority: None,
+                weight: None,
+            }],
+            override_ops: Vec::new(),
+            rationale: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn manual_flagship_to_haiku_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("p.db")).unwrap();
+        let providers = vec![Provider::new(
+            "devops",
+            ToolKind::ClaudeCode,
+            Some("https://gw/v1".into()),
+        )];
+        let plan = make_single_upsert_plan(
+            PlanOrigin::Manual,
+            Tier::Flagship,
+            "devops",
+            "claude-haiku-5-5",
+        );
+        let preview = preview_route_plan(
+            &db,
+            &providers,
+            &HashSet::new(),
+            &plan,
+            &ApplyOptions::default(),
+        )
+        .unwrap();
+        assert!(!preview.can_commit);
+        assert!(preview.issues.iter().any(|i| i.code == "TIER_DOWNGRADE"));
+        assert!(commit_route_plan(
+            &db,
+            &providers,
+            &HashSet::new(),
+            &plan,
+            &ApplyOptions {
+                force_overwrite_manual: true,
+                ..Default::default()
+            }
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn cost_saver_downgrade_is_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("p.db")).unwrap();
+        let providers = vec![Provider::new(
+            "devops",
+            ToolKind::ClaudeCode,
+            Some("https://gw/v1".into()),
+        )];
+        let plan = make_single_upsert_plan(
+            PlanOrigin::Preset {
+                preset_id: "cost-saver".into(),
+            },
+            Tier::Flagship,
+            "devops",
+            "claude-haiku-5-5",
+        );
+        let preview = preview_route_plan(
+            &db,
+            &providers,
+            &HashSet::new(),
+            &plan,
+            &ApplyOptions::default(),
+        )
+        .unwrap();
+        assert!(preview.can_commit);
+        assert!(!preview.issues.iter().any(|i| i.code == "TIER_DOWNGRADE"));
+    }
+
+    #[test]
+    fn unknown_model_skips_tier_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("p.db")).unwrap();
+        let providers = vec![Provider::new(
+            "devops",
+            ToolKind::ClaudeCode,
+            Some("https://gw/v1".into()),
+        )];
+        let plan = make_single_upsert_plan(
+            PlanOrigin::Manual,
+            Tier::Flagship,
+            "devops",
+            "some-relay-custom-model",
+        );
+        let preview = preview_route_plan(
+            &db,
+            &providers,
+            &HashSet::new(),
+            &plan,
+            &ApplyOptions::default(),
+        )
+        .unwrap();
+        assert!(preview.can_commit);
+        assert!(!preview.issues.iter().any(|i| i.code == "TIER_DOWNGRADE"));
+    }
+
+    #[test]
+    fn upgrade_direction_is_not_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("p.db")).unwrap();
+        let providers = vec![Provider::new(
+            "devops",
+            ToolKind::ClaudeCode,
+            Some("https://gw/v1".into()),
+        )];
+        let plan =
+            make_single_upsert_plan(PlanOrigin::Manual, Tier::Fast, "devops", "claude-opus-5-5");
+        let preview = preview_route_plan(
+            &db,
+            &providers,
+            &HashSet::new(),
+            &plan,
+            &ApplyOptions::default(),
+        )
+        .unwrap();
+        assert!(preview.can_commit);
+        assert!(!preview.issues.iter().any(|i| i.code == "TIER_DOWNGRADE"));
     }
 }

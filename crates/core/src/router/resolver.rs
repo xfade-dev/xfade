@@ -159,6 +159,8 @@ fn is_compatible_global_tier_target(tool: &str, upstream_model: &str) -> bool {
                 || bare.contains("codex")
         }
         "agy" => bare.starts_with("gemini"),
+        "claude" | "claude-code" | "opencode" | "open-code" | "omp" | "oh-my-pi" | "aider"
+        | "cline" | "pi" | "openclaw" | "open-claw" => bare.starts_with("claude"),
         _ => true,
     }
 }
@@ -575,5 +577,41 @@ mod tests {
             .unwrap();
         assert!(matches!(claude_res.matched_layer, MatchLayer::Tier { .. }));
         assert_eq!(claude_res.candidates[0].upstream_model, "claude-sonnet-5-5");
+
+        // opencode requesting sonnet must still match claude-sonnet-5-5 via tool='*',
+        // while a non-claude '*' target is blocked for opencode/omp/aider/cline/pi/openclaw.
+        let oc_res = resolver
+            .resolve(&RouteRequestContext {
+                tool: "opencode".into(),
+                raw_model: "sonnet".into(),
+                session_key: None,
+                is_turn_boundary: true,
+            })
+            .unwrap();
+        assert!(matches!(oc_res.matched_layer, MatchLayer::Tier { .. }));
+        assert_eq!(oc_res.candidates[0].upstream_model, "claude-sonnet-5-5");
+
+        let db2 = Arc::new(Database::open(&dir.path().join("r2.db")).unwrap());
+        db2.upsert_tier_route(
+            "*",
+            Tier::Balanced,
+            "devops",
+            "gpt-5",
+            None,
+            None,
+            RouteSource::Manual,
+        )
+        .unwrap();
+        let resolver2 = DbRouteResolver::new(db2, vec!["devops".into()], HashSet::new());
+        let omp_res = resolver2
+            .resolve(&RouteRequestContext {
+                tool: "omp".into(),
+                raw_model: "sonnet".into(),
+                session_key: None,
+                is_turn_boundary: true,
+            })
+            .unwrap();
+        assert_eq!(omp_res.matched_layer, MatchLayer::Passthrough);
+        assert!(omp_res.candidates.is_empty());
     }
 }

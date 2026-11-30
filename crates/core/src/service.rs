@@ -853,18 +853,16 @@ impl Core {
         provider_id: Option<&str>,
     ) -> Result<CatalogRefreshReport> {
         let all = self.list(None)?;
-        let targets: Vec<Provider> = match provider_id {
+        let filtered: Vec<Provider> = match provider_id {
             Some(pid) => all.into_iter().filter(|p| p.id == pid).collect(),
             None => all,
         };
-        let mut total_models = 0usize;
-        let mut providers = Vec::new();
-        let mut seen_ids = std::collections::HashSet::new();
+        let targets = Self::unique_probe_targets(&filtered);
+        let mut outcomes: std::collections::BTreeMap<String, Vec<std::result::Result<(), String>>> =
+            std::collections::BTreeMap::new();
         for p in targets {
-            if !seen_ids.insert(p.id.clone()) {
-                continue;
-            }
-            match self.resolve_probe_params(&p) {
+            let entry = outcomes.entry(p.id.clone()).or_default();
+            match self.resolve_probe_params(p) {
                 Ok((base_url, proto, key)) => {
                     match probe_models_http(
                         &base_url,
@@ -875,36 +873,26 @@ impl Core {
                     .await
                     {
                         Ok(models) => {
-                            let count = self.db.upsert_provider_catalog_batch(&p.id, &models)?;
-                            total_models += count;
-                            providers.push(ProviderCatalogStatus {
-                                provider_id: p.id,
-                                models_count: count,
-                                error: None,
-                            });
+                            self.db.upsert_provider_catalog_batch(&p.id, &models)?;
+                            entry.push(Ok(()));
                         }
-                        Err(e) => {
-                            providers.push(ProviderCatalogStatus {
-                                provider_id: p.id,
-                                models_count: 0,
-                                error: Some(e.to_string()),
-                            });
-                        }
+                        Err(e) => entry.push(Err(e.to_string())),
                     }
                 }
-                Err(e) => {
-                    providers.push(ProviderCatalogStatus {
-                        provider_id: p.id,
-                        models_count: 0,
-                        error: Some(e.to_string()),
-                    });
-                }
+                Err(e) => entry.push(Err(e.to_string())),
             }
         }
-        Ok(CatalogRefreshReport {
-            total_models,
-            providers,
-        })
+        let mut per_provider = std::collections::BTreeMap::new();
+        for (id, results) in outcomes {
+            let any_ok = results.iter().any(std::result::Result::is_ok);
+            let unique_count = if any_ok {
+                self.db.list_provider_catalog(Some(&id))?.len()
+            } else {
+                0
+            };
+            per_provider.insert(id, (unique_count, results));
+        }
+        Ok(Self::aggregate_catalog_status(per_provider))
     }
 
     pub fn secrets(&self) -> &dyn SecretStore {
@@ -938,6 +926,61 @@ impl Core {
                 msg: format!("no config file named {original}"),
             })?;
         restore(backup, &target)
+    }
+
+    /// Deduplicate providers by `(id, base_url, protocol)` so a shared provider id
+    /// with multiple endpoint/protocol configurations probes each unique target once.
+    fn unique_probe_targets(providers: &[Provider]) -> Vec<&Provider> {
+        let mut seen: std::collections::HashSet<(&str, Option<&str>, ProviderProtocol)> =
+            std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for p in providers {
+            if seen.insert((p.id.as_str(), p.base_url.as_deref(), p.protocol)) {
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    /// Aggregate per-(id, url, protocol) probe outcomes into one [`ProviderCatalogStatus`]
+    /// per provider id, sorted by id.
+    fn aggregate_catalog_status(
+        per_provider: std::collections::BTreeMap<
+            String,
+            (usize, Vec<std::result::Result<(), String>>),
+        >,
+    ) -> CatalogRefreshReport {
+        let mut total_models = 0usize;
+        let mut providers = Vec::with_capacity(per_provider.len());
+        for (provider_id, (models_count, results)) in per_provider {
+            let any_ok = results.iter().any(std::result::Result::is_ok);
+            if any_ok {
+                total_models += models_count;
+                providers.push(ProviderCatalogStatus {
+                    provider_id,
+                    models_count,
+                    error: None,
+                });
+            } else {
+                let errs: Vec<String> = results
+                    .into_iter()
+                    .filter_map(std::result::Result::err)
+                    .collect();
+                providers.push(ProviderCatalogStatus {
+                    provider_id,
+                    models_count: 0,
+                    error: Some(if errs.is_empty() {
+                        "no probe targets".to_string()
+                    } else {
+                        errs.join("; ")
+                    }),
+                });
+            }
+        }
+        CatalogRefreshReport {
+            total_models,
+            providers,
+        }
     }
 
     /// Resolve the upstream endpoint, protocol, and optional credential needed to
@@ -1849,5 +1892,50 @@ mod tests {
             probe_target("http://127.0.0.1:8080"),
             Some(("127.0.0.1".to_string(), 8080))
         );
+    }
+
+    #[test]
+    fn unique_probe_targets_dedups_by_id_url_and_protocol() {
+        let mut p1 = Provider::new("devops", ToolKind::ClaudeCode, Some("https://gw/a".into()));
+        p1.protocol = ProviderProtocol::Messages;
+        let mut p2 = Provider::new("devops", ToolKind::Codex, Some("https://gw/a".into()));
+        p2.protocol = ProviderProtocol::Messages; // exact duplicate (id, url, protocol)
+        let mut p3 = Provider::new("devops", ToolKind::Codex, Some("https://gw/v1".into()));
+        p3.protocol = ProviderProtocol::Responses; // different url + protocol
+        let p4 = Provider::new("office", ToolKind::OpenCode, Some("https://gw/a".into()));
+
+        let list = vec![p1, p2, p3, p4];
+        let targets = Core::unique_probe_targets(&list);
+        assert_eq!(targets.len(), 3);
+        assert_eq!(targets[0].id, "devops");
+        assert_eq!(targets[1].id, "devops");
+        assert_eq!(targets[1].protocol, ProviderProtocol::Responses);
+        assert_eq!(targets[2].id, "office");
+    }
+
+    #[test]
+    fn aggregate_catalog_status_merges_per_provider_outcomes() {
+        let mut per_provider = std::collections::BTreeMap::new();
+        per_provider.insert(
+            "devops".to_string(),
+            (5usize, vec![Err("401".to_string()), Ok(())]),
+        );
+        per_provider.insert(
+            "office".to_string(),
+            (
+                0usize,
+                vec![Err("timeout".to_string()), Err("502".to_string())],
+            ),
+        );
+
+        let report = Core::aggregate_catalog_status(per_provider);
+        assert_eq!(report.total_models, 5);
+        assert_eq!(report.providers.len(), 2);
+        assert_eq!(report.providers[0].provider_id, "devops");
+        assert_eq!(report.providers[0].models_count, 5);
+        assert_eq!(report.providers[0].error, None);
+        assert_eq!(report.providers[1].provider_id, "office");
+        assert_eq!(report.providers[1].models_count, 0);
+        assert_eq!(report.providers[1].error.as_deref(), Some("timeout; 502"));
     }
 }
