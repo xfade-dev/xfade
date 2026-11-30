@@ -236,11 +236,43 @@ pub fn unload_job(home: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Verify that `restart()` is targeting a daemon owned by the active default
+/// user config rather than an isolated test `HOME` / `XFADE_DATA_DIR`.
+fn ensure_restart_ownership() -> Result<()> {
+    if std::env::var_os("XFADE_DATA_DIR").is_some_and(|v| !v.is_empty()) {
+        return Err(CoreError::Proxy(
+            "refusing to restart global daemon while XFADE_DATA_DIR is overridden".into(),
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = dirs::home_dir().unwrap_or_default();
+        if !plist_path(&home).exists() {
+            return Err(CoreError::Proxy(format!(
+                "refusing to restart global daemon: {} does not exist under active HOME",
+                plist_path(&home).display()
+            )));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let unit = systemd_unit_path();
+        if !unit.exists() {
+            return Err(CoreError::Proxy(format!(
+                "refusing to restart global daemon: {} does not exist under active XDG/HOME",
+                unit.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Restart the running daemon in place, leaving the plist/systemd unit file
 /// untouched. macOS restarts via `launchctl kickstart -k` (kill + relaunch);
 /// Linux restarts the systemd user unit. Used by `xfade serve restart` and the
 /// version handshake so a replaced binary is actually picked up by the process.
 pub fn restart() -> Result<()> {
+    ensure_restart_ownership()?;
     #[cfg(target_os = "macos")]
     {
         let target = format!("gui/{}/{LABEL}", current_uid()?);
@@ -353,5 +385,20 @@ mod tests {
         assert!(!std::fs::read_to_string(pp)
             .unwrap()
             .contains("--auth-token"));
+    }
+
+    #[test]
+    fn restart_refuses_when_data_dir_overridden() {
+        let prev = std::env::var_os("XFADE_DATA_DIR");
+        std::env::set_var("XFADE_DATA_DIR", "/tmp/xfade-isolated-test-dir");
+        let err = restart().unwrap_err().to_string();
+        match prev {
+            Some(v) => std::env::set_var("XFADE_DATA_DIR", v),
+            None => std::env::remove_var("XFADE_DATA_DIR"),
+        }
+        assert!(
+            err.contains("XFADE_DATA_DIR"),
+            "expected XFADE_DATA_DIR guard error, got: {err}"
+        );
     }
 }

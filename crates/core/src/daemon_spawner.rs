@@ -132,6 +132,15 @@ pub fn daemon_exe() -> Result<std::path::PathBuf> {
     Ok(std::env::current_exe()?)
 }
 
+fn should_skip_daemon_spawn() -> bool {
+    std::env::var_os("XFADE_TEST_SKIP_SPAWN").is_some_and(|v| !v.is_empty())
+}
+
+fn should_skip_daemon_restart() -> bool {
+    should_skip_daemon_spawn()
+        || std::env::var_os("XFADE_TEST_NO_DAEMON_RESTART").is_some_and(|v| !v.is_empty())
+}
+
 /// Ensure the xfade gateway is running on `port`.
 /// If already running with valid fingerprint, returns `Ok(())`.
 /// If occupied by a foreign server, returns `Err(CoreError::PortConflict(port))`.
@@ -143,9 +152,9 @@ pub fn ensure_gateway_running(port: u16) -> Result<()> {
             // Version handshake: if the running daemon is a different build than
             // this CLI (e.g. the binary was replaced but the process wasn't
             // restarted), kick the daemon so the serving process matches disk.
-            // Skipped under XFADE_TEST_SKIP_SPAWN so tests never touch a real
-            // launchd/systemd daemon that happens to be listening on the port.
-            if std::env::var("XFADE_TEST_SKIP_SPAWN").is_err() {
+            // Skipped under XFADE_TEST_SKIP_SPAWN / XFADE_TEST_NO_DAEMON_RESTART
+            // so tests never touch a real launchd/systemd daemon on the port.
+            if !should_skip_daemon_restart() {
                 ensure_daemon_version(port);
             }
             return Ok(());
@@ -154,7 +163,7 @@ pub fn ensure_gateway_running(port: u16) -> Result<()> {
         ProbeResult::Unreachable => {}
     }
 
-    if std::env::var("XFADE_TEST_SKIP_SPAWN").is_ok() {
+    if should_skip_daemon_spawn() {
         return Ok(());
     }
 
@@ -323,5 +332,20 @@ mod tests {
         let override_path = std::path::PathBuf::from("/tmp/custom-xfade-sidecar");
         set_daemon_exe(override_path.clone());
         assert_eq!(daemon_exe().unwrap(), override_path);
+    }
+
+    #[test]
+    fn ensure_gateway_running_skips_spawn_when_env_set() {
+        // Bind and drop an ephemeral port so we know it is unoccupied.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        std::env::set_var("XFADE_TEST_SKIP_SPAWN", "1");
+        assert!(ensure_gateway_running(port).is_ok());
+        assert_eq!(
+            probe_health(port, Duration::from_millis(50)),
+            ProbeResult::Unreachable
+        );
     }
 }
