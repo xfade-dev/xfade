@@ -1,4 +1,317 @@
+use serde::{Deserialize, Serialize};
+
 use crate::store::db::{Database, ProviderModelMap};
+
+/// Capability tier in the Tier Routing v2 matrix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tier {
+    Flagship,
+    Balanced,
+    Fast,
+    Aux,
+}
+
+impl Tier {
+    pub const ALL: [Tier; 4] = [Tier::Flagship, Tier::Balanced, Tier::Fast, Tier::Aux];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Flagship => "flagship",
+            Self::Balanced => "balanced",
+            Self::Fast => "fast",
+            Self::Aux => "aux",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "flagship" | "heavy" => Some(Self::Flagship),
+            "balanced" | "standard" => Some(Self::Balanced),
+            "fast" => Some(Self::Fast),
+            "aux" => Some(Self::Aux),
+            _ => None,
+        }
+    }
+}
+
+/// Ownership/provenance of a `tier_routes` or `model_overrides` cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteSource {
+    Manual,
+    Preset,
+    Probe,
+    Ai,
+}
+
+impl RouteSource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Preset => "preset",
+            Self::Probe => "probe",
+            Self::Ai => "ai",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "manual" => Self::Manual,
+            "preset" => Self::Preset,
+            "probe" => Self::Probe,
+            "ai" => Self::Ai,
+            _ => Self::Manual,
+        }
+    }
+}
+
+/// Result of running the pure 5-step model normalization pipeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NormalizedModel {
+    pub raw: String,
+    pub canonical: String,
+    pub min_context: Option<u32>,
+    pub inferred_tier: Option<Tier>,
+}
+
+/// Target placement when migrating legacy `model_mappings` rows into v2 tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MigrationPlacement {
+    MigrateToTier(Tier),
+    KeepAsOverride,
+}
+
+fn parse_context_tag(tag: &str) -> Option<u32> {
+    let inner = tag.trim().to_ascii_lowercase();
+    if let Some(num_str) = inner.strip_suffix('m') {
+        let val: f64 = num_str.parse().ok()?;
+        if val.is_finite() && val > 0.0 {
+            return Some((val * 1_000_000.0).round() as u32);
+        }
+    } else if let Some(num_str) = inner.strip_suffix('k') {
+        let val: f64 = num_str.parse().ok()?;
+        if val.is_finite() && val > 0.0 {
+            return Some((val * 1_000.0).round() as u32);
+        }
+    }
+    None
+}
+
+fn is_valid_yyyymmdd(s: &str) -> bool {
+    if s.len() != 8 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let year: u32 = s[0..4].parse().unwrap_or(0);
+    let month: u32 = s[4..6].parse().unwrap_or(0);
+    let day: u32 = s[6..8].parse().unwrap_or(0);
+    (2020..=2039).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day)
+}
+
+fn dots_between_digits_to_hyphens(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'.'
+            && i > 0
+            && i + 1 < bytes.len()
+            && bytes[i - 1].is_ascii_digit()
+            && bytes[i + 1].is_ascii_digit()
+        {
+            out.push('-');
+        } else {
+            out.push(b as char);
+        }
+    }
+    out
+}
+
+fn strip_vendor_prefixes_for_tier(s: &str) -> &str {
+    let mut cur = s;
+    for prefix in [
+        "us.anthropic.",
+        "eu.anthropic.",
+        "global.anthropic.",
+        "anthropic.",
+    ] {
+        if let Some(rest) = cur.strip_prefix(prefix) {
+            cur = rest;
+        }
+    }
+    if let Some((_, tail)) = cur.rsplit_once('/') {
+        cur = tail;
+    }
+    cur
+}
+
+fn infer_claude_tier(s: &str) -> Option<Tier> {
+    if s.contains("opus") {
+        Some(Tier::Flagship)
+    } else if s.contains("sonnet") {
+        Some(Tier::Balanced)
+    } else if s.contains("haiku") {
+        Some(Tier::Fast)
+    } else {
+        None
+    }
+}
+
+fn infer_openai_tier(s: &str) -> Option<Tier> {
+    if s.contains("nano") {
+        Some(Tier::Aux)
+    } else if s.contains("mini") {
+        Some(Tier::Fast)
+    } else if s.starts_with("o1")
+        || s.starts_with("o3")
+        || s.starts_with("o4")
+        || s.contains("-pro")
+        || s.contains("-max")
+        || s.contains("-heavy")
+        || s.contains("astra")
+    {
+        Some(Tier::Flagship)
+    } else if s.contains("luna") {
+        Some(Tier::Fast)
+    } else if s.starts_with("gpt")
+        || s.contains("codex")
+        || s.contains("sol")
+        || s.contains("terra")
+    {
+        Some(Tier::Balanced)
+    } else {
+        None
+    }
+}
+
+fn infer_qwen_tier(s: &str) -> Option<Tier> {
+    if !s.contains("qwen") {
+        return None;
+    }
+    if s.contains("max") {
+        Some(Tier::Flagship)
+    } else if s.contains("flash") || s.contains("turbo") || s.contains("mini") {
+        Some(Tier::Fast)
+    } else if s.contains("plus") || s.contains("coder") {
+        Some(Tier::Balanced)
+    } else {
+        None
+    }
+}
+
+fn infer_deepseek_tier(s: &str) -> Option<Tier> {
+    if !s.contains("deepseek") {
+        return None;
+    }
+    if s.contains("reasoner") || s.contains("-r1") || s.contains("v4-pro") {
+        Some(Tier::Flagship)
+    } else if s.contains("flash") {
+        Some(Tier::Fast)
+    } else if s.contains("chat") || s.contains("v3") || s.contains("v4") {
+        Some(Tier::Balanced)
+    } else {
+        None
+    }
+}
+
+fn infer_gemini_tier(s: &str) -> Option<Tier> {
+    if !s.contains("gemini") {
+        return None;
+    }
+    if s.contains("flash-lite") || s.contains("carbon") {
+        Some(Tier::Aux)
+    } else if s.contains("flash") {
+        Some(Tier::Fast)
+    } else if s.contains("pro") || s.contains("neon") || s.contains("ultra") {
+        Some(Tier::Flagship)
+    } else if s.contains("hydrogen") {
+        Some(Tier::Balanced)
+    } else {
+        None
+    }
+}
+
+fn infer_tier_for_tool(tool: &str, canonical: &str) -> Option<Tier> {
+    let bare = strip_vendor_prefixes_for_tier(canonical);
+    if let Some(t) = Tier::parse(bare) {
+        return Some(t);
+    }
+
+    match tool.trim().to_ascii_lowercase().as_str() {
+        "claude-code" | "claude" => infer_claude_tier(bare),
+        "codex" => infer_openai_tier(bare),
+        "agy" => infer_gemini_tier(bare)
+            .or_else(|| infer_claude_tier(bare))
+            .or_else(|| infer_openai_tier(bare))
+            .or_else(|| infer_deepseek_tier(bare))
+            .or_else(|| infer_qwen_tier(bare)),
+        _ => infer_claude_tier(bare)
+            .or_else(|| infer_openai_tier(bare))
+            .or_else(|| infer_qwen_tier(bare))
+            .or_else(|| infer_deepseek_tier(bare))
+            .or_else(|| infer_gemini_tier(bare)),
+    }
+}
+
+/// Pure 5-step model normalization pipeline:
+/// 1. trim + ASCII lowercase
+/// 2. extract & strip trailing `[1m]` / `[200k]` / `[1.5m]` -> `min_context` (preserve `[beta]`)
+/// 3. loop-strip trailing `-latest`, `@YYYYMMDD`, `-YYYYMMDD` (2020–2039)
+/// 4. convert `.` between digits to `-` (`5.5` -> `5-5`), preserving vendor prefixes
+/// 5. infer `Tier` scoped by `tool`
+pub fn normalize_model(tool: &str, raw_model: &str) -> NormalizedModel {
+    let trimmed = raw_model.trim();
+    let mut s = trimmed.to_ascii_lowercase();
+    let mut min_context = None;
+
+    if s.ends_with(']') {
+        if let Some(open_idx) = s.rfind('[') {
+            let tag = &s[open_idx + 1..s.len() - 1];
+            if let Some(ctx) = parse_context_tag(tag) {
+                min_context = Some(ctx);
+                s = s[..open_idx].trim_end().to_string();
+            }
+        }
+    }
+
+    loop {
+        if let Some(rest) = s.strip_suffix("-latest") {
+            s = rest.to_string();
+            continue;
+        }
+        if s.len() > 9 {
+            let split_at = s.len() - 9;
+            let sep = s.as_bytes()[split_at];
+            let date_part = &s[split_at + 1..];
+            if (sep == b'-' || sep == b'@') && is_valid_yyyymmdd(date_part) {
+                s = s[..split_at].to_string();
+                continue;
+            }
+        }
+        break;
+    }
+
+    let canonical = dots_between_digits_to_hyphens(&s);
+    let inferred_tier = infer_tier_for_tool(tool, &canonical);
+
+    NormalizedModel {
+        raw: trimmed.to_string(),
+        canonical,
+        min_context,
+        inferred_tier,
+    }
+}
+
+/// Classify a legacy `model_mappings.client_model` entry for v2 migration.
+pub fn classify_for_migration(tool: &str, client_model: &str) -> MigrationPlacement {
+    let norm = normalize_model(tool, client_model);
+    if norm.min_context.is_some() {
+        return MigrationPlacement::KeepAsOverride;
+    }
+    match norm.inferred_tier {
+        Some(tier) => MigrationPlacement::MigrateToTier(tier),
+        None => MigrationPlacement::KeepAsOverride,
+    }
+}
 
 /// Strip known non-semantic client suffixes (e.g. `[1m]`) and normalize casing/whitespace
 /// for model mapping lookup.
@@ -65,6 +378,83 @@ pub fn resolve_client_mappings(db: &Database, client_model: &str) -> Option<Prov
 mod tests {
     use super::*;
     use crate::store::db::Database;
+
+    #[test]
+    fn normalize_model_handles_context_dates_dots_and_prefixes() {
+        let n1 = normalize_model("claude-code", "  CLAUDE-SONNET-5.5[1m]  ");
+        assert_eq!(n1.canonical, "claude-sonnet-5-5");
+        assert_eq!(n1.min_context, Some(1_000_000));
+        assert_eq!(n1.inferred_tier, Some(Tier::Balanced));
+
+        let n2 = normalize_model("claude-code", "claude-haiku-4-5-20251001");
+        assert_eq!(n2.canonical, "claude-haiku-4-5");
+        assert_eq!(n2.inferred_tier, Some(Tier::Fast));
+
+        let n3 = normalize_model("claude-code", "us.anthropic.claude-opus-5.5-latest");
+        assert_eq!(n3.canonical, "us.anthropic.claude-opus-5-5");
+        assert_eq!(n3.inferred_tier, Some(Tier::Flagship));
+
+        // Non-length bracket tag and non-date 8-digit/32b suffixes preserved
+        let n4 = normalize_model("*", "qwen3-32b[beta]");
+        assert_eq!(n4.canonical, "qwen3-32b[beta]");
+        assert_eq!(n4.min_context, None);
+
+        let n5 = normalize_model("*", "custom-12345678");
+        assert_eq!(n5.canonical, "custom-12345678");
+    }
+
+    #[test]
+    fn infer_tier_is_scoped_by_tool() {
+        // claude-code does not recognize gpt/qwen
+        assert_eq!(
+            normalize_model("claude-code", "gpt-6.2-sol").inferred_tier,
+            None
+        );
+        assert_eq!(
+            normalize_model("claude-code", "qwen3.8-max").inferred_tier,
+            None
+        );
+
+        // codex does not recognize sonnet
+        assert_eq!(
+            normalize_model("codex", "claude-sonnet-5-5").inferred_tier,
+            None
+        );
+        assert_eq!(
+            normalize_model("codex", "gpt-6.2-astra").inferred_tier,
+            Some(Tier::Flagship)
+        );
+        assert_eq!(
+            normalize_model("codex", "gpt-5-mini").inferred_tier,
+            Some(Tier::Fast)
+        );
+
+        // multi-vendor tool recognizes all
+        assert_eq!(
+            normalize_model("open-code", "qwen3.8-max").inferred_tier,
+            Some(Tier::Flagship)
+        );
+        assert_eq!(
+            normalize_model("open-code", "deepseek-v4.1-flash").inferred_tier,
+            Some(Tier::Fast)
+        );
+    }
+
+    #[test]
+    fn classify_for_migration_keeps_1m_and_unknown_as_override() {
+        assert_eq!(
+            classify_for_migration("*", "claude-sonnet-5-5[1m]"),
+            MigrationPlacement::KeepAsOverride
+        );
+        assert_eq!(
+            classify_for_migration("*", "my-private-model"),
+            MigrationPlacement::KeepAsOverride
+        );
+        assert_eq!(
+            classify_for_migration("*", "claude-opus-4"),
+            MigrationPlacement::MigrateToTier(Tier::Flagship)
+        );
+    }
 
     #[test]
     fn normalize_client_model_strips_1m_and_normalizes_case() {

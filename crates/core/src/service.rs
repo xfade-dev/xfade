@@ -690,6 +690,156 @@ impl Core {
         &self.db
     }
 
+    pub fn db_arc(&self) -> Arc<Database> {
+        Arc::new(self.db.clone())
+    }
+
+    fn tool_provider_order(&self, tool: &str) -> Result<Vec<String>> {
+        let mut order = Vec::new();
+        if let Ok(Some(tr)) = self.db.get_tool_routes(tool) {
+            order.extend(tr.0);
+        } else if let Ok(Some(pr)) = self.db.get_routes() {
+            order.extend(pr.0);
+        }
+        for p in self.list(None)? {
+            if (tool == "*" || p.tool.as_str() == tool) && !order.contains(&p.id) {
+                order.push(p.id);
+            }
+        }
+        Ok(order)
+    }
+
+    fn providers_for_tool(&self, tool: &str) -> Result<Vec<Provider>> {
+        let parsed = ToolKind::ALL.into_iter().find(|k| k.as_str() == tool);
+        self.list(parsed)
+    }
+
+    pub fn get_routing_matrix(&self, tool: &str) -> Result<crate::router::plan::RoutingMatrixView> {
+        let order = self.tool_provider_order(tool)?;
+        crate::router::plan::build_routing_matrix_view(
+            &self.db_arc(),
+            tool,
+            order,
+            &std::collections::HashSet::new(),
+        )
+    }
+
+    pub fn explain_route(
+        &self,
+        tool: &str,
+        raw_model: &str,
+    ) -> Result<crate::router::resolver::ResolvedRoute> {
+        use crate::router::resolver::{DbRouteResolver, RouteRequestContext, RouteResolver};
+        let order = self.tool_provider_order(tool)?;
+        let resolver = DbRouteResolver::new(self.db_arc(), order, std::collections::HashSet::new());
+        resolver.resolve(&RouteRequestContext {
+            tool: tool.to_string(),
+            raw_model: raw_model.to_string(),
+            session_key: None,
+            is_turn_boundary: true,
+        })
+    }
+
+    pub fn build_preset_plan(
+        &self,
+        preset_id: &str,
+        tool: &str,
+        scope: crate::router::plan::ApplyScope,
+        target_provider: Option<&str>,
+    ) -> Result<crate::router::plan::RoutePlan> {
+        let providers = self.providers_for_tool(tool)?;
+        crate::router::plan::build_preset_plan(
+            &self.db,
+            &providers,
+            preset_id,
+            tool,
+            scope,
+            target_provider,
+        )
+    }
+
+    pub fn suggest_route_plan(
+        &self,
+        tool: &str,
+        strategy: crate::router::plan::SuggestStrategy,
+    ) -> Result<crate::router::plan::RoutePlan> {
+        let providers = self.providers_for_tool(tool)?;
+        crate::router::plan::suggest_route_plan(&self.db, &providers, tool, strategy)
+    }
+
+    pub fn preview_route_plan(
+        &self,
+        plan: &crate::router::plan::RoutePlan,
+        opts: &crate::router::plan::ApplyOptions,
+    ) -> Result<crate::router::plan::PlanPreview> {
+        let providers = self.providers_for_tool(&plan.tool)?;
+        crate::router::plan::preview_route_plan(
+            &self.db,
+            &providers,
+            &std::collections::HashSet::new(),
+            plan,
+            opts,
+        )
+    }
+
+    pub fn commit_route_plan(
+        &self,
+        plan: &crate::router::plan::RoutePlan,
+        opts: &crate::router::plan::ApplyOptions,
+    ) -> Result<crate::router::plan::CommitReceipt> {
+        let providers = self.providers_for_tool(&plan.tool)?;
+        crate::router::plan::commit_route_plan(
+            &self.db,
+            &providers,
+            &std::collections::HashSet::new(),
+            plan,
+            opts,
+        )
+    }
+
+    pub fn undo_route_change(
+        &self,
+        tool: &str,
+        snapshot_id: Option<&str>,
+    ) -> Result<crate::router::plan::CommitReceipt> {
+        let providers = self.providers_for_tool(tool)?;
+        crate::router::plan::undo_route_change(
+            &self.db,
+            &providers,
+            &std::collections::HashSet::new(),
+            tool,
+            snapshot_id,
+        )
+    }
+
+    pub async fn refresh_provider_catalog(&self, provider_id: Option<&str>) -> Result<usize> {
+        let all = self.list(None)?;
+        let targets: Vec<Provider> = match provider_id {
+            Some(pid) => all.into_iter().filter(|p| p.id == pid).collect(),
+            None => all,
+        };
+        let mut total_models = 0usize;
+        let mut seen_ids = std::collections::HashSet::new();
+        for p in targets {
+            if !seen_ids.insert(p.id.clone()) {
+                continue;
+            }
+            if let Ok((base_url, proto, key)) = self.resolve_probe_params(&p) {
+                if let Ok(models) = probe_models_http(
+                    &base_url,
+                    proto,
+                    key.as_deref(),
+                    std::time::Duration::from_secs(5),
+                )
+                .await
+                {
+                    total_models += self.db.upsert_provider_catalog_batch(&p.id, &models)?;
+                }
+            }
+        }
+        Ok(total_models)
+    }
+
     pub fn secrets(&self) -> &dyn SecretStore {
         &*self.secrets
     }

@@ -9,6 +9,7 @@ pub mod launch;
 pub mod model_alias;
 pub mod model_map_templates;
 pub mod models;
+pub mod paths;
 pub mod presets;
 pub mod proxy;
 pub mod router;

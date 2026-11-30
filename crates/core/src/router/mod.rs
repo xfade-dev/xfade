@@ -7,6 +7,8 @@
 
 pub mod classifier;
 pub mod decision;
+pub mod plan;
+pub mod resolver;
 
 pub use classifier::{ClassifyCtx, Intent, IntentClassifier, KeywordClassifier};
 pub use decision::{DefaultRouter, HealthSignal, RouteEntry, RoutePlan, Router, SmartRouter, Tier};

@@ -2,6 +2,15 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Tier Routing v2 Foundation (Phase 1)
+- **feat(core,paths)**: Add `AppPaths` (`crates/core/src/paths.rs`) with explicit constructor → `XFADE_CONFIG_DIR`/`XFADE_DATA_DIR` → platform default resolution.
+- **feat(core,db)**: Add SQLite `tier_routing_v2` schema (`tier_routes`, `model_overrides`, `provider_catalog`, `route_snapshots`, `schema_migrations`, and `request_logs` match-status columns) with lossless, idempotent migration from `model_mappings` and `model_map_profiles`.
+- **feat(core,router)**: Upgrade `model_alias.rs` with 5-step `normalize_model` pipeline and tool-scoped tier inference; add `DbRouteResolver` (`router/resolver.rs`) with `ContextHold` session stickiness and `RedundantOverride` detection; wire v2 resolution into `proxy/forward.rs`.
+- **feat(core,plan)**: Add declarative `RoutePlan` pipeline (`router/plan.rs`) with `PlanValidator`, `PlanSimulator` (7d offline replay), `ScopedReplace` + `manual` cell protection, pre-apply `undo` snapshots, L1 `suggest_route_plan`, and 8 unified facade methods on `Core`.
+- **feat(cli,route)**: Add `xfade route list|explain|apply|suggest|undo` and `xfade catalog refresh` commands.
+
 ## v0.15.3 — 2026-11-30
 
 ### Phase 0: Template Isolation, Family-Only Claude Template & Hyphenated IDs

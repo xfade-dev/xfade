@@ -1006,6 +1006,7 @@ fn stats_and_sessions_display_cost_estimation() {
         error: None,
         session_id: Some("s-test-cost-1".into()),
         cost_usd_micros: 39_600,
+        ..Default::default()
     })
     .unwrap();
 

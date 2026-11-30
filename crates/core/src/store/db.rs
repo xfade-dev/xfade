@@ -1,6 +1,6 @@
 use crate::error::{CoreError, Result};
 use crate::models::{ModelMapProfile, Provider, ToolKind};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
@@ -28,6 +28,12 @@ pub struct RequestLog {
     pub session_id: Option<String>,
     /// Estimated cost in USD micro-dollars ($1.00 = 1,000,000 micros).
     pub cost_usd_micros: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route_match_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched_tier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub match_layer: Option<String>,
 }
 
 /// A session row — the aggregated, eviction-isolated counterpart of
@@ -68,6 +74,59 @@ pub struct AuditLog {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub failover_path: Option<String>,
+}
+
+/// Row in `tier_routes`: `(tool, tier, provider_id)` -> `upstream_model`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct TierRouteRow {
+    pub tool: String,
+    pub tier: crate::model_alias::Tier,
+    pub provider_id: String,
+    pub upstream_model: String,
+    pub priority: Option<i32>,
+    pub weight: Option<u32>,
+    pub source: crate::model_alias::RouteSource,
+    pub updated_at: i64,
+}
+
+/// Row in `model_overrides`: `(tool, client_model, provider_id)` -> `upstream_model`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ModelOverrideRow {
+    pub tool: String,
+    pub client_model: String,
+    pub provider_id: String,
+    pub upstream_model: String,
+    pub priority: Option<i32>,
+    pub source: crate::model_alias::RouteSource,
+    pub updated_at: i64,
+}
+
+/// Row in `provider_catalog`: persisted `/v1/models` probe entry.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ProviderCatalogRow {
+    pub provider_id: String,
+    pub model_id: String,
+    pub context_window: Option<u32>,
+    pub capabilities: Option<String>,
+    pub fetched_at: i64,
+}
+
+/// Row in `route_snapshots`: preset, undo, or migration backup snapshot.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct RouteSnapshotRow {
+    pub id: String,
+    pub kind: String,
+    pub tool: String,
+    pub name: String,
+    pub plan_json: String,
+    pub created_at: i64,
+}
+
+/// Aggregated unmatched model summary from recent `request_logs`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct UnmatchedModelSummary {
+    pub model: String,
+    pub count: u64,
 }
 
 /// A model/route switch recorded on the session timeline. `session_id` is
@@ -472,6 +531,18 @@ impl Database {
                 [],
             )?;
         }
+        if !log_cols.contains("route_match_status") {
+            conn.execute(
+                "ALTER TABLE request_logs ADD COLUMN route_match_status TEXT DEFAULT 'matched'",
+                [],
+            )?;
+        }
+        if !log_cols.contains("matched_tier") {
+            conn.execute("ALTER TABLE request_logs ADD COLUMN matched_tier TEXT", [])?;
+        }
+        if !log_cols.contains("match_layer") {
+            conn.execute("ALTER TABLE request_logs ADD COLUMN match_layer TEXT", [])?;
+        }
         let session_cols: std::collections::HashSet<String> = {
             let mut stmt = conn.prepare("PRAGMA table_info(sessions)")?;
             let mut rows = stmt.query([])?;
@@ -569,6 +640,218 @@ impl Database {
                 CREATE INDEX IF NOT EXISTS idx_model_pricing_source ON model_pricing(source);",
             )?;
         }
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS tier_routes (
+                tool           TEXT NOT NULL,
+                tier           TEXT NOT NULL,
+                provider_id    TEXT NOT NULL,
+                upstream_model TEXT NOT NULL,
+                priority       INTEGER,
+                weight         INTEGER,
+                source         TEXT NOT NULL,
+                updated_at     INTEGER NOT NULL,
+                PRIMARY KEY (tool, tier, provider_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_tier_routes_tool_tier
+                ON tier_routes (tool, tier);
+
+            CREATE TABLE IF NOT EXISTS model_overrides (
+                tool           TEXT NOT NULL,
+                client_model   TEXT NOT NULL,
+                provider_id    TEXT NOT NULL,
+                upstream_model TEXT NOT NULL,
+                priority       INTEGER,
+                source         TEXT NOT NULL DEFAULT 'manual',
+                updated_at     INTEGER NOT NULL,
+                PRIMARY KEY (tool, client_model, provider_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_model_overrides_tool_model
+                ON model_overrides (tool, client_model);
+
+            CREATE TABLE IF NOT EXISTS provider_catalog (
+                provider_id    TEXT NOT NULL,
+                model_id       TEXT NOT NULL,
+                context_window INTEGER,
+                capabilities   TEXT,
+                fetched_at     INTEGER NOT NULL,
+                PRIMARY KEY (provider_id, model_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_provider_catalog_provider
+                ON provider_catalog (provider_id, fetched_at);
+
+            CREATE TABLE IF NOT EXISTS route_snapshots (
+                id         TEXT PRIMARY KEY,
+                kind       TEXT NOT NULL,
+                tool       TEXT NOT NULL,
+                name       TEXT NOT NULL,
+                plan_json  TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_route_snapshots_tool_kind
+                ON route_snapshots (tool, kind, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                version    INTEGER PRIMARY KEY,
+                applied_at TEXT NOT NULL
+            );",
+        )?;
+        drop(conn);
+        self.migrate_tier_routing_v2()?;
+        Ok(())
+    }
+
+    fn migrate_tier_routing_v2(&self) -> Result<()> {
+        let mut conn = self.conn();
+        let already: bool = conn
+            .query_row(
+                "SELECT 1 FROM schema_migrations WHERE version = 2",
+                [],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if already {
+            return Ok(());
+        }
+
+        let now_secs = OffsetDateTime::now_utc().unix_timestamp();
+        let now_rfc3339 = OffsetDateTime::now_utc()
+            .format(&Rfc3339)
+            .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string());
+
+        let legacy_mappings: Vec<(String, String, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT client_model, provider_id, upstream_model
+                 FROM model_mappings
+                 ORDER BY client_model, provider_id",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push((row.get(0)?, row.get(1)?, row.get(2)?));
+            }
+            out
+        };
+
+        let legacy_profiles: Vec<(String, String, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT name, description, mappings_json
+                 FROM model_map_profiles
+                 ORDER BY name",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push((row.get(0)?, row.get(1)?, row.get(2)?));
+            }
+            out
+        };
+
+        let tx = conn.transaction()?;
+
+        let backup_json = serde_json::json!({
+            "legacy_mappings": legacy_mappings,
+            "legacy_profiles_count": legacy_profiles.len(),
+        })
+        .to_string();
+        tx.execute(
+            "INSERT OR IGNORE INTO route_snapshots (id, kind, tool, name, plan_json, created_at)
+             VALUES ('pre-migrate-v2', 'migration_backup', '*', 'pre-migrate-v2', ?1, ?2)",
+            params![backup_json, now_secs],
+        )?;
+
+        let mut chosen_tier_cells: std::collections::BTreeMap<(String, String), (bool, String)> =
+            std::collections::BTreeMap::new();
+        let mut override_rows: Vec<(String, String, String)> = Vec::new();
+
+        for (client_model, provider_id, upstream_model) in &legacy_mappings {
+            let is_general = matches!(
+                client_model.trim().to_ascii_lowercase().as_str(),
+                "opus" | "sonnet" | "haiku" | "flagship" | "balanced" | "fast" | "aux"
+            );
+            match crate::model_alias::classify_for_migration("*", client_model) {
+                crate::model_alias::MigrationPlacement::MigrateToTier(tier) => {
+                    let key = (tier.as_str().to_string(), provider_id.clone());
+                    if let Some((existing_general, existing_upstream)) = chosen_tier_cells.get(&key)
+                    {
+                        if is_general && !*existing_general {
+                            chosen_tier_cells.insert(key, (true, upstream_model.clone()));
+                        } else if existing_upstream != upstream_model {
+                            override_rows.push((
+                                client_model.clone(),
+                                provider_id.clone(),
+                                upstream_model.clone(),
+                            ));
+                        }
+                    } else {
+                        chosen_tier_cells.insert(key, (is_general, upstream_model.clone()));
+                    }
+                }
+                crate::model_alias::MigrationPlacement::KeepAsOverride => {
+                    override_rows.push((
+                        client_model.clone(),
+                        provider_id.clone(),
+                        upstream_model.clone(),
+                    ));
+                }
+            }
+        }
+
+        // Preserve any specific alias that was displaced by a general alias with a different target.
+        for (client_model, provider_id, upstream_model) in &legacy_mappings {
+            if let crate::model_alias::MigrationPlacement::MigrateToTier(tier) =
+                crate::model_alias::classify_for_migration("*", client_model)
+            {
+                let key = (tier.as_str().to_string(), provider_id.clone());
+                if let Some((_, chosen_upstream)) = chosen_tier_cells.get(&key) {
+                    if chosen_upstream != upstream_model {
+                        override_rows.push((
+                            client_model.clone(),
+                            provider_id.clone(),
+                            upstream_model.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+
+        for ((tier_str, provider_id), (_, upstream_model)) in &chosen_tier_cells {
+            tx.execute(
+                "INSERT OR IGNORE INTO tier_routes
+                 (tool, tier, provider_id, upstream_model, priority, weight, source, updated_at)
+                 VALUES ('*', ?1, ?2, ?3, NULL, NULL, 'manual', ?4)",
+                params![tier_str, provider_id, upstream_model, now_secs],
+            )?;
+        }
+
+        for (client_model, provider_id, upstream_model) in override_rows {
+            tx.execute(
+                "INSERT OR IGNORE INTO model_overrides
+                 (tool, client_model, provider_id, upstream_model, priority, source, updated_at)
+                 VALUES ('*', ?1, ?2, ?3, NULL, 'manual', ?4)",
+                params![client_model, provider_id, upstream_model, now_secs],
+            )?;
+        }
+
+        for (name, description, mappings_json) in legacy_profiles {
+            let snap_id = format!("preset:profile:{name}");
+            let plan_payload = serde_json::json!({
+                "description": description,
+                "mappings_json": mappings_json,
+            })
+            .to_string();
+            tx.execute(
+                "INSERT OR IGNORE INTO route_snapshots (id, kind, tool, name, plan_json, created_at)
+                 VALUES (?1, 'preset', '*', ?2, ?3, ?4)",
+                params![snap_id, name, plan_payload, now_secs],
+            )?;
+        }
+
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
+            params![now_rfc3339],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1361,6 +1644,407 @@ impl Database {
         Ok(affected > 0)
     }
 
+    /// List `tier_routes` rows, optionally filtered to a single `tool` (or `'*'`).
+    pub fn list_tier_routes(&self, tool: Option<&str>) -> Result<Vec<TierRouteRow>> {
+        let conn = self.conn();
+        let (sql, param): (&str, Option<String>) = match tool {
+            Some(t) => (
+                "SELECT tool, tier, provider_id, upstream_model, priority, weight, source, updated_at
+                 FROM tier_routes WHERE tool = ?1
+                 ORDER BY tier, COALESCE(priority, 2147483647), provider_id",
+                Some(t.trim().to_string()),
+            ),
+            None => (
+                "SELECT tool, tier, provider_id, upstream_model, priority, weight, source, updated_at
+                 FROM tier_routes
+                 ORDER BY tool, tier, COALESCE(priority, 2147483647), provider_id",
+                None,
+            ),
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let mut rows = match param {
+            Some(p) => stmt.query(params![p])?,
+            None => stmt.query([])?,
+        };
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let tier_str: String = row.get(1)?;
+            let Some(tier) = crate::model_alias::Tier::parse(&tier_str) else {
+                continue;
+            };
+            let source_str: String = row.get(6)?;
+            out.push(TierRouteRow {
+                tool: row.get(0)?,
+                tier,
+                provider_id: row.get(2)?,
+                upstream_model: row.get(3)?,
+                priority: row.get::<_, Option<i64>>(4)?.map(|v| v as i32),
+                weight: row.get::<_, Option<i64>>(5)?.map(|v| v as u32),
+                source: crate::model_alias::RouteSource::parse(&source_str),
+                updated_at: row.get(7)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Upsert a single cell in `tier_routes`.
+    pub fn upsert_tier_route(
+        &self,
+        tool: &str,
+        tier: crate::model_alias::Tier,
+        provider_id: &str,
+        upstream_model: &str,
+        priority: Option<i32>,
+        weight: Option<u32>,
+        source: crate::model_alias::RouteSource,
+    ) -> Result<()> {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        self.conn().execute(
+            "INSERT INTO tier_routes (tool, tier, provider_id, upstream_model, priority, weight, source, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(tool, tier, provider_id) DO UPDATE SET
+                upstream_model = excluded.upstream_model,
+                priority = excluded.priority,
+                weight = excluded.weight,
+                source = excluded.source,
+                updated_at = excluded.updated_at",
+            params![
+                tool.trim(),
+                tier.as_str(),
+                provider_id.trim(),
+                upstream_model.trim(),
+                priority.map(|p| p as i64),
+                weight.map(|w| w as i64),
+                source.as_str(),
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Delete a single cell from `tier_routes`.
+    pub fn delete_tier_route(
+        &self,
+        tool: &str,
+        tier: crate::model_alias::Tier,
+        provider_id: &str,
+    ) -> Result<bool> {
+        let affected = self.conn().execute(
+            "DELETE FROM tier_routes WHERE tool = ?1 AND tier = ?2 AND provider_id = ?3",
+            params![tool.trim(), tier.as_str(), provider_id.trim()],
+        )?;
+        Ok(affected > 0)
+    }
+
+    /// List `model_overrides` rows, optionally filtered to a single `tool`.
+    pub fn list_model_overrides(&self, tool: Option<&str>) -> Result<Vec<ModelOverrideRow>> {
+        let conn = self.conn();
+        let (sql, param): (&str, Option<String>) = match tool {
+            Some(t) => (
+                "SELECT tool, client_model, provider_id, upstream_model, priority, source, updated_at
+                 FROM model_overrides WHERE tool = ?1
+                 ORDER BY client_model, COALESCE(priority, 2147483647), provider_id",
+                Some(t.trim().to_string()),
+            ),
+            None => (
+                "SELECT tool, client_model, provider_id, upstream_model, priority, source, updated_at
+                 FROM model_overrides
+                 ORDER BY tool, client_model, COALESCE(priority, 2147483647), provider_id",
+                None,
+            ),
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let mut rows = match param {
+            Some(p) => stmt.query(params![p])?,
+            None => stmt.query([])?,
+        };
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let source_str: String = row.get(5)?;
+            out.push(ModelOverrideRow {
+                tool: row.get(0)?,
+                client_model: row.get(1)?,
+                provider_id: row.get(2)?,
+                upstream_model: row.get(3)?,
+                priority: row.get::<_, Option<i64>>(4)?.map(|v| v as i32),
+                source: crate::model_alias::RouteSource::parse(&source_str),
+                updated_at: row.get(6)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Retrieve overrides for `(tool, client_model)`.
+    pub fn get_overrides_for_model(
+        &self,
+        tool: &str,
+        client_model: &str,
+    ) -> Result<Vec<ModelOverrideRow>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT tool, client_model, provider_id, upstream_model, priority, source, updated_at
+             FROM model_overrides
+             WHERE tool = ?1 AND client_model = ?2
+             ORDER BY COALESCE(priority, 2147483647), provider_id",
+        )?;
+        let mut rows = stmt.query(params![tool.trim(), client_model.trim()])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let source_str: String = row.get(5)?;
+            out.push(ModelOverrideRow {
+                tool: row.get(0)?,
+                client_model: row.get(1)?,
+                provider_id: row.get(2)?,
+                upstream_model: row.get(3)?,
+                priority: row.get::<_, Option<i64>>(4)?.map(|v| v as i32),
+                source: crate::model_alias::RouteSource::parse(&source_str),
+                updated_at: row.get(6)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Upsert a single row in `model_overrides`.
+    pub fn upsert_model_override(
+        &self,
+        tool: &str,
+        client_model: &str,
+        provider_id: &str,
+        upstream_model: &str,
+        priority: Option<i32>,
+        source: crate::model_alias::RouteSource,
+    ) -> Result<()> {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        self.conn().execute(
+            "INSERT INTO model_overrides (tool, client_model, provider_id, upstream_model, priority, source, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(tool, client_model, provider_id) DO UPDATE SET
+                upstream_model = excluded.upstream_model,
+                priority = excluded.priority,
+                source = excluded.source,
+                updated_at = excluded.updated_at",
+            params![
+                tool.trim(),
+                client_model.trim(),
+                provider_id.trim(),
+                upstream_model.trim(),
+                priority.map(|p| p as i64),
+                source.as_str(),
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Delete a row from `model_overrides`.
+    pub fn delete_model_override(
+        &self,
+        tool: &str,
+        client_model: &str,
+        provider_id: &str,
+    ) -> Result<bool> {
+        let affected = self.conn().execute(
+            "DELETE FROM model_overrides WHERE tool = ?1 AND client_model = ?2 AND provider_id = ?3",
+            params![tool.trim(), client_model.trim(), provider_id.trim()],
+        )?;
+        Ok(affected > 0)
+    }
+
+    /// Replace persisted `provider_catalog` rows for `provider_id`.
+    pub fn upsert_provider_catalog_batch(
+        &self,
+        provider_id: &str,
+        models: &[String],
+    ) -> Result<usize> {
+        let pid = provider_id.trim();
+        if pid.is_empty() {
+            return Ok(0);
+        }
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM provider_catalog WHERE provider_id = ?1",
+            params![pid],
+        )?;
+        let mut count = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO provider_catalog (provider_id, model_id, context_window, capabilities, fetched_at)
+                 VALUES (?1, ?2, NULL, NULL, ?3)",
+            )?;
+            for m in models {
+                let trimmed = m.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                stmt.execute(params![pid, trimmed, now])?;
+                count += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    /// List persisted `provider_catalog` entries, optionally filtered by `provider_id`.
+    pub fn list_provider_catalog(
+        &self,
+        provider_id: Option<&str>,
+    ) -> Result<Vec<ProviderCatalogRow>> {
+        let conn = self.conn();
+        let (sql, param): (&str, Option<String>) = match provider_id {
+            Some(p) => (
+                "SELECT provider_id, model_id, context_window, capabilities, fetched_at
+                 FROM provider_catalog WHERE provider_id = ?1 ORDER BY model_id",
+                Some(p.trim().to_string()),
+            ),
+            None => (
+                "SELECT provider_id, model_id, context_window, capabilities, fetched_at
+                 FROM provider_catalog ORDER BY provider_id, model_id",
+                None,
+            ),
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let mut rows = match param {
+            Some(p) => stmt.query(params![p])?,
+            None => stmt.query([])?,
+        };
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(ProviderCatalogRow {
+                provider_id: row.get(0)?,
+                model_id: row.get(1)?,
+                context_window: row.get::<_, Option<i64>>(2)?.map(|v| v as u32),
+                capabilities: row.get(3)?,
+                fetched_at: row.get(4)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Return the most recent `fetched_at` unix timestamp in `provider_catalog`.
+    pub fn latest_catalog_fetched_at(&self) -> Result<Option<i64>> {
+        let ts: Option<i64> =
+            self.conn()
+                .query_row("SELECT MAX(fetched_at) FROM provider_catalog", [], |r| {
+                    r.get(0)
+                })?;
+        Ok(ts)
+    }
+
+    /// Save a `route_snapshots` entry (`preset`, `undo`, `migration_backup`).
+    pub fn save_route_snapshot(
+        &self,
+        id: &str,
+        kind: &str,
+        tool: &str,
+        name: &str,
+        plan_json: &str,
+    ) -> Result<()> {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        self.conn().execute(
+            "INSERT OR REPLACE INTO route_snapshots (id, kind, tool, name, plan_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                id.trim(),
+                kind.trim(),
+                tool.trim(),
+                name.trim(),
+                plan_json,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// List `route_snapshots` filtered by optional `tool` and `kind`, newest first.
+    pub fn list_route_snapshots(
+        &self,
+        tool: Option<&str>,
+        kind: Option<&str>,
+    ) -> Result<Vec<RouteSnapshotRow>> {
+        let conn = self.conn();
+        let mut sql = String::from(
+            "SELECT id, kind, tool, name, plan_json, created_at FROM route_snapshots WHERE 1=1",
+        );
+        let mut bind_vals: Vec<String> = Vec::new();
+        if let Some(t) = tool {
+            bind_vals.push(t.trim().to_string());
+            sql.push_str(&format!(" AND tool = ?{}", bind_vals.len()));
+        }
+        if let Some(k) = kind {
+            bind_vals.push(k.trim().to_string());
+            sql.push_str(&format!(" AND kind = ?{}", bind_vals.len()));
+        }
+        sql.push_str(" ORDER BY created_at DESC, id DESC");
+
+        let mut stmt = conn.prepare(&sql)?;
+        let params_refs: Vec<&dyn rusqlite::ToSql> = bind_vals
+            .iter()
+            .map(|s| s as &dyn rusqlite::ToSql)
+            .collect();
+        let mut rows = stmt.query(params_refs.as_slice())?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(RouteSnapshotRow {
+                id: row.get(0)?,
+                kind: row.get(1)?,
+                tool: row.get(2)?,
+                name: row.get(3)?,
+                plan_json: row.get(4)?,
+                created_at: row.get(5)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Fetch a single `route_snapshots` entry by `id`.
+    pub fn get_route_snapshot(&self, id: &str) -> Result<Option<RouteSnapshotRow>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, tool, name, plan_json, created_at FROM route_snapshots WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query(params![id.trim()])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(RouteSnapshotRow {
+                id: row.get(0)?,
+                kind: row.get(1)?,
+                tool: row.get(2)?,
+                name: row.get(3)?,
+                plan_json: row.get(4)?,
+                created_at: row.get(5)?,
+            })),
+            None => Ok(None),
+        }
+    }
+
+    /// List recently unmatched models from `request_logs` within the last `days`.
+    pub fn list_recent_unmatched_models(&self, days: u32) -> Result<Vec<UnmatchedModelSummary>> {
+        let cutoff = (OffsetDateTime::now_utc() - time::Duration::days(days as i64))
+            .format(&Rfc3339)
+            .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string());
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT model, COUNT(*) AS cnt
+             FROM request_logs
+             WHERE route_match_status = 'unmatched'
+               AND model IS NOT NULL
+               AND model != ''
+               AND ts >= ?1
+             GROUP BY model
+             ORDER BY cnt DESC, model ASC",
+        )?;
+        let mut rows = stmt.query(params![cutoff])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(UnmatchedModelSummary {
+                model: row.get(0)?,
+                count: row.get::<_, i64>(1)? as u64,
+            });
+        }
+        Ok(out)
+    }
+
     /// Cache a repo map (analyzer fingerprint + payload) keyed by root path.
     pub fn save_repo_map(&self, root_path: &str, fingerprint: &str, map_json: &str) -> Result<()> {
         let now =
@@ -1407,8 +2091,8 @@ impl Database {
     pub fn insert_request_log(&self, log: &RequestLog) -> Result<()> {
         let conn = self.conn();
         conn.execute(
-            "INSERT INTO request_logs (ts, endpoint, model, provider_id, tool, status, prompt_tokens, completion_tokens, cached_prompt_tokens, cache_write_tokens, duration_ms, error, session_id, cost_usd_micros)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            "INSERT INTO request_logs (ts, endpoint, model, provider_id, tool, status, prompt_tokens, completion_tokens, cached_prompt_tokens, cache_write_tokens, duration_ms, error, session_id, cost_usd_micros, route_match_status, matched_tier, match_layer)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 log.ts,
                 log.endpoint,
@@ -1424,6 +2108,9 @@ impl Database {
                 log.error,
                 log.session_id,
                 log.cost_usd_micros,
+                log.route_match_status.as_deref().unwrap_or("matched"),
+                log.matched_tier,
+                log.match_layer,
             ],
         )?;
         // Eviction: retain the most recent MAX_REQUEST_LOG_ROWS rows, deleting the oldest once exceeded.
@@ -1496,7 +2183,7 @@ impl Database {
     pub fn recent_request_logs(&self, limit: usize) -> Result<Vec<RequestLog>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT ts, endpoint, model, provider_id, tool, status, prompt_tokens, completion_tokens, cached_prompt_tokens, cache_write_tokens, duration_ms, error, session_id, cost_usd_micros
+            "SELECT ts, endpoint, model, provider_id, tool, status, prompt_tokens, completion_tokens, cached_prompt_tokens, cache_write_tokens, duration_ms, error, session_id, cost_usd_micros, route_match_status, matched_tier, match_layer
              FROM request_logs ORDER BY id DESC LIMIT ?1",
         )?;
         let mut rows = stmt.query(params![limit as i64])?;
@@ -1517,6 +2204,9 @@ impl Database {
                 error: row.get(11)?,
                 session_id: row.get(12)?,
                 cost_usd_micros: row.get(13)?,
+                route_match_status: row.get(14)?,
+                matched_tier: row.get(15)?,
+                match_layer: row.get(16)?,
             });
         }
         Ok(out)
@@ -3701,5 +4391,66 @@ mod tests {
             .unwrap();
         assert_eq!(stats[0].cached_prompt_tokens, 7719);
         assert_eq!(stats[0].cache_write_tokens, 500);
+    }
+
+    #[test]
+    fn test_tier_routing_v2_migration_is_lossless_and_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE model_mappings (
+                    client_model TEXT NOT NULL,
+                    provider_id TEXT NOT NULL,
+                    upstream_model TEXT NOT NULL,
+                    PRIMARY KEY (client_model, provider_id)
+                );
+                CREATE TABLE model_map_profiles (
+                    name TEXT PRIMARY KEY,
+                    description TEXT NOT NULL DEFAULT '',
+                    mappings_json TEXT NOT NULL,
+                    is_active INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO model_mappings VALUES ('sonnet', 'devops', 'claude-sonnet-5-5');
+                INSERT INTO model_mappings VALUES ('claude-sonnet-4', 'devops', 'claude-sonnet-4-legacy');
+                INSERT INTO model_mappings VALUES ('claude-sonnet-5-5[1m]', 'devops', 'claude-sonnet-5-5');
+                INSERT INTO model_mappings VALUES ('my-private-model', 'devops', 'upstream-priv');
+                INSERT INTO model_map_profiles VALUES ('daily', 'Daily', '{}', 1, '2026-11-29T00:00:00Z');",
+            )
+            .unwrap();
+        }
+
+        let db = Database::open(&db_path).unwrap();
+        let tiers = db.list_tier_routes(Some("*")).unwrap();
+        assert_eq!(tiers.len(), 1);
+        assert_eq!(tiers[0].tier, crate::model_alias::Tier::Balanced);
+        assert_eq!(tiers[0].upstream_model, "claude-sonnet-5-5");
+
+        let overrides = db.list_model_overrides(Some("*")).unwrap();
+        assert_eq!(overrides.len(), 3);
+        assert!(overrides
+            .iter()
+            .any(|o| o.client_model == "claude-sonnet-5-5[1m]"));
+        assert!(overrides
+            .iter()
+            .any(|o| o.client_model == "my-private-model"));
+        assert!(overrides
+            .iter()
+            .any(|o| o.client_model == "claude-sonnet-4"
+                && o.upstream_model == "claude-sonnet-4-legacy"));
+
+        assert!(db.get_route_snapshot("pre-migrate-v2").unwrap().is_some());
+        assert!(db
+            .get_route_snapshot("preset:profile:daily")
+            .unwrap()
+            .is_some());
+
+        // Re-opening must be idempotent (no duplicate rows or errors)
+        drop(db);
+        let db2 = Database::open(&db_path).unwrap();
+        assert_eq!(db2.list_tier_routes(Some("*")).unwrap().len(), 1);
+        assert_eq!(db2.list_model_overrides(Some("*")).unwrap().len(), 3);
     }
 }
