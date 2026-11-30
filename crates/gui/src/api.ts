@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AddProviderInput,
+  CatalogRefreshReport,
   CommitReceipt,
   ConfigDto,
   ConfigInput,
@@ -212,7 +213,7 @@ export const undoRouteChange = (tool: string, snapshotId?: string) =>
   invoke<CommitReceipt>("undo_route_change", { tool, snapshotId: snapshotId ?? null });
 
 export const refreshProviderCatalog = (providerId?: string) =>
-  invoke<number>("refresh_provider_catalog", { providerId: providerId ?? null });
+  invoke<CatalogRefreshReport>("refresh_provider_catalog", { providerId: providerId ?? null });
 
 export const listModelOverrides = (tool?: string) =>
   invoke<ModelOverrideRow[]>("list_model_overrides", { tool: tool ?? null });

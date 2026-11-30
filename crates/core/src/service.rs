@@ -52,6 +52,21 @@ pub struct Core {
     active_secrets: Option<SecretsBackend>,
 }
 
+/// Per-provider outcome from [`Core::refresh_provider_catalog`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ProviderCatalogStatus {
+    pub provider_id: String,
+    pub models_count: usize,
+    pub error: Option<String>,
+}
+
+/// Structured summary returned by [`Core::refresh_provider_catalog`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct CatalogRefreshReport {
+    pub total_models: usize,
+    pub providers: Vec<ProviderCatalogStatus>,
+}
+
 impl Core {
     /// Test/embedding entry: explicitly set `home` (tool config root) and
     /// `data_dir` (self data root).
@@ -727,10 +742,11 @@ impl Core {
     }
 
     pub fn get_routing_matrix(&self, tool: &str) -> Result<crate::router::plan::RoutingMatrixView> {
-        let order = self.tool_provider_order(tool)?;
+        let canon = Self::canonical_tool_str(tool);
+        let order = self.tool_provider_order(canon)?;
         crate::router::plan::build_routing_matrix_view(
             &self.db_arc(),
-            tool,
+            canon,
             order,
             &std::collections::HashSet::new(),
         )
@@ -742,10 +758,11 @@ impl Core {
         raw_model: &str,
     ) -> Result<crate::router::resolver::ResolvedRoute> {
         use crate::router::resolver::{DbRouteResolver, RouteRequestContext, RouteResolver};
-        let order = self.tool_provider_order(tool)?;
+        let canon = Self::canonical_tool_str(tool);
+        let order = self.tool_provider_order(canon)?;
         let resolver = DbRouteResolver::new(self.db_arc(), order, std::collections::HashSet::new());
         resolver.resolve(&RouteRequestContext {
-            tool: tool.to_string(),
+            tool: canon.to_string(),
             raw_model: raw_model.to_string(),
             session_key: None,
             is_turn_boundary: true,
@@ -759,12 +776,13 @@ impl Core {
         scope: crate::router::plan::ApplyScope,
         target_provider: Option<&str>,
     ) -> Result<crate::router::plan::RoutePlan> {
-        let providers = self.providers_for_tool(tool)?;
+        let canon = Self::canonical_tool_str(tool);
+        let providers = self.providers_for_tool(canon)?;
         crate::router::plan::build_preset_plan(
             &self.db,
             &providers,
             preset_id,
-            tool,
+            canon,
             scope,
             target_provider,
         )
@@ -775,8 +793,9 @@ impl Core {
         tool: &str,
         strategy: crate::router::plan::SuggestStrategy,
     ) -> Result<crate::router::plan::RoutePlan> {
-        let providers = self.providers_for_tool(tool)?;
-        crate::router::plan::suggest_route_plan(&self.db, &providers, tool, strategy)
+        let canon = Self::canonical_tool_str(tool);
+        let providers = self.providers_for_tool(canon)?;
+        crate::router::plan::suggest_route_plan(&self.db, &providers, canon, strategy)
     }
 
     pub fn preview_route_plan(
@@ -784,12 +803,14 @@ impl Core {
         plan: &crate::router::plan::RoutePlan,
         opts: &crate::router::plan::ApplyOptions,
     ) -> Result<crate::router::plan::PlanPreview> {
-        let providers = self.providers_for_tool(&plan.tool)?;
+        let mut normalized = plan.clone();
+        normalized.tool = Self::canonical_tool_str(&plan.tool).to_string();
+        let providers = self.providers_for_tool(&normalized.tool)?;
         crate::router::plan::preview_route_plan(
             &self.db,
             &providers,
             &std::collections::HashSet::new(),
-            plan,
+            &normalized,
             opts,
         )
     }
@@ -799,12 +820,14 @@ impl Core {
         plan: &crate::router::plan::RoutePlan,
         opts: &crate::router::plan::ApplyOptions,
     ) -> Result<crate::router::plan::CommitReceipt> {
-        let providers = self.providers_for_tool(&plan.tool)?;
+        let mut normalized = plan.clone();
+        normalized.tool = Self::canonical_tool_str(&plan.tool).to_string();
+        let providers = self.providers_for_tool(&normalized.tool)?;
         crate::router::plan::commit_route_plan(
             &self.db,
             &providers,
             &std::collections::HashSet::new(),
-            plan,
+            &normalized,
             opts,
         )
     }
@@ -814,42 +837,74 @@ impl Core {
         tool: &str,
         snapshot_id: Option<&str>,
     ) -> Result<crate::router::plan::CommitReceipt> {
-        let providers = self.providers_for_tool(tool)?;
+        let canon = Self::canonical_tool_str(tool);
+        let providers = self.providers_for_tool(canon)?;
         crate::router::plan::undo_route_change(
             &self.db,
             &providers,
             &std::collections::HashSet::new(),
-            tool,
+            canon,
             snapshot_id,
         )
     }
 
-    pub async fn refresh_provider_catalog(&self, provider_id: Option<&str>) -> Result<usize> {
+    pub async fn refresh_provider_catalog(
+        &self,
+        provider_id: Option<&str>,
+    ) -> Result<CatalogRefreshReport> {
         let all = self.list(None)?;
         let targets: Vec<Provider> = match provider_id {
             Some(pid) => all.into_iter().filter(|p| p.id == pid).collect(),
             None => all,
         };
         let mut total_models = 0usize;
+        let mut providers = Vec::new();
         let mut seen_ids = std::collections::HashSet::new();
         for p in targets {
             if !seen_ids.insert(p.id.clone()) {
                 continue;
             }
-            if let Ok((base_url, proto, key)) = self.resolve_probe_params(&p) {
-                if let Ok(models) = probe_models_http(
-                    &base_url,
-                    proto,
-                    key.as_deref(),
-                    std::time::Duration::from_secs(5),
-                )
-                .await
-                {
-                    total_models += self.db.upsert_provider_catalog_batch(&p.id, &models)?;
+            match self.resolve_probe_params(&p) {
+                Ok((base_url, proto, key)) => {
+                    match probe_models_http(
+                        &base_url,
+                        proto,
+                        key.as_deref(),
+                        std::time::Duration::from_secs(5),
+                    )
+                    .await
+                    {
+                        Ok(models) => {
+                            let count = self.db.upsert_provider_catalog_batch(&p.id, &models)?;
+                            total_models += count;
+                            providers.push(ProviderCatalogStatus {
+                                provider_id: p.id,
+                                models_count: count,
+                                error: None,
+                            });
+                        }
+                        Err(e) => {
+                            providers.push(ProviderCatalogStatus {
+                                provider_id: p.id,
+                                models_count: 0,
+                                error: Some(e.to_string()),
+                            });
+                        }
+                    }
+                }
+                Err(e) => {
+                    providers.push(ProviderCatalogStatus {
+                        provider_id: p.id,
+                        models_count: 0,
+                        error: Some(e.to_string()),
+                    });
                 }
             }
         }
-        Ok(total_models)
+        Ok(CatalogRefreshReport {
+            total_models,
+            providers,
+        })
     }
 
     pub fn secrets(&self) -> &dyn SecretStore {

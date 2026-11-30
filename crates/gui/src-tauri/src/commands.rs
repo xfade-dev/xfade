@@ -858,7 +858,7 @@ pub async fn undo_route_change(
 pub async fn refresh_provider_catalog(
     state: State<'_, AppState>,
     provider_id: Option<String>,
-) -> CmdResult<usize> {
+) -> CmdResult<xfade_core::CatalogRefreshReport> {
     state
         .core
         .refresh_provider_catalog(provider_id.as_deref())

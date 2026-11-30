@@ -340,27 +340,53 @@ pub fn build_preset_plan(
     };
 
     let mut cell_ops = Vec::new();
+    let mut override_ops = Vec::new();
     let mut rationale = Vec::new();
     let mut seen: HashSet<(Tier, String)> = HashSet::new();
+
+    let mut push_rules =
+        |pid: &str, resolved: Vec<crate::model_map_templates::ResolvedTemplateRule>| {
+            for r in resolved {
+                if r.upstream_model.trim().is_empty() {
+                    continue;
+                }
+                let tier = map_model_tier(r.tier);
+                if seen.insert((tier, pid.to_string())) {
+                    rationale.push(PlanRationale {
+                        target: format!("{}/{}", tier.as_str(), pid),
+                        reason: format!("preset '{}' ({:?})", tpl.id, r.match_source),
+                        confidence: 0.9,
+                    });
+                    cell_ops.push(RouteCellOp::Upsert {
+                        tier,
+                        provider_id: pid.to_string(),
+                        upstream_model: r.upstream_model,
+                        priority: None,
+                        weight: None,
+                    });
+                } else {
+                    rationale.push(PlanRationale {
+                        target: format!("{}/{}", r.client_alias, pid),
+                        reason: format!(
+                            "preset '{}' extra same-tier alias ({:?})",
+                            tpl.id, r.match_source
+                        ),
+                        confidence: 0.9,
+                    });
+                    override_ops.push(OverrideOp::Upsert {
+                        client_model: r.client_alias,
+                        provider_id: pid.to_string(),
+                        upstream_model: r.upstream_model,
+                        priority: None,
+                    });
+                }
+            }
+        };
 
     if target_providers.is_empty() && target_provider.is_some_and(|p| p != "*") {
         let pid = target_provider.unwrap();
         let resolved = resolve_template_with_provider(&tpl, None, pid, &[]);
-        for r in resolved {
-            if r.upstream_model.trim().is_empty() {
-                continue;
-            }
-            let tier = map_model_tier(r.tier);
-            if seen.insert((tier, pid.to_string())) {
-                cell_ops.push(RouteCellOp::Upsert {
-                    tier,
-                    provider_id: pid.to_string(),
-                    upstream_model: r.upstream_model,
-                    priority: None,
-                    weight: None,
-                });
-            }
-        }
+        push_rules(pid, resolved);
     } else {
         for p in target_providers {
             let catalog_models: Vec<String> = db
@@ -369,26 +395,7 @@ pub fn build_preset_plan(
                 .map(|r| r.model_id)
                 .collect();
             let resolved = resolve_template_with_provider(&tpl, Some(p), &p.id, &catalog_models);
-            for r in resolved {
-                if r.upstream_model.trim().is_empty() {
-                    continue;
-                }
-                let tier = map_model_tier(r.tier);
-                if seen.insert((tier, p.id.clone())) {
-                    rationale.push(PlanRationale {
-                        target: format!("{}/{}", tier.as_str(), p.id),
-                        reason: format!("preset '{}' ({:?})", tpl.id, r.match_source),
-                        confidence: 0.9,
-                    });
-                    cell_ops.push(RouteCellOp::Upsert {
-                        tier,
-                        provider_id: p.id.clone(),
-                        upstream_model: r.upstream_model,
-                        priority: None,
-                        weight: None,
-                    });
-                }
-            }
+            push_rules(&p.id, resolved);
         }
     }
 
@@ -398,7 +405,7 @@ pub fn build_preset_plan(
         scope,
         origin: PlanOrigin::Preset { preset_id: tpl.id },
         cell_ops,
-        override_ops: Vec::new(),
+        override_ops,
         rationale,
     })
 }
@@ -1117,5 +1124,36 @@ mod tests {
         );
         // Same (client_model, provider_id) override is deduplicated
         assert_eq!(view2.override_count, 1);
+    }
+
+    #[test]
+    fn build_preset_plan_preserves_extra_same_tier_aliases_as_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("p.db")).unwrap());
+        let providers = vec![Provider::new(
+            "openai",
+            crate::models::ToolKind::Codex,
+            Some("https://api.openai.com/v1".into()),
+        )];
+        let plan = build_preset_plan(
+            &db,
+            &providers,
+            "codex-standard",
+            "codex",
+            ApplyScope::PartialUpsert,
+            Some("openai"),
+        )
+        .unwrap();
+        // `codex-standard` has Flagship (`o3`), Balanced (`gpt-5.3-codex`), and two Fast rules
+        // (`gpt-5-mini`, `o4-mini`): the second Fast rule must be preserved in `override_ops`.
+        assert_eq!(plan.cell_ops.len(), 3);
+        assert!(plan.override_ops.iter().any(|op| matches!(
+            op,
+            OverrideOp::Upsert {
+                client_model,
+                provider_id,
+                ..
+            } if client_model == "o4-mini" && provider_id == "openai"
+        )));
     }
 }

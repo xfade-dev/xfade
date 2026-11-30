@@ -28,11 +28,11 @@ import {
 } from "../api";
 import Toast from "./Toast";
 
-const TOOLS = ["claude-code", "codex", "open-code", "agy", "*"];
+const TOOLS = ["claude", "codex", "opencode", "omp", "aider", "cline", "agy", "*"];
 const TIERS: ModelTier[] = ["flagship", "balanced", "fast", "aux"];
 
 function tierDisplayLabel(tool: string, tier: ModelTier): string {
-  if (tool === "claude-code") {
+  if (tool === "claude" || tool === "claude-code") {
     switch (tier) {
       case "flagship":
         return "Opus";
@@ -66,7 +66,7 @@ function formatCatalogAge(ts: number | null): string {
 }
 
 export default function ModelMapEditor() {
-  const [tool, setTool] = useState("claude-code");
+  const [tool, setTool] = useState("claude");
   const [matrix, setMatrix] = useState<RoutingMatrixView | null>(null);
   const [overrides, setOverrides] = useState<ModelOverrideRow[]>([]);
   const [legacyMappings, setLegacyMappings] = useState<ModelMappingDto[]>([]);
@@ -122,9 +122,20 @@ export default function ModelMapEditor() {
   const handleRefreshCatalog = async () => {
     setRefreshingCatalog(true);
     try {
-      const count = await refreshProviderCatalog();
+      const report = await refreshProviderCatalog();
       await load();
-      setToast({ message: `Refreshed ${count} catalog model(s)`, kind: "success" });
+      const failed = report.providers.filter((p) => p.error);
+      if (failed.length > 0) {
+        setToast({
+          message: `Refreshed ${report.total_models} catalog model(s); ${failed.length} provider(s) failed (${failed.map((p) => `${p.provider_id}: ${p.error}`).join("; ")})`,
+          kind: "error",
+        });
+      } else {
+        setToast({
+          message: `Refreshed ${report.total_models} catalog model(s)`,
+          kind: "success",
+        });
+      }
     } catch (e) {
       setToast({ message: String(e), kind: "error" });
     } finally {

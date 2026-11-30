@@ -303,7 +303,7 @@ pub fn builtin_templates() -> Vec<ModelMapTemplate> {
                 ),
                 rule(
                     "gemini-2.5-flash",
-                    ModelTier::Balanced,
+                    ModelTier::Fast,
                     &[
                         "gemini-4-hydrogen",
                         "gemini-4-carbon",
@@ -570,7 +570,28 @@ fn is_better_candidate(
     new_cand.len() < cur_cand.len()
 }
 
-fn match_preferred_in_catalog(patterns: &[String], catalog: &[String]) -> Option<String> {
+fn model_tier_to_alias_tier(tier: ModelTier) -> crate::model_alias::Tier {
+    match tier {
+        ModelTier::Flagship => crate::model_alias::Tier::Flagship,
+        ModelTier::Balanced => crate::model_alias::Tier::Balanced,
+        ModelTier::Fast => crate::model_alias::Tier::Fast,
+        ModelTier::Aux => crate::model_alias::Tier::Aux,
+    }
+}
+
+fn is_cross_tier_downgrade(cand: &str, expected: ModelTier) -> bool {
+    let expected_tier = model_tier_to_alias_tier(expected);
+    crate::model_alias::normalize_model("*", cand)
+        .inferred_tier
+        .is_some_and(|cand_tier| cand_tier > expected_tier)
+}
+
+fn match_preferred_in_catalog(
+    patterns: &[String],
+    catalog: &[String],
+    expected_tier: ModelTier,
+    allow_downgrade: bool,
+) -> Option<String> {
     if catalog.is_empty() || patterns.is_empty() {
         return None;
     }
@@ -578,6 +599,9 @@ fn match_preferred_in_catalog(patterns: &[String], catalog: &[String]) -> Option
     for pat in patterns {
         let p = pat.to_ascii_lowercase();
         for cand in catalog {
+            if !allow_downgrade && is_cross_tier_downgrade(cand, expected_tier) {
+                continue;
+            }
             let c = cand.to_ascii_lowercase();
             let tail = c.rsplit('/').next().unwrap_or(&c);
             let score = if c == p {
@@ -606,7 +630,11 @@ fn match_preferred_in_catalog(patterns: &[String], catalog: &[String]) -> Option
     best.map(|(_, s)| s.to_string())
 }
 
-fn match_tier_in_catalog(tier: ModelTier, catalog: &[String]) -> Option<String> {
+fn match_tier_in_catalog(
+    tier: ModelTier,
+    catalog: &[String],
+    allow_downgrade: bool,
+) -> Option<String> {
     if catalog.is_empty() {
         return None;
     }
@@ -677,6 +705,9 @@ fn match_tier_in_catalog(tier: ModelTier, catalog: &[String]) -> Option<String> 
     let mut best: Option<(usize, &str)> = None;
     for (kw_idx, kw) in keywords.iter().enumerate() {
         for cand in catalog {
+            if !allow_downgrade && is_cross_tier_downgrade(cand, tier) {
+                continue;
+            }
             let c = cand.to_ascii_lowercase();
             if !c.contains(kw) {
                 continue;
@@ -710,11 +741,17 @@ pub fn resolve_template_for_provider(
     discovered_models: &[String],
 ) -> Vec<ResolvedTemplateRule> {
     let vendor = infer_vendor_key(provider_id, provider_base_url);
+    let allow_downgrade = template.id == "cost-saver";
     template
         .rules
         .iter()
         .map(|r| {
-            if let Some(m) = match_preferred_in_catalog(&r.preferred_patterns, discovered_models) {
+            if let Some(m) = match_preferred_in_catalog(
+                &r.preferred_patterns,
+                discovered_models,
+                r.tier,
+                allow_downgrade,
+            ) {
                 ResolvedTemplateRule {
                     client_alias: r.client_alias.clone(),
                     provider_id: provider_id.to_string(),
@@ -722,7 +759,9 @@ pub fn resolve_template_for_provider(
                     tier: r.tier,
                     match_source: MatchSource::ProbeExact,
                 }
-            } else if let Some(m) = match_tier_in_catalog(r.tier, discovered_models) {
+            } else if let Some(m) =
+                match_tier_in_catalog(r.tier, discovered_models, allow_downgrade)
+            {
                 ResolvedTemplateRule {
                     client_alias: r.client_alias.clone(),
                     provider_id: provider_id.to_string(),
@@ -870,7 +909,7 @@ fn pick_best_vendor_model<'a>(
         return None;
     }
     let bare_ids: Vec<String> = entries.iter().map(|e| e.bare_id.clone()).collect();
-    if let Some(matched_bare) = match_tier_in_catalog(tier, &bare_ids) {
+    if let Some(matched_bare) = match_tier_in_catalog(tier, &bare_ids, false) {
         return entries
             .iter()
             .copied()
@@ -1180,15 +1219,15 @@ mod tests {
             "claude-haiku-5.5".to_string(),
         ];
         assert_eq!(
-            match_tier_in_catalog(ModelTier::Flagship, &catalog).as_deref(),
+            match_tier_in_catalog(ModelTier::Flagship, &catalog, false).as_deref(),
             Some("claude-opus-5.5")
         );
         assert_eq!(
-            match_tier_in_catalog(ModelTier::Balanced, &catalog).as_deref(),
+            match_tier_in_catalog(ModelTier::Balanced, &catalog, false).as_deref(),
             Some("claude-sonnet-5.5")
         );
         assert_eq!(
-            match_tier_in_catalog(ModelTier::Fast, &catalog).as_deref(),
+            match_tier_in_catalog(ModelTier::Fast, &catalog, false).as_deref(),
             Some("claude-haiku-5.5")
         );
     }
@@ -1202,7 +1241,7 @@ mod tests {
             "claude-sonnet-5.5".to_string(),
         ];
         assert_eq!(
-            match_preferred_in_catalog(&patterns, &catalog).as_deref(),
+            match_preferred_in_catalog(&patterns, &catalog, ModelTier::Balanced, false).as_deref(),
             Some("claude-sonnet-5.5")
         );
     }
@@ -1398,5 +1437,42 @@ mod tests {
             Some("claude-opus-5-5")
         );
         assert!(merged.iter().any(|t| t.id == "user-custom-tpl"));
+    }
+
+    #[test]
+    fn resolve_template_prevents_cross_tier_downgrade_except_cost_saver() {
+        let agy = builtin_templates()
+            .into_iter()
+            .find(|t| t.id == "agy-gemini")
+            .unwrap();
+        let flash_rule = agy
+            .rules
+            .iter()
+            .find(|r| r.client_alias == "gemini-2.5-flash")
+            .unwrap();
+        assert_eq!(flash_rule.tier, ModelTier::Fast);
+
+        // Catalog only contains a Fast model (`gemini-3.8-flash`): Flagship (`gemini-2.5-pro`)
+        // must NOT downgrade to `gemini-3.8-flash`, falling back to vendor or Unmatched instead.
+        let catalog = vec!["gemini-3.8-flash".to_string()];
+        let resolved = resolve_template_for_provider(&agy, "custom-gw", None, &catalog);
+        let pro_rule = resolved
+            .iter()
+            .find(|r| r.client_alias == "gemini-2.5-pro")
+            .unwrap();
+        assert_ne!(pro_rule.upstream_model, "gemini-3.8-flash");
+        assert_eq!(pro_rule.match_source, MatchSource::Unmatched);
+
+        // `cost-saver` intentionally allows cross-tier downgrade to Fast/Aux models.
+        let saver = builtin_templates()
+            .into_iter()
+            .find(|t| t.id == "cost-saver")
+            .unwrap();
+        let saver_resolved = resolve_template_for_provider(&saver, "custom-gw", None, &catalog);
+        let saver_opus = saver_resolved
+            .iter()
+            .find(|r| r.client_alias == "opus")
+            .unwrap();
+        assert_eq!(saver_opus.upstream_model, "gemini-3.8-flash");
     }
 }
