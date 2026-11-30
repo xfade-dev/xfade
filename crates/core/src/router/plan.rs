@@ -256,7 +256,26 @@ pub fn build_routing_matrix_view(
         .map(|r| (r.provider_id, r.model_id))
         .collect();
 
-    let rows = db.list_tier_routes(Some(tool))?;
+    let mut merged_rows: BTreeMap<(Tier, String), TierRouteRow> = BTreeMap::new();
+    if tool != "*" {
+        for r in db.list_tier_routes(Some("*"))? {
+            merged_rows.insert((r.tier, r.provider_id.clone()), r);
+        }
+    }
+    for r in db.list_tier_routes(Some(tool))? {
+        merged_rows.insert((r.tier, r.provider_id.clone()), r);
+    }
+    let mut rows: Vec<TierRouteRow> = merged_rows.into_values().collect();
+    rows.sort_by(|a, b| {
+        a.tier
+            .cmp(&b.tier)
+            .then_with(|| {
+                a.priority
+                    .unwrap_or(i32::MAX)
+                    .cmp(&b.priority.unwrap_or(i32::MAX))
+            })
+            .then_with(|| a.provider_id.cmp(&b.provider_id))
+    });
     let cells = rows
         .into_iter()
         .map(|r| MatrixCellView {
@@ -270,7 +289,16 @@ pub fn build_routing_matrix_view(
         })
         .collect();
 
-    let override_count = db.list_model_overrides(Some(tool))?.len();
+    let mut override_keys: HashSet<(String, String)> = HashSet::new();
+    if tool != "*" {
+        for ov in db.list_model_overrides(Some("*"))? {
+            override_keys.insert((ov.client_model, ov.provider_id));
+        }
+    }
+    for ov in db.list_model_overrides(Some(tool))? {
+        override_keys.insert((ov.client_model, ov.provider_id));
+    }
+    let override_count = override_keys.len();
     let resolver = DbRouteResolver::new(db.clone(), provider_order.clone(), open_circuits.clone());
     let redundant_overrides = resolver.detect_redundant_overrides(tool)?;
     let recent_unmatched = db.list_recent_unmatched_models(7)?;
@@ -999,5 +1027,95 @@ mod tests {
             suggest_route_plan(&db, &providers, "claude-code", SuggestStrategy::CostFirst).unwrap();
         assert_eq!(plan.cell_ops.len(), 3);
         assert!(!plan.rationale.is_empty());
+    }
+
+    #[test]
+    fn build_routing_matrix_view_includes_global_wildcard_and_prefers_tool_specific() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("m.db")).unwrap());
+
+        // 1. Only '*' rows (e.g. post-migration state) -> must appear in tool matrix view
+        db.upsert_tier_route(
+            "*",
+            Tier::Balanced,
+            "devops",
+            "claude-sonnet-5",
+            None,
+            None,
+            RouteSource::Manual,
+        )
+        .unwrap();
+        db.upsert_tier_route(
+            "*",
+            Tier::Flagship,
+            "devops",
+            "claude-opus-5",
+            None,
+            None,
+            RouteSource::Manual,
+        )
+        .unwrap();
+        db.upsert_model_override(
+            "*",
+            "claude-sonnet-5-5[1m]",
+            "devops",
+            "claude-sonnet-5-5",
+            None,
+            RouteSource::Manual,
+        )
+        .unwrap();
+
+        let view =
+            build_routing_matrix_view(&db, "claude-code", vec!["devops".into()], &HashSet::new())
+                .unwrap();
+        assert_eq!(view.cells.len(), 2);
+        assert_eq!(view.override_count, 1);
+
+        // 2. Tool-specific row overrides '*' for the same (tier, provider_id),
+        //    while remaining '*' cells stay visible.
+        db.upsert_tier_route(
+            "claude-code",
+            Tier::Balanced,
+            "devops",
+            "claude-sonnet-5-5",
+            Some(1),
+            None,
+            RouteSource::Preset,
+        )
+        .unwrap();
+        db.upsert_model_override(
+            "claude-code",
+            "claude-sonnet-5-5[1m]",
+            "devops",
+            "claude-sonnet-5-5",
+            None,
+            RouteSource::Manual,
+        )
+        .unwrap();
+
+        let view2 =
+            build_routing_matrix_view(&db, "claude-code", vec!["devops".into()], &HashSet::new())
+                .unwrap();
+        assert_eq!(view2.cells.len(), 2);
+        assert_eq!(
+            view2
+                .cells
+                .iter()
+                .find(|c| c.tier == Tier::Balanced && c.provider_id == "devops")
+                .unwrap()
+                .upstream_model,
+            "claude-sonnet-5-5"
+        );
+        assert_eq!(
+            view2
+                .cells
+                .iter()
+                .find(|c| c.tier == Tier::Flagship && c.provider_id == "devops")
+                .unwrap()
+                .upstream_model,
+            "claude-opus-5"
+        );
+        // Same (client_model, provider_id) override is deduplicated
+        assert_eq!(view2.override_count, 1);
     }
 }
