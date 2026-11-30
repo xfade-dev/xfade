@@ -2,10 +2,15 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
-## v0.16.2 — Unreleased
+## v0.16.2 — 2026-11-30
 
 ### Breaking
 - **cli/gui(route)**: `xfade route apply` (and GUI preset apply) now defaults to `PartialUpsert` regardless of `--provider` (previously `--provider *` implicitly triggered `ReplaceAllTool`, and a named provider implicitly triggered `ScopedReplace`). Pass `--replace` to replace only the preset's tiers for the target provider(s), or `--replace-all` to restore the previous full-tool replacement behavior.
+
+### Fixes & Guardrails
+- **fix(core,paths)**: Unify `AppPaths::from_env()` default config dir to `~/.config`, route `presets.json` and `model_map_templates.json` through `AppPaths` (with macOS legacy fallback), add `find_builtin_template()`, and add CI `isolation` guard job (`scripts/ci/isolation-guard.sh`).
+- **fix(core,routing)**: Normalize tool keys across `Core`/CLI/GUI, deduplicate `catalog refresh` by `(id, base_url, protocol)` with structured `CatalogRefreshReport`, enforce `TIER_DOWNGRADE` validation and vendor constraints in presets/commit, preserve extra same-tier aliases as overrides, and add `xfade route remove`.
+- **feat(core,cli,tui,gui)**: Probe live `/__xfade/status` circuit state in `route list`/`explain`/TUI/GUI (`Option<bool>` with `--offline` flag), write `route_match_status`/`matched_tier`/`match_layer` to `request_logs`, and merge `ModelTier` into `model_alias::Tier`.
 
 ## v0.16.1 — 2026-11-30
 
