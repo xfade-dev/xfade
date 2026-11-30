@@ -163,6 +163,24 @@ pub fn write_systemd_unit(exe: &str, cfg: &DaemonConfig) -> Result<PathBuf> {
     Ok(up)
 }
 
+/// Return true only when `home` matches the active user's real home directory
+/// and neither `XFADE_TEST_SKIP_LAUNCHCTL` nor `XFADE_DATA_DIR` is set.
+/// Prevents tests using a temporary `HOME` from unloading, stopping, or
+/// loading the real user's global `ai.xfade.serve` launchd/systemd unit.
+fn should_invoke_service_manager(home: &Path) -> bool {
+    if std::env::var_os("XFADE_TEST_SKIP_LAUNCHCTL").is_some_and(|v| !v.is_empty()) {
+        return false;
+    }
+    if std::env::var_os("XFADE_DATA_DIR").is_some_and(|v| !v.is_empty()) {
+        return false;
+    }
+    let Some(real_home) = dirs::home_dir() else {
+        return false;
+    };
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    canon(home) == canon(&real_home)
+}
+
 /// macOS: `launchctl load` the existing plist. Errors if the plist is missing (hinting to run `xfade serve install` first).
 pub fn load(home: &Path) -> Result<()> {
     #[cfg(not(target_os = "macos"))]
@@ -174,6 +192,9 @@ pub fn load(home: &Path) -> Result<()> {
             return Err(CoreError::Proxy(
                 "daemon not installed; run `xfade serve install` first".into(),
             ));
+        }
+        if !should_invoke_service_manager(home) {
+            return Ok(());
         }
         std::process::Command::new("launchctl")
             .args(["load", &p.display().to_string()])
@@ -187,6 +208,9 @@ pub fn load(home: &Path) -> Result<()> {
             return Err(CoreError::Proxy(
                 "daemon not installed; run `xfade serve install` first".into(),
             ));
+        }
+        if !should_invoke_service_manager(home) {
+            return Ok(());
         }
         // systemctl --user daemon-reload + enable + start
         let _ = std::process::Command::new("systemctl")
@@ -211,8 +235,9 @@ pub fn load(home: &Path) -> Result<()> {
 /// unloading a job that was never loaded only prints a launchctl warning
 /// (exit 0) and is ignored.
 pub fn unload_job(home: &Path) -> Result<()> {
-    #[cfg(not(target_os = "macos"))]
-    let _ = home;
+    if !should_invoke_service_manager(home) {
+        return Ok(());
+    }
     #[cfg(target_os = "macos")]
     {
         let p = plist_path(home);
@@ -330,13 +355,15 @@ pub fn unload(home: &Path) -> Result<()> {
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = std::process::Command::new("systemctl")
-            .args(["--user", "disable", LABEL])
-            .status();
-        let _ = std::fs::remove_file(systemd_unit_path());
-        let _ = std::process::Command::new("systemctl")
-            .args(["--user", "daemon-reload"])
-            .status();
+        if should_invoke_service_manager(home) {
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "disable", LABEL])
+                .status();
+            let _ = std::fs::remove_file(systemd_unit_path());
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "daemon-reload"])
+                .status();
+        }
     }
     Ok(())
 }
@@ -399,6 +426,28 @@ mod tests {
         assert!(
             err.contains("XFADE_DATA_DIR"),
             "expected XFADE_DATA_DIR guard error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn service_manager_skipped_for_temp_home_and_skip_env() {
+        let temp_home = tempfile::tempdir().unwrap();
+        assert!(
+            !should_invoke_service_manager(temp_home.path()),
+            "temp HOME must never invoke global launchctl/systemctl"
+        );
+
+        let real_home = dirs::home_dir().unwrap();
+        let prev = std::env::var_os("XFADE_TEST_SKIP_LAUNCHCTL");
+        std::env::set_var("XFADE_TEST_SKIP_LAUNCHCTL", "1");
+        let allowed = should_invoke_service_manager(&real_home);
+        match prev {
+            Some(v) => std::env::set_var("XFADE_TEST_SKIP_LAUNCHCTL", v),
+            None => std::env::remove_var("XFADE_TEST_SKIP_LAUNCHCTL"),
+        }
+        assert!(
+            !allowed,
+            "XFADE_TEST_SKIP_LAUNCHCTL=1 must disable service manager invocation"
         );
     }
 }
