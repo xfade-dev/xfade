@@ -455,3 +455,84 @@ fn test_cli_model_map_commands_e2e() {
     let clear_stdout = String::from_utf8_lossy(&out_clear.stdout);
     assert!(clear_stdout.contains("Cleared all model mappings"));
 }
+
+#[test]
+fn test_cli_route_v2_apply_list_explain_undo_e2e() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let data = dir.path().join("data");
+    let bin = env!("CARGO_BIN_EXE_xfade");
+
+    let run_cmd = |args: &[&str]| {
+        std::process::Command::new(bin)
+            .args(args)
+            .env("HOME", &home)
+            .env("XFADE_HOME", &home)
+            .env("XFADE_CONFIG_DIR", home.join(".config"))
+            .env("XFADE_DATA_DIR", &data)
+            .env("XFADE_SECRETS", "file")
+            .env("XFADE_TEST_SKIP_SPAWN", "1")
+            .env("XFADE_TEST_NO_DAEMON_RESTART", "1")
+            .output()
+            .unwrap()
+    };
+
+    // 1. Register a claude provider
+    let out_add = run_cmd(&[
+        "add",
+        "devops",
+        "--key",
+        "sk-test",
+        "--tool",
+        "claude",
+        "--base-url",
+        "https://api.anthropic.com",
+    ]);
+    assert!(out_add.status.success());
+
+    // 2. Apply preset with --yes
+    let out_apply = run_cmd(&[
+        "route",
+        "apply",
+        "claude-code-standard",
+        "--tool",
+        "claude-code",
+        "--provider",
+        "devops",
+        "--yes",
+    ]);
+    assert!(
+        out_apply.status.success(),
+        "route apply failed: {}",
+        String::from_utf8_lossy(&out_apply.stderr)
+    );
+    let apply_stdout = String::from_utf8_lossy(&out_apply.stdout);
+    assert!(apply_stdout.contains("Committed 3 cell(s)"));
+
+    // 3. List matrix
+    let out_list = run_cmd(&["route", "list", "--tool", "claude-code", "--json"]);
+    assert!(out_list.status.success());
+    let list_json: serde_json::Value = serde_json::from_slice(&out_list.stdout).unwrap();
+    assert_eq!(list_json["cells"].as_array().unwrap().len(), 3);
+
+    // 4. Explain versioned [1m] model
+    let out_explain = run_cmd(&[
+        "route",
+        "explain",
+        "claude-code",
+        "claude-sonnet-5-5[1m]",
+        "--json",
+    ]);
+    assert!(out_explain.status.success());
+    let exp_json: serde_json::Value = serde_json::from_slice(&out_explain.stdout).unwrap();
+    assert_eq!(exp_json["normalized"]["canonical"], "claude-sonnet-5-5");
+    assert_eq!(exp_json["matched_layer"]["kind"], "tier");
+    assert_eq!(exp_json["candidates"][0]["provider_id"], "devops");
+
+    // 5. Undo restores empty matrix
+    let out_undo = run_cmd(&["route", "undo", "--tool", "claude-code"]);
+    assert!(out_undo.status.success());
+    let out_list_after = run_cmd(&["route", "list", "--tool", "claude-code", "--json"]);
+    let list_after: serde_json::Value = serde_json::from_slice(&out_list_after.stdout).unwrap();
+    assert_eq!(list_after["cells"].as_array().unwrap().len(), 0);
+}

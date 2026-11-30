@@ -1,0 +1,1003 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+
+use crate::error::{CoreError, Result};
+use crate::model_alias::{normalize_model, RouteSource, Tier};
+use crate::model_map_templates::{find_template, resolve_template_with_provider, ModelTier};
+use crate::models::Provider;
+use crate::proxy::pricing::find_model_price;
+use crate::router::resolver::{DbRouteResolver, RedundantOverride, RouteResolver};
+use crate::store::db::{Database, TierRouteRow, UnmatchedModelSummary};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ApplyScope {
+    PartialUpsert,
+    ScopedReplace {
+        tiers: Vec<Tier>,
+        providers: Vec<String>,
+    },
+    ReplaceAllTool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PlanOrigin {
+    Preset {
+        preset_id: String,
+    },
+    Manual,
+    AutoRule {
+        strategy: String,
+    },
+    AiAssisted {
+        model: String,
+        prompt: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SuggestStrategy {
+    QualityFirst,
+    CostFirst,
+    LocalFastCloudFlagship,
+}
+
+impl SuggestStrategy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::QualityFirst => "quality_first",
+            Self::CostFirst => "cost_first",
+            Self::LocalFastCloudFlagship => "local_fast_cloud_flagship",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "quality_first" | "quality-first" | "quality" => Some(Self::QualityFirst),
+            "cost_first" | "cost-first" | "cost" => Some(Self::CostFirst),
+            "local_fast_cloud_flagship" | "local-fast-cloud-flagship" | "hybrid" => {
+                Some(Self::LocalFastCloudFlagship)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum RouteCellOp {
+    Upsert {
+        tier: Tier,
+        provider_id: String,
+        upstream_model: String,
+        priority: Option<i32>,
+        weight: Option<u32>,
+    },
+    Remove {
+        tier: Tier,
+        provider_id: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum OverrideOp {
+    Upsert {
+        client_model: String,
+        provider_id: String,
+        upstream_model: String,
+        priority: Option<i32>,
+    },
+    Remove {
+        client_model: String,
+        provider_id: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PlanRationale {
+    pub target: String,
+    pub reason: String,
+    pub confidence: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RoutePlan {
+    pub plan_version: u32,
+    pub tool: String,
+    pub scope: ApplyScope,
+    pub origin: PlanOrigin,
+    pub cell_ops: Vec<RouteCellOp>,
+    pub override_ops: Vec<OverrideOp>,
+    pub rationale: Vec<PlanRationale>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApplyOptions {
+    pub force_overwrite_manual: bool,
+    pub dry_run_days: u32,
+}
+
+impl Default for ApplyOptions {
+    fn default() -> Self {
+        Self {
+            force_overwrite_manual: false,
+            dry_run_days: 7,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum CellDiffAction {
+    Add {
+        after: String,
+        priority: Option<i32>,
+    },
+    Update {
+        before: String,
+        after: String,
+        before_priority: Option<i32>,
+        after_priority: Option<i32>,
+    },
+    Remove {
+        before: String,
+    },
+    KeptManual {
+        current: String,
+        skipped_proposed: String,
+    },
+    Unchanged {
+        current: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CellDiffEntry {
+    pub tier: Tier,
+    pub provider_id: String,
+    pub action: CellDiffAction,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum IssueSeverity {
+    Error,
+    Warning,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ValidationIssue {
+    pub severity: IssueSeverity,
+    pub code: String,
+    pub target: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ImpactReport {
+    pub window_days: u32,
+    pub replayed_requests: u64,
+    pub unmatched_before: u64,
+    pub unmatched_after: u64,
+    pub estimated_cost_usd_before: f64,
+    pub estimated_cost_usd_after: f64,
+    pub high_risk_changes: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PlanPreview {
+    pub tool: String,
+    pub cell_diffs: Vec<CellDiffEntry>,
+    pub override_diffs_count: usize,
+    pub issues: Vec<ValidationIssue>,
+    pub impact: Option<ImpactReport>,
+    pub can_commit: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommitReceipt {
+    pub undo_snapshot_id: String,
+    pub applied_cells: usize,
+    pub skipped_manual_cells: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MatrixCellView {
+    pub tier: Tier,
+    pub provider_id: String,
+    pub upstream_model: String,
+    pub priority: Option<i32>,
+    pub source: RouteSource,
+    pub in_catalog: bool,
+    pub circuit_open: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoutingMatrixView {
+    pub tool: String,
+    pub provider_order: Vec<String>,
+    pub cells: Vec<MatrixCellView>,
+    pub override_count: usize,
+    pub redundant_overrides: Vec<RedundantOverride>,
+    pub recent_unmatched: Vec<UnmatchedModelSummary>,
+    pub catalog_fetched_at: Option<i64>,
+    pub latest_undo_snapshot_id: Option<String>,
+}
+
+fn map_model_tier(t: ModelTier) -> Tier {
+    match t {
+        ModelTier::Flagship => Tier::Flagship,
+        ModelTier::Balanced => Tier::Balanced,
+        ModelTier::Fast => Tier::Fast,
+        ModelTier::Aux => Tier::Aux,
+    }
+}
+
+fn is_local_provider(p: &Provider) -> bool {
+    let url = p.base_url.as_deref().unwrap_or("").to_ascii_lowercase();
+    url.contains("127.0.0.1") || url.contains("localhost") || url.contains(":11434")
+}
+
+pub fn build_routing_matrix_view(
+    db: &Arc<Database>,
+    tool: &str,
+    provider_order: Vec<String>,
+    open_circuits: &HashSet<String>,
+) -> Result<RoutingMatrixView> {
+    let catalog_set: HashSet<(String, String)> = db
+        .list_provider_catalog(None)?
+        .into_iter()
+        .map(|r| (r.provider_id, r.model_id))
+        .collect();
+
+    let rows = db.list_tier_routes(Some(tool))?;
+    let cells = rows
+        .into_iter()
+        .map(|r| MatrixCellView {
+            tier: r.tier,
+            in_catalog: catalog_set.contains(&(r.provider_id.clone(), r.upstream_model.clone())),
+            circuit_open: open_circuits.contains(&r.provider_id),
+            provider_id: r.provider_id,
+            upstream_model: r.upstream_model,
+            priority: r.priority,
+            source: r.source,
+        })
+        .collect();
+
+    let override_count = db.list_model_overrides(Some(tool))?.len();
+    let resolver = DbRouteResolver::new(db.clone(), provider_order.clone(), open_circuits.clone());
+    let redundant_overrides = resolver.detect_redundant_overrides(tool)?;
+    let recent_unmatched = db.list_recent_unmatched_models(7)?;
+    let catalog_fetched_at = db.latest_catalog_fetched_at()?;
+    let latest_undo_snapshot_id = db
+        .list_route_snapshots(Some(tool), Some("undo"))?
+        .into_iter()
+        .next()
+        .map(|s| s.id);
+
+    Ok(RoutingMatrixView {
+        tool: tool.to_string(),
+        provider_order,
+        cells,
+        override_count,
+        redundant_overrides,
+        recent_unmatched,
+        catalog_fetched_at,
+        latest_undo_snapshot_id,
+    })
+}
+
+pub fn build_preset_plan(
+    db: &Database,
+    providers: &[Provider],
+    preset_id: &str,
+    tool: &str,
+    scope: ApplyScope,
+    target_provider: Option<&str>,
+) -> Result<RoutePlan> {
+    let tpl = find_template(preset_id).ok_or_else(|| CoreError::ConfigParse {
+        path: "preset".into(),
+        msg: format!("unknown preset '{preset_id}'"),
+    })?;
+
+    let target_providers: Vec<&Provider> = match target_provider {
+        Some(pid) if pid != "*" => providers.iter().filter(|p| p.id == pid).collect(),
+        _ => providers.iter().collect(),
+    };
+
+    let mut cell_ops = Vec::new();
+    let mut rationale = Vec::new();
+    let mut seen: HashSet<(Tier, String)> = HashSet::new();
+
+    if target_providers.is_empty() && target_provider.is_some_and(|p| p != "*") {
+        let pid = target_provider.unwrap();
+        let resolved = resolve_template_with_provider(&tpl, None, pid, &[]);
+        for r in resolved {
+            if r.upstream_model.trim().is_empty() {
+                continue;
+            }
+            let tier = map_model_tier(r.tier);
+            if seen.insert((tier, pid.to_string())) {
+                cell_ops.push(RouteCellOp::Upsert {
+                    tier,
+                    provider_id: pid.to_string(),
+                    upstream_model: r.upstream_model,
+                    priority: None,
+                    weight: None,
+                });
+            }
+        }
+    } else {
+        for p in target_providers {
+            let catalog_models: Vec<String> = db
+                .list_provider_catalog(Some(&p.id))?
+                .into_iter()
+                .map(|r| r.model_id)
+                .collect();
+            let resolved = resolve_template_with_provider(&tpl, Some(p), &p.id, &catalog_models);
+            for r in resolved {
+                if r.upstream_model.trim().is_empty() {
+                    continue;
+                }
+                let tier = map_model_tier(r.tier);
+                if seen.insert((tier, p.id.clone())) {
+                    rationale.push(PlanRationale {
+                        target: format!("{}/{}", tier.as_str(), p.id),
+                        reason: format!("preset '{}' ({:?})", tpl.id, r.match_source),
+                        confidence: 0.9,
+                    });
+                    cell_ops.push(RouteCellOp::Upsert {
+                        tier,
+                        provider_id: p.id.clone(),
+                        upstream_model: r.upstream_model,
+                        priority: None,
+                        weight: None,
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(RoutePlan {
+        plan_version: 1,
+        tool: tool.to_string(),
+        scope,
+        origin: PlanOrigin::Preset { preset_id: tpl.id },
+        cell_ops,
+        override_ops: Vec::new(),
+        rationale,
+    })
+}
+
+/// L1 deterministic local recommender using `provider_catalog`, pricing, and health.
+pub fn suggest_route_plan(
+    db: &Database,
+    providers: &[Provider],
+    tool: &str,
+    strategy: SuggestStrategy,
+) -> Result<RoutePlan> {
+    let mut cell_ops = Vec::new();
+    let mut rationale = Vec::new();
+
+    for p in providers {
+        let catalog: Vec<String> = db
+            .list_provider_catalog(Some(&p.id))?
+            .into_iter()
+            .map(|r| r.model_id)
+            .collect();
+        let local = is_local_provider(p);
+
+        for tier in [Tier::Flagship, Tier::Balanced, Tier::Fast] {
+            let mut candidates: Vec<(String, i64)> = catalog
+                .iter()
+                .filter(|m| normalize_model(tool, m).inferred_tier == Some(tier))
+                .map(|m| {
+                    let price = find_model_price(m)
+                        .map(|pr| pr.input_micros_per_m + pr.output_micros_per_m)
+                        .unwrap_or(1_000_000);
+                    (m.clone(), price)
+                })
+                .collect();
+
+            if candidates.is_empty() {
+                continue;
+            }
+
+            match strategy {
+                SuggestStrategy::QualityFirst => {
+                    candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+                }
+                SuggestStrategy::CostFirst => {
+                    candidates.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+                }
+                SuggestStrategy::LocalFastCloudFlagship => {
+                    if tier == Tier::Fast && local {
+                        candidates.sort_by(|a, b| a.1.cmp(&b.1));
+                    } else if tier == Tier::Flagship && !local {
+                        candidates.sort_by(|a, b| b.1.cmp(&a.1));
+                    } else {
+                        candidates.sort_by(|a, b| a.1.cmp(&b.1));
+                    }
+                }
+            }
+
+            let chosen = candidates.remove(0);
+            let priority = match strategy {
+                SuggestStrategy::LocalFastCloudFlagship => {
+                    if (tier == Tier::Fast && local) || (tier == Tier::Flagship && !local) {
+                        Some(1)
+                    } else {
+                        Some(2)
+                    }
+                }
+                _ => None,
+            };
+            rationale.push(PlanRationale {
+                target: format!("{}/{}", tier.as_str(), p.id),
+                reason: format!("L1 '{}' selected {}", strategy.as_str(), chosen.0),
+                confidence: 0.85,
+            });
+            cell_ops.push(RouteCellOp::Upsert {
+                tier,
+                provider_id: p.id.clone(),
+                upstream_model: chosen.0,
+                priority,
+                weight: None,
+            });
+        }
+    }
+
+    Ok(RoutePlan {
+        plan_version: 1,
+        tool: tool.to_string(),
+        scope: ApplyScope::PartialUpsert,
+        origin: PlanOrigin::AutoRule {
+            strategy: strategy.as_str().to_string(),
+        },
+        cell_ops,
+        override_ops: Vec::new(),
+        rationale,
+    })
+}
+
+pub fn preview_route_plan(
+    db: &Database,
+    providers: &[Provider],
+    open_circuits: &HashSet<String>,
+    plan: &RoutePlan,
+    opts: &ApplyOptions,
+) -> Result<PlanPreview> {
+    let existing_rows = db.list_tier_routes(Some(&plan.tool))?;
+    let existing_map: BTreeMap<(Tier, String), TierRouteRow> = existing_rows
+        .into_iter()
+        .map(|r| ((r.tier, r.provider_id.clone()), r))
+        .collect();
+
+    let registered_ids: HashSet<&str> = providers.iter().map(|p| p.id.as_str()).collect();
+    let catalog_set: HashSet<(String, String)> = db
+        .list_provider_catalog(None)?
+        .into_iter()
+        .map(|r| (r.provider_id, r.model_id))
+        .collect();
+
+    let mut issues = Vec::new();
+    let mut cell_diffs = Vec::new();
+    let mut declared_keys: HashSet<(Tier, String)> = HashSet::new();
+    let mut high_risk_changes: u32 = 0;
+
+    for op in &plan.cell_ops {
+        match op {
+            RouteCellOp::Upsert {
+                tier,
+                provider_id,
+                upstream_model,
+                priority,
+                ..
+            } => {
+                declared_keys.insert((*tier, provider_id.clone()));
+                if !registered_ids.contains(provider_id.as_str()) {
+                    issues.push(ValidationIssue {
+                        severity: IssueSeverity::Error,
+                        code: "PROVIDER_NOT_FOUND".into(),
+                        target: provider_id.clone(),
+                        message: format!("provider '{provider_id}' is not registered"),
+                    });
+                }
+                if !catalog_set.contains(&(provider_id.clone(), upstream_model.clone())) {
+                    issues.push(ValidationIssue {
+                        severity: IssueSeverity::Warning,
+                        code: "UNPROBED_MODEL".into(),
+                        target: format!("{provider_id}/{upstream_model}"),
+                        message: format!(
+                            "'{upstream_model}' not found in persisted catalog for '{provider_id}'"
+                        ),
+                    });
+                }
+                if open_circuits.contains(provider_id) && *priority == Some(1) {
+                    issues.push(ValidationIssue {
+                        severity: IssueSeverity::Warning,
+                        code: "PRIMARY_CIRCUIT_OPEN".into(),
+                        target: provider_id.clone(),
+                        message: format!(
+                            "primary provider '{provider_id}' circuit is currently open"
+                        ),
+                    });
+                }
+
+                if let Some(cur) = existing_map.get(&(*tier, provider_id.clone())) {
+                    if cur.source == RouteSource::Manual
+                        && !opts.force_overwrite_manual
+                        && !matches!(plan.origin, PlanOrigin::Manual)
+                    {
+                        issues.push(ValidationIssue {
+                            severity: IssueSeverity::Warning,
+                            code: "MANUAL_OVERWRITE_REQUIRED".into(),
+                            target: format!("{}/{}", tier.as_str(), provider_id),
+                            message: "manual cell kept; pass --force to overwrite".into(),
+                        });
+                        cell_diffs.push(CellDiffEntry {
+                            tier: *tier,
+                            provider_id: provider_id.clone(),
+                            action: CellDiffAction::KeptManual {
+                                current: cur.upstream_model.clone(),
+                                skipped_proposed: upstream_model.clone(),
+                            },
+                        });
+                    } else if cur.upstream_model == *upstream_model && cur.priority == *priority {
+                        cell_diffs.push(CellDiffEntry {
+                            tier: *tier,
+                            provider_id: provider_id.clone(),
+                            action: CellDiffAction::Unchanged {
+                                current: cur.upstream_model.clone(),
+                            },
+                        });
+                    } else {
+                        cell_diffs.push(CellDiffEntry {
+                            tier: *tier,
+                            provider_id: provider_id.clone(),
+                            action: CellDiffAction::Update {
+                                before: cur.upstream_model.clone(),
+                                after: upstream_model.clone(),
+                                before_priority: cur.priority,
+                                after_priority: *priority,
+                            },
+                        });
+                    }
+                } else {
+                    cell_diffs.push(CellDiffEntry {
+                        tier: *tier,
+                        provider_id: provider_id.clone(),
+                        action: CellDiffAction::Add {
+                            after: upstream_model.clone(),
+                            priority: *priority,
+                        },
+                    });
+                }
+            }
+            RouteCellOp::Remove { tier, provider_id } => {
+                declared_keys.insert((*tier, provider_id.clone()));
+                if let Some(cur) = existing_map.get(&(*tier, provider_id.clone())) {
+                    if cur.source == RouteSource::Manual
+                        && !opts.force_overwrite_manual
+                        && !matches!(plan.origin, PlanOrigin::Manual)
+                    {
+                        cell_diffs.push(CellDiffEntry {
+                            tier: *tier,
+                            provider_id: provider_id.clone(),
+                            action: CellDiffAction::KeptManual {
+                                current: cur.upstream_model.clone(),
+                                skipped_proposed: "(remove)".into(),
+                            },
+                        });
+                    } else {
+                        high_risk_changes += 1;
+                        cell_diffs.push(CellDiffEntry {
+                            tier: *tier,
+                            provider_id: provider_id.clone(),
+                            action: CellDiffAction::Remove {
+                                before: cur.upstream_model.clone(),
+                            },
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // ScopedReplace / ReplaceAllTool removals
+    for ((tier, pid), cur) in &existing_map {
+        if declared_keys.contains(&(*tier, pid.clone())) {
+            continue;
+        }
+        let in_scope = match &plan.scope {
+            ApplyScope::PartialUpsert => false,
+            ApplyScope::ScopedReplace { tiers, providers } => {
+                (tiers.is_empty() || tiers.contains(tier))
+                    && (providers.is_empty() || providers.contains(pid))
+            }
+            ApplyScope::ReplaceAllTool => true,
+        };
+        if in_scope {
+            if cur.source == RouteSource::Manual && !opts.force_overwrite_manual {
+                cell_diffs.push(CellDiffEntry {
+                    tier: *tier,
+                    provider_id: pid.clone(),
+                    action: CellDiffAction::KeptManual {
+                        current: cur.upstream_model.clone(),
+                        skipped_proposed: "(scoped remove)".into(),
+                    },
+                });
+            } else {
+                high_risk_changes += 1;
+                cell_diffs.push(CellDiffEntry {
+                    tier: *tier,
+                    provider_id: pid.clone(),
+                    action: CellDiffAction::Remove {
+                        before: cur.upstream_model.clone(),
+                    },
+                });
+            }
+        }
+    }
+
+    if cell_diffs.is_empty() && plan.override_ops.is_empty() {
+        issues.push(ValidationIssue {
+            severity: IssueSeverity::Error,
+            code: "EMPTY_MATRIX".into(),
+            target: plan.tool.clone(),
+            message: "plan produced 0 route changes".into(),
+        });
+    }
+
+    // Offline Impact Simulation on recent_request_logs
+    let logs = db.recent_request_logs(500).unwrap_or_default();
+    let mut post_tiers: HashMap<Tier, String> = HashMap::new();
+    for ((tier, _), cur) in &existing_map {
+        post_tiers
+            .entry(*tier)
+            .or_insert_with(|| cur.upstream_model.clone());
+    }
+    for d in &cell_diffs {
+        match &d.action {
+            CellDiffAction::Add { after, .. } | CellDiffAction::Update { after, .. } => {
+                post_tiers.insert(d.tier, after.clone());
+            }
+            CellDiffAction::Remove { .. } => {
+                post_tiers.remove(&d.tier);
+            }
+            _ => {}
+        }
+    }
+    let mut unmatched_before = 0u64;
+    let mut unmatched_after = 0u64;
+    let mut cost_before = 0.0f64;
+    let mut cost_after = 0.0f64;
+    for l in &logs {
+        cost_before += l.cost_usd_micros as f64 / 1_000_000.0;
+        let is_unmatched = l.route_match_status.as_deref() == Some("unmatched");
+        if is_unmatched {
+            unmatched_before += 1;
+        }
+        if let Some(m) = l.model.as_deref() {
+            let norm = normalize_model(&plan.tool, m);
+            let matched_after = norm.inferred_tier.and_then(|t| post_tiers.get(&t)).cloned();
+            if matched_after.is_none() && is_unmatched {
+                unmatched_after += 1;
+            }
+            if let Some(after_m) = matched_after {
+                if let Some(pr) = find_model_price(&after_m) {
+                    let in_cost = (l.prompt_tokens as f64 / 1_000_000.0)
+                        * (pr.input_micros_per_m as f64 / 1_000_000.0);
+                    let out_cost = (l.completion_tokens as f64 / 1_000_000.0)
+                        * (pr.output_micros_per_m as f64 / 1_000_000.0);
+                    cost_after += in_cost + out_cost;
+                    continue;
+                }
+            }
+        }
+        cost_after += l.cost_usd_micros as f64 / 1_000_000.0;
+    }
+
+    let can_commit = !issues
+        .iter()
+        .any(|i| matches!(i.severity, IssueSeverity::Error));
+
+    Ok(PlanPreview {
+        tool: plan.tool.clone(),
+        cell_diffs,
+        override_diffs_count: plan.override_ops.len(),
+        issues,
+        impact: Some(ImpactReport {
+            window_days: opts.dry_run_days,
+            replayed_requests: logs.len() as u64,
+            unmatched_before,
+            unmatched_after,
+            estimated_cost_usd_before: cost_before,
+            estimated_cost_usd_after: cost_after,
+            high_risk_changes,
+        }),
+        can_commit,
+    })
+}
+
+pub fn commit_route_plan(
+    db: &Database,
+    providers: &[Provider],
+    open_circuits: &HashSet<String>,
+    plan: &RoutePlan,
+    opts: &ApplyOptions,
+) -> Result<CommitReceipt> {
+    let preview = preview_route_plan(db, providers, open_circuits, plan, opts)?;
+    if !preview.can_commit {
+        let msgs: Vec<String> = preview
+            .issues
+            .iter()
+            .filter(|i| matches!(i.severity, IssueSeverity::Error))
+            .map(|i| format!("{}: {}", i.code, i.message))
+            .collect();
+        return Err(CoreError::ConfigParse {
+            path: "route_plan".into(),
+            msg: msgs.join("; "),
+        });
+    }
+
+    // Save pre-apply undo snapshot of current tier_routes for plan.tool
+    let existing = db.list_tier_routes(Some(&plan.tool))?;
+    let undo_plan = RoutePlan {
+        plan_version: 1,
+        tool: plan.tool.clone(),
+        scope: ApplyScope::ReplaceAllTool,
+        origin: PlanOrigin::Manual,
+        cell_ops: existing
+            .into_iter()
+            .map(|r| RouteCellOp::Upsert {
+                tier: r.tier,
+                provider_id: r.provider_id,
+                upstream_model: r.upstream_model,
+                priority: r.priority,
+                weight: r.weight,
+            })
+            .collect(),
+        override_ops: Vec::new(),
+        rationale: Vec::new(),
+    };
+    let ts = OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
+    let undo_snapshot_id = format!("pre-apply-{ts}");
+    db.save_route_snapshot(
+        &undo_snapshot_id,
+        "undo",
+        &plan.tool,
+        &undo_snapshot_id,
+        &serde_json::to_string(&undo_plan)?,
+    )?;
+
+    let source = match &plan.origin {
+        PlanOrigin::Preset { .. } => RouteSource::Preset,
+        PlanOrigin::Manual => RouteSource::Manual,
+        PlanOrigin::AutoRule { .. } => RouteSource::Probe,
+        PlanOrigin::AiAssisted { .. } => RouteSource::Ai,
+    };
+
+    let mut applied_cells = 0usize;
+    let mut skipped_manual_cells = 0usize;
+
+    for diff in &preview.cell_diffs {
+        match &diff.action {
+            CellDiffAction::Add { after, priority }
+            | CellDiffAction::Update {
+                after,
+                after_priority: priority,
+                ..
+            } => {
+                db.upsert_tier_route(
+                    &plan.tool,
+                    diff.tier,
+                    &diff.provider_id,
+                    after,
+                    *priority,
+                    None,
+                    source,
+                )?;
+                applied_cells += 1;
+            }
+            CellDiffAction::Remove { .. } => {
+                db.delete_tier_route(&plan.tool, diff.tier, &diff.provider_id)?;
+                applied_cells += 1;
+            }
+            CellDiffAction::KeptManual { .. } => {
+                skipped_manual_cells += 1;
+            }
+            CellDiffAction::Unchanged { .. } => {}
+        }
+    }
+
+    for ov in &plan.override_ops {
+        match ov {
+            OverrideOp::Upsert {
+                client_model,
+                provider_id,
+                upstream_model,
+                priority,
+            } => {
+                db.upsert_model_override(
+                    &plan.tool,
+                    client_model,
+                    provider_id,
+                    upstream_model,
+                    *priority,
+                    source,
+                )?;
+            }
+            OverrideOp::Remove {
+                client_model,
+                provider_id,
+            } => {
+                db.delete_model_override(&plan.tool, client_model, provider_id)?;
+            }
+        }
+    }
+
+    Ok(CommitReceipt {
+        undo_snapshot_id,
+        applied_cells,
+        skipped_manual_cells,
+    })
+}
+
+pub fn undo_route_change(
+    db: &Database,
+    providers: &[Provider],
+    open_circuits: &HashSet<String>,
+    tool: &str,
+    snapshot_id: Option<&str>,
+) -> Result<CommitReceipt> {
+    let snap = match snapshot_id {
+        Some(id) => db.get_route_snapshot(id)?,
+        None => db
+            .list_route_snapshots(Some(tool), Some("undo"))?
+            .into_iter()
+            .next(),
+    }
+    .ok_or_else(|| CoreError::ConfigParse {
+        path: "route_snapshot".into(),
+        msg: format!("no undo snapshot found for tool '{tool}'"),
+    })?;
+
+    let mut plan: RoutePlan = serde_json::from_str(&snap.plan_json)?;
+    plan.scope = ApplyScope::ReplaceAllTool;
+    let opts = ApplyOptions {
+        force_overwrite_manual: true,
+        dry_run_days: 7,
+    };
+    commit_route_plan(db, providers, open_circuits, &plan, &opts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::ToolKind;
+
+    #[test]
+    fn scoped_replace_protects_manual_cells_and_other_providers_and_supports_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("p.db")).unwrap();
+        let providers = vec![
+            Provider::new(
+                "devops",
+                ToolKind::ClaudeCode,
+                Some("https://api.anthropic.com".into()),
+            ),
+            Provider::new(
+                "openrouter",
+                ToolKind::ClaudeCode,
+                Some("https://openrouter.ai/api/v1".into()),
+            ),
+        ];
+
+        // Seed manual cell on devops/Flagship and preset cell on openrouter/Balanced
+        db.upsert_tier_route(
+            "claude-code",
+            Tier::Flagship,
+            "devops",
+            "custom-opus",
+            Some(1),
+            None,
+            RouteSource::Manual,
+        )
+        .unwrap();
+        db.upsert_tier_route(
+            "claude-code",
+            Tier::Balanced,
+            "openrouter",
+            "anthropic/claude-sonnet-5-5",
+            None,
+            None,
+            RouteSource::Preset,
+        )
+        .unwrap();
+
+        let plan = build_preset_plan(
+            &db,
+            &providers,
+            "claude-code-standard",
+            "claude-code",
+            ApplyScope::ScopedReplace {
+                tiers: vec![],
+                providers: vec!["devops".into()],
+            },
+            Some("devops"),
+        )
+        .unwrap();
+
+        let receipt = commit_route_plan(
+            &db,
+            &providers,
+            &HashSet::new(),
+            &plan,
+            &ApplyOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(receipt.skipped_manual_cells, 1);
+
+        let rows = db.list_tier_routes(Some("claude-code")).unwrap();
+        // Manual cell preserved
+        assert_eq!(
+            rows.iter()
+                .find(|r| r.tier == Tier::Flagship && r.provider_id == "devops")
+                .unwrap()
+                .upstream_model,
+            "custom-opus"
+        );
+        // Other provider column untouched
+        assert!(rows
+            .iter()
+            .any(|r| r.tier == Tier::Balanced && r.provider_id == "openrouter"));
+        // devops Balanced & Fast added
+        assert!(rows
+            .iter()
+            .any(|r| r.tier == Tier::Balanced && r.provider_id == "devops"));
+
+        // Undo restores pre-apply state
+        undo_route_change(
+            &db,
+            &providers,
+            &HashSet::new(),
+            "claude-code",
+            Some(&receipt.undo_snapshot_id),
+        )
+        .unwrap();
+        let after_undo = db.list_tier_routes(Some("claude-code")).unwrap();
+        assert_eq!(after_undo.len(), 2);
+    }
+
+    #[test]
+    fn suggest_route_plan_generates_l1_recommendations() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("s.db")).unwrap();
+        let providers = vec![Provider::new(
+            "local",
+            ToolKind::ClaudeCode,
+            Some("http://127.0.0.1:11434/v1".into()),
+        )];
+        db.upsert_provider_catalog_batch(
+            "local",
+            &[
+                "claude-haiku-5-5".into(),
+                "claude-sonnet-5-5".into(),
+                "claude-opus-5-5".into(),
+            ],
+        )
+        .unwrap();
+
+        let plan =
+            suggest_route_plan(&db, &providers, "claude-code", SuggestStrategy::CostFirst).unwrap();
+        assert_eq!(plan.cell_ops.len(), 3);
+        assert!(!plan.rationale.is_empty());
+    }
+}

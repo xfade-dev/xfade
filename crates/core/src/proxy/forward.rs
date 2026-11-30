@@ -370,6 +370,7 @@ fn log_request_full(
         error: error.clone(),
         session_id: session_id.map(|s| s.to_string()),
         cost_usd_micros,
+        ..Default::default()
     });
     crate::sessions::record_outcome(
         svc.core.db(),
@@ -1341,6 +1342,7 @@ fn build_unavailable_503_response(
         error: Some(reason.to_string()),
         session_id: session_id.map(|s| s.to_string()),
         cost_usd_micros: 0,
+        ..Default::default()
     });
     let mut builder = Response::builder()
         .status(StatusCode::SERVICE_UNAVAILABLE)
@@ -2280,9 +2282,42 @@ async fn forward_with_failover(
     // `failover_loop` already caches prepared bodies keyed by each
     // entry's model_override, so heterogeneous upstreams each get their own
     // correctly rewritten request body.
-    let client_mappings = model
-        .as_deref()
-        .and_then(|sel| crate::model_alias::resolve_client_mappings(svc.core.db(), sel));
+    let tool_str = client_tool.map(|t| t.as_str()).unwrap_or("*");
+    let v2_resolved = model.as_deref().and_then(|sel| {
+        use crate::router::resolver::{
+            DbRouteResolver, MatchLayer, RouteRequestContext, RouteResolver,
+        };
+        let order: Vec<String> = plan.entries.iter().map(|e| e.route_id.clone()).collect();
+        let open_circuits: std::collections::HashSet<String> = route_providers
+            .iter()
+            .filter(|p| svc.circuit_open(&super::circuit_key(p.tool, &p.id)))
+            .map(|p| p.id.clone())
+            .collect();
+        let resolver = DbRouteResolver::new(svc.core.db_arc(), order, open_circuits);
+        resolver
+            .resolve(&RouteRequestContext {
+                tool: tool_str.to_string(),
+                raw_model: sel.to_string(),
+                session_key: session_id.map(str::to_string),
+                is_turn_boundary: false,
+            })
+            .ok()
+            .filter(|r| {
+                !matches!(r.matched_layer, MatchLayer::Passthrough) && !r.candidates.is_empty()
+            })
+    });
+
+    let client_mappings = if let Some(ref resolved) = v2_resolved {
+        let mut map = crate::store::db::ProviderModelMap::new();
+        for c in &resolved.candidates {
+            map.insert(c.provider_id.clone(), c.upstream_model.clone());
+        }
+        Some(map)
+    } else {
+        model
+            .as_deref()
+            .and_then(|sel| crate::model_alias::resolve_client_mappings(svc.core.db(), sel))
+    };
     for entry in &mut plan.entries {
         entry.model_override = crate::router::decision::resolve_effective_model(
             &entry.route_id,
@@ -2544,6 +2579,7 @@ impl TailLogStream {
             error,
             session_id: self.session_id.clone(),
             cost_usd_micros,
+            ..Default::default()
         });
         crate::sessions::record_outcome(
             &self.db,

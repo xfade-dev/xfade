@@ -175,6 +175,16 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ModelMapCmd,
     },
+    /// Tier Routing v2 matrix, explain, apply, suggest, and undo
+    Route {
+        #[command(subcommand)]
+        cmd: RouteCmd,
+    },
+    /// Provider model catalog management
+    Catalog {
+        #[command(subcommand)]
+        cmd: CatalogCmd,
+    },
     /// Edit a provider
     Edit {
         name: String,
@@ -493,6 +503,65 @@ enum ModelMapCmd {
         /// Remove synced custom templates file and restore built-in defaults
         #[arg(long, conflicts_with = "url")]
         reset: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum RouteCmd {
+    /// List the Tier Routing v2 matrix for a tool
+    List {
+        #[arg(long, default_value = "claude-code")]
+        tool: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Explain how a client model name resolves through overrides and tier matrix
+    Explain {
+        tool: String,
+        model: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Apply a preset RoutePlan to a tool's tier matrix
+    Apply {
+        preset: String,
+        #[arg(long, default_value = "claude-code")]
+        tool: String,
+        #[arg(long, default_value = "*")]
+        provider: String,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        replace_all: bool,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Suggest a RoutePlan using L1 local rules
+    Suggest {
+        #[arg(long, default_value = "claude-code")]
+        tool: String,
+        #[arg(long, default_value = "cost-first")]
+        strategy: String,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Undo the last RoutePlan commit for a tool
+    Undo {
+        #[arg(long, default_value = "claude-code")]
+        tool: String,
+        #[arg(long)]
+        snapshot: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum CatalogCmd {
+    /// Refresh persisted provider_catalog via /v1/models probing
+    Refresh {
+        #[arg(long)]
+        provider: Option<String>,
     },
 }
 
@@ -875,6 +944,16 @@ fn run(cli: Cli) -> Result<(), CoreError> {
         Cmd::ModelMap { cmd } => {
             let core = build_core()?;
             cmd_model_map(&core, cmd)?;
+            Ok(())
+        }
+        Cmd::Route { cmd } => {
+            let core = build_core()?;
+            cmd_route(&core, cmd)?;
+            Ok(())
+        }
+        Cmd::Catalog { cmd } => {
+            let core = build_core()?;
+            cmd_catalog(&core, cmd)?;
             Ok(())
         }
         Cmd::Rm { name, tool } => {
@@ -2023,6 +2102,204 @@ fn cmd_egress(core: &Core, cmd: Option<EgressCmd>) -> Result<(), CoreError> {
         }
     }
     Ok(())
+}
+
+fn cmd_route(core: &Core, cmd: RouteCmd) -> Result<(), CoreError> {
+    use xfade_core::router::plan::{ApplyOptions, ApplyScope, CellDiffAction, SuggestStrategy};
+    match cmd {
+        RouteCmd::List { tool, json } => {
+            let view = core.get_routing_matrix(&tool)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&view)?);
+                return Ok(());
+            }
+            println!(
+                "Routing matrix for '{}' (overrides: {}, redundant: {}, 7d unmatched: {})",
+                view.tool,
+                view.override_count,
+                view.redundant_overrides.len(),
+                view.recent_unmatched.len()
+            );
+            println!(
+                "{:<12} {:<16} {:<28} {:<8} {:<8} CATALOG",
+                "TIER", "PROVIDER", "UPSTREAM MODEL", "PRIO", "SOURCE"
+            );
+            println!("{}", "─".repeat(86));
+            for c in &view.cells {
+                let prio = c
+                    .priority
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "-".into());
+                let cat = if c.in_catalog { "yes" } else { "no" };
+                println!(
+                    "{:<12} {:<16} {:<28} {:<8} {:<8} {}",
+                    c.tier.as_str(),
+                    c.provider_id,
+                    c.upstream_model,
+                    prio,
+                    c.source.as_str(),
+                    cat
+                );
+            }
+            Ok(())
+        }
+        RouteCmd::Explain { tool, model, json } => {
+            let res = core.explain_route(&tool, &model)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+                return Ok(());
+            }
+            println!(
+                "Model '{}' -> canonical='{}', tier={:?}, layer={}",
+                res.normalized.raw,
+                res.normalized.canonical,
+                res.normalized.inferred_tier,
+                res.matched_layer.label()
+            );
+            for (i, c) in res.candidates.iter().enumerate() {
+                println!(
+                    "  {}. {} -> {} (prio={}, source={}, circuit_open={})",
+                    i + 1,
+                    c.provider_id,
+                    c.upstream_model,
+                    c.effective_priority,
+                    c.source.as_str(),
+                    c.circuit_open
+                );
+            }
+            for step in &res.trace {
+                println!("  [{:?}] {}", step.stage, step.detail);
+            }
+            Ok(())
+        }
+        RouteCmd::Apply {
+            preset,
+            tool,
+            provider,
+            force,
+            replace_all,
+            yes,
+        } => {
+            let scope = if replace_all || provider == "*" {
+                ApplyScope::ReplaceAllTool
+            } else {
+                ApplyScope::ScopedReplace {
+                    tiers: vec![],
+                    providers: vec![provider.clone()],
+                }
+            };
+            let plan = core.build_preset_plan(&preset, &tool, scope, Some(&provider))?;
+            let opts = ApplyOptions {
+                force_overwrite_manual: force,
+                dry_run_days: 7,
+            };
+            let preview = core.preview_route_plan(&plan, &opts)?;
+            for d in &preview.cell_diffs {
+                match &d.action {
+                    CellDiffAction::Add { after, .. } => {
+                        println!("  + {}/{}: {}", d.tier.as_str(), d.provider_id, after);
+                    }
+                    CellDiffAction::Update { before, after, .. } => {
+                        println!(
+                            "  ~ {}/{}: {} -> {}",
+                            d.tier.as_str(),
+                            d.provider_id,
+                            before,
+                            after
+                        );
+                    }
+                    CellDiffAction::Remove { before } => {
+                        println!("  - {}/{}: {}", d.tier.as_str(), d.provider_id, before);
+                    }
+                    CellDiffAction::KeptManual {
+                        current,
+                        skipped_proposed,
+                    } => {
+                        println!(
+                            "  = {}/{}: KEEP (manual: {}, skipped: {})",
+                            d.tier.as_str(),
+                            d.provider_id,
+                            current,
+                            skipped_proposed
+                        );
+                    }
+                    CellDiffAction::Unchanged { .. } => {}
+                }
+            }
+            for iss in &preview.issues {
+                println!("  [{:?}] {}: {}", iss.severity, iss.code, iss.message);
+            }
+            if !yes {
+                println!("Dry-run preview only; pass --yes to commit.");
+                return Ok(());
+            }
+            let receipt = core.commit_route_plan(&plan, &opts)?;
+            println!(
+                "Committed {} cell(s) (skipped {} manual); undo snapshot: {}",
+                receipt.applied_cells, receipt.skipped_manual_cells, receipt.undo_snapshot_id
+            );
+            Ok(())
+        }
+        RouteCmd::Suggest {
+            tool,
+            strategy,
+            yes,
+            json,
+        } => {
+            let strat = SuggestStrategy::parse(&strategy).ok_or_else(|| CoreError::ConfigParse {
+                path: "strategy".into(),
+                msg: format!(
+                    "unknown strategy '{strategy}'; expected quality-first, cost-first, or local-fast-cloud-flagship"
+                ),
+            })?;
+            let plan = core.suggest_route_plan(&tool, strat)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&plan)?);
+                if !yes {
+                    return Ok(());
+                }
+            } else {
+                for r in &plan.rationale {
+                    println!(
+                        "  * {} ({:.0}%): {}",
+                        r.target,
+                        r.confidence * 100.0,
+                        r.reason
+                    );
+                }
+            }
+            if yes {
+                let receipt = core.commit_route_plan(&plan, &ApplyOptions::default())?;
+                println!(
+                    "Committed {} suggested cell(s); undo snapshot: {}",
+                    receipt.applied_cells, receipt.undo_snapshot_id
+                );
+            } else if !json {
+                println!("Suggestion preview only; pass --yes to commit.");
+            }
+            Ok(())
+        }
+        RouteCmd::Undo { tool, snapshot } => {
+            let receipt = core.undo_route_change(&tool, snapshot.as_deref())?;
+            println!(
+                "Restored {} cell(s) for '{}' (new undo snapshot: {})",
+                receipt.applied_cells, tool, receipt.undo_snapshot_id
+            );
+            Ok(())
+        }
+    }
+}
+
+fn cmd_catalog(core: &Core, cmd: CatalogCmd) -> Result<(), CoreError> {
+    match cmd {
+        CatalogCmd::Refresh { provider } => {
+            let rt = tokio::runtime::Runtime::new()
+                .map_err(|e| CoreError::Proxy(format!("failed to start tokio runtime: {e}")))?;
+            let count = rt.block_on(core.refresh_provider_catalog(provider.as_deref()))?;
+            println!("Refreshed {count} catalog model(s).");
+            Ok(())
+        }
+    }
 }
 
 fn cmd_model_map(core: &Core, cmd: ModelMapCmd) -> Result<(), CoreError> {
