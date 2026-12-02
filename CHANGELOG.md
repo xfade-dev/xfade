@@ -2,6 +2,16 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## v0.17.0 — 2026-12-02
+
+### Routing Execution Unification & Hot-Path Caching
+- **feat(core,router)**: Introduce unified `ExecutionPlan` & `ExplainResult` (`router/execution.rs`) so proxy forwarding (`forward.rs`) and `Core::explain_route` share the exact same candidate ordering, `tool='*'` route-membership filtering (R3), circuit filtering, and `503` `unavailable_cb_keys` reporting. Add `proxy_state.routing_v2_exec` kill-switch with `xfade proxy routing-v2 on|off|status` and `xfade route exec-diff`.
+- **feat(core,cache)**: Add `RoutingState` snapshot cache (`router/state.rs`) invalidated by `(PRAGMA data_version, Database::routing_gen())` across all routing write paths, eliminating repeated per-request SQLite queries on the hot path; fall back gracefully to `RoutingState::empty()` if initial load fails.
+- **feat(core,context-hold)**: Move `ContextHold` to `ProxyService` (`router/execution.rs` + `HoldFailureGuard`) so session provider stickiness persists across requests until turn-boundary failure or TTL expiry, removing stateless per-request `DbRouteResolver.context_hold` and `is_turn_boundary`.
+- **feat(gui,routes)**: Add `get_tool_routes` / `set_tool_routes` Tauri commands, tool selector and fallback warning in `RoutesEditor.tsx`, and `ExplainResult` trace view in `ModelMapEditor.tsx`.
+- **fix(core,plan)**: Exempt `PlanOrigin::Undo` from `TIER_DOWNGRADE` checks so `route undo` can always restore pre-apply snapshots, and downgrade `PlanOrigin::Manual` `TIER_DOWNGRADE` from `Error` to `Warning` while keeping `Preset`/`AutoRule`/`AiAssisted` enforced.
+- **test(cli,guard)**: Add `route_contract` (C1–C10) and `failover_robustness` (F1–F5) integration suites using shared mock harness (`tests/common/mod.rs`), and make `scripts/ci/isolation-guard.sh` tolerate pre-existing local port `24860` listeners.
+
 ## v0.16.2 — 2026-11-30
 
 ### Breaking
