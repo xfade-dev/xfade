@@ -484,3 +484,59 @@ fn builtin_templates_json_parses_and_covers_every_tier() {
         );
     }
 }
+
+#[test]
+fn candidate_models_for_rule_ranks_preferred_then_tier_then_rest() {
+    let tpl = find_builtin_template("claude-code-standard").unwrap();
+    let sonnet_rule = tpl
+        .rules
+        .iter()
+        .find(|r| r.client_alias == "sonnet")
+        .unwrap();
+    let catalog = vec![
+        "deepseek-chat".to_string(),
+        "claude-opus-4-5".to_string(),
+        "claude-sonnet-4".to_string(),
+        "claude-sonnet-5-5".to_string(),
+        "gpt-5".to_string(),
+    ];
+    let ranked = candidate_models_for_rule(&tpl, sonnet_rule, &catalog);
+    assert_eq!(ranked[0], "claude-sonnet-5-5");
+    assert_eq!(ranked[1], "claude-sonnet-4");
+    assert!(ranked.contains(&"deepseek-chat".to_string()));
+    assert_eq!(ranked.len(), catalog.len());
+}
+
+#[test]
+fn resolve_template_auto_mix_routes_fast_to_local_and_flagship_to_active_cloud() {
+    let tpl = find_builtin_template("claude-code-standard").unwrap();
+    let mut cloud = Provider::new(
+        "devops",
+        ToolKind::ClaudeCode,
+        Some("https://stargate.example.com".into()),
+    );
+    cloud.is_active = true;
+    let local = Provider::new(
+        "local-proxy",
+        ToolKind::ClaudeCode,
+        Some("http://127.0.0.1:24860".into()),
+    );
+
+    let mut catalogs = std::collections::HashMap::new();
+    catalogs.insert(
+        "devops".to_string(),
+        vec![
+            "claude-opus-5-5".to_string(),
+            "claude-sonnet-5-5".to_string(),
+        ],
+    );
+    catalogs.insert("local-proxy".to_string(), vec!["claude-haiku-5-5".to_string()]);
+
+    let resolved = resolve_template_auto_mix(&tpl, &[cloud, local], &catalogs);
+    let opus = resolved.iter().find(|r| r.client_alias == "opus").unwrap();
+    let haiku = resolved.iter().find(|r| r.client_alias == "haiku").unwrap();
+    assert_eq!(opus.provider_id, "devops");
+    assert_eq!(opus.upstream_model, "claude-opus-5-5");
+    assert_eq!(haiku.provider_id, "local-proxy");
+    assert_eq!(haiku.upstream_model, "claude-haiku-5-5");
+}

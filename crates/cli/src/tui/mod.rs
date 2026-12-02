@@ -161,6 +161,7 @@ fn event_loop(
                 Ok(models) => {
                     mprobe_ok += 1;
                     mprobe_total += models.len();
+                    let _ = core.db().upsert_provider_catalog_batch(&id, &models);
                     app.model_probes
                         .insert(id, ModelProbeResult::Models(models));
                 }
@@ -175,7 +176,11 @@ fn event_loop(
             model_drained = true;
         }
         if model_drained {
-            app.model_map_template_refresh_preview();
+            if app.model_map.is_some() {
+                app.model_map_refresh_matrix(core);
+                app.model_map_template_refresh_preview();
+                app.model_map_template_refresh_plan(core);
+            }
             dirty = true;
             if app.model_probing.is_empty() {
                 let n = mprobe_ok + mprobe_fail;
@@ -292,6 +297,10 @@ fn event_loop(
                 .model_map
                 .as_ref()
                 .is_some_and(|mm| mm.suggest_overlay.is_some());
+            let in_unmatched = app
+                .model_map
+                .as_ref()
+                .is_some_and(|mm| mm.unmatched_overlay.is_some());
             if is_editing {
                 match key.code {
                     KeyCode::Esc => app.cancel_edit(),
@@ -305,17 +314,85 @@ fn event_loop(
                     _ => {}
                 }
             } else if in_template {
-                match key.code {
-                    KeyCode::Esc | KeyCode::Char('q') => app.model_map_close_template(),
-                    KeyCode::Char('j') | KeyCode::Down => app.model_map_template_step_tpl(true),
-                    KeyCode::Char('k') | KeyCode::Up => app.model_map_template_step_tpl(false),
-                    KeyCode::Left => app.model_map_template_cycle_provider(false),
-                    KeyCode::Right => app.model_map_template_cycle_provider(true),
-                    KeyCode::Char(' ') => app.model_map_template_toggle_mode(),
-                    KeyCode::Char('p') => start_model_probes(core, &mut app, &model_probe_tx),
-                    KeyCode::Char('s') => app.model_map_template_sync(),
-                    KeyCode::Enter => app.model_map_template_apply(core),
-                    _ => {}
+                let row_focused = app
+                    .model_map
+                    .as_ref()
+                    .and_then(|mm| mm.template_picker.as_ref())
+                    .is_some_and(|tp| tp.selected_row.is_some());
+                if row_focused {
+                    match key.code {
+                        KeyCode::Esc => app.model_map_template_exit_row_focus(),
+                        KeyCode::Char('q') => app.model_map_close_template(),
+                        KeyCode::Tab => app.model_map_template_toggle_focus(),
+                        KeyCode::Char('j') | KeyCode::Down => app.model_map_template_row_step(true),
+                        KeyCode::Char('k') | KeyCode::Up => app.model_map_template_row_step(false),
+                        KeyCode::Left => {
+                            app.model_map_template_row_cycle_model(Some(core), false);
+                        }
+                        KeyCode::Right => {
+                            app.model_map_template_row_cycle_model(Some(core), true);
+                        }
+                        KeyCode::Char('v') | KeyCode::Char('[') => {
+                            app.model_map_template_row_cycle_provider(Some(core), false);
+                        }
+                        KeyCode::Char(']') => {
+                            app.model_map_template_row_cycle_provider(Some(core), true);
+                        }
+                        KeyCode::Char('x') | KeyCode::Backspace => {
+                            app.model_map_template_row_clear(Some(core));
+                        }
+                        KeyCode::Char(' ') => {
+                            app.model_map_template_toggle_mode();
+                            app.model_map_template_refresh_plan(core);
+                        }
+                        KeyCode::Char('f') => {
+                            app.model_map_template_toggle_force(Some(core));
+                        }
+                        KeyCode::Char('p') => {
+                            probe_template_target(core, &mut app, &model_probe_tx);
+                        }
+                        KeyCode::Enter => app.model_map_template_apply(core),
+                        _ => {}
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Esc | KeyCode::Char('q') => app.model_map_close_template(),
+                        KeyCode::Tab => app.model_map_template_toggle_focus(),
+                        KeyCode::Char('j') | KeyCode::Down => {
+                            app.model_map_template_step_tpl(true);
+                            app.model_map_template_refresh_plan(core);
+                        }
+                        KeyCode::Char('k') | KeyCode::Up => {
+                            app.model_map_template_step_tpl(false);
+                            app.model_map_template_refresh_plan(core);
+                        }
+                        KeyCode::Left => {
+                            app.model_map_template_cycle_provider(false);
+                            app.model_map_template_refresh_plan(core);
+                            maybe_auto_probe_template_provider(core, &mut app, &model_probe_tx);
+                        }
+                        KeyCode::Right => {
+                            app.model_map_template_cycle_provider(true);
+                            app.model_map_template_refresh_plan(core);
+                            maybe_auto_probe_template_provider(core, &mut app, &model_probe_tx);
+                        }
+                        KeyCode::Char(' ') => {
+                            app.model_map_template_toggle_mode();
+                            app.model_map_template_refresh_plan(core);
+                        }
+                        KeyCode::Char('f') => {
+                            app.model_map_template_toggle_force(Some(core));
+                        }
+                        KeyCode::Char('p') => {
+                            probe_template_target(core, &mut app, &model_probe_tx);
+                        }
+                        KeyCode::Char('s') => {
+                            app.model_map_template_sync();
+                            app.model_map_template_refresh_plan(core);
+                        }
+                        KeyCode::Enter => app.model_map_template_apply(core),
+                        _ => {}
+                    }
                 }
             } else if in_profile {
                 let saving = app
@@ -357,6 +434,19 @@ fn event_loop(
                     KeyCode::Enter => app.model_map_suggest_commit(core),
                     _ => {}
                 }
+            } else if in_unmatched {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => app.model_map_close_unmatched_fix(),
+                    KeyCode::Char('j') | KeyCode::Down => app.model_map_unmatched_step(true),
+                    KeyCode::Char('k') | KeyCode::Up => app.model_map_unmatched_step(false),
+                    KeyCode::Left => app.model_map_unmatched_cycle_model(false),
+                    KeyCode::Right => app.model_map_unmatched_cycle_model(true),
+                    KeyCode::Tab => app.model_map_unmatched_cycle_provider(true),
+                    KeyCode::BackTab => app.model_map_unmatched_cycle_provider(false),
+                    KeyCode::Char(' ') => app.model_map_unmatched_toggle_mode(),
+                    KeyCode::Enter => app.model_map_unmatched_commit(core),
+                    _ => {}
+                }
             } else {
                 match key.code {
                     KeyCode::Esc | KeyCode::Char('q') => app.cancel_edit(),
@@ -366,7 +456,12 @@ fn event_loop(
                     KeyCode::Char('e') | KeyCode::Enter => app.model_map_start_edit(),
                     KeyCode::Char('d') => app.model_map_delete(core),
                     KeyCode::Char(' ') => app.model_map_toggle_merge(core),
-                    KeyCode::Char('t') => app.model_map_open_template(),
+                    KeyCode::Char('t') => {
+                        app.model_map_open_template();
+                        app.model_map_template_refresh_plan(core);
+                        maybe_auto_probe_template_provider(core, &mut app, &model_probe_tx);
+                    }
+                    KeyCode::Char('f') => app.model_map_open_unmatched_fix(core),
                     KeyCode::Char('p') => app.model_map_open_profile(core),
                     KeyCode::Char('?') => app.model_map_open_explain(core),
                     KeyCode::Char('g') => app.model_map_open_suggest(core),
@@ -527,10 +622,67 @@ fn load_stats(core: &Core, tool: &ToolKind) -> Vec<StatsRow> {
 /// instead of popping up a dialog for every provider in the list.
 type ModelProbeSender = mpsc::Sender<(ToolKind, String, std::result::Result<Vec<String>, String>)>;
 
+fn maybe_auto_probe_template_provider(
+    core: &Core,
+    app: &mut App,
+    model_probe_tx: &ModelProbeSender,
+) {
+    let Some(pid) = app
+        .model_map
+        .as_ref()
+        .and_then(|mm| {
+            mm.template_picker
+                .as_ref()
+                .and_then(|tp| mm.provider_choices.get(tp.provider_idx))
+        })
+        .filter(|p| p.as_str() != "*")
+        .cloned()
+    else {
+        return;
+    };
+    if app.model_probing.contains(&pid) {
+        return;
+    }
+    if matches!(
+        app.model_probes.get(&pid),
+        Some(ModelProbeResult::Models(m)) if !m.is_empty()
+    ) || matches!(app.model_probes.get(&pid), Some(ModelProbeResult::Failed(_)))
+    {
+        return;
+    }
+    start_model_probes_for(core, app, model_probe_tx, Some(&pid), true);
+}
+
+fn probe_template_target(core: &Core, app: &mut App, model_probe_tx: &ModelProbeSender) {
+    let target = app
+        .model_map
+        .as_ref()
+        .and_then(|mm| {
+            mm.template_picker
+                .as_ref()
+                .and_then(|tp| mm.provider_choices.get(tp.provider_idx))
+        })
+        .filter(|p| p.as_str() != "*")
+        .cloned();
+    start_model_probes_for(core, app, model_probe_tx, target.as_deref(), false);
+}
+
 fn start_model_probes(core: &Core, app: &mut App, model_probe_tx: &ModelProbeSender) {
+    start_model_probes_for(core, app, model_probe_tx, None, false);
+}
+
+fn start_model_probes_for(
+    core: &Core,
+    app: &mut App,
+    model_probe_tx: &ModelProbeSender,
+    only_provider: Option<&str>,
+    quiet_if_unprobeable: bool,
+) {
     let candidates: Vec<_> = app
         .providers
         .iter()
+        .filter(|p| only_provider.is_none_or(|pid| p.id == pid))
+        .filter(|p| !app.model_probing.contains(&p.id))
         .filter(|p| {
             p.base_url
                 .as_deref()
@@ -540,7 +692,9 @@ fn start_model_probes(core: &Core, app: &mut App, model_probe_tx: &ModelProbeSen
         .collect();
 
     if candidates.is_empty() {
-        app.message = Some("no probeable provider for /v1/models".into());
+        if !quiet_if_unprobeable {
+            app.message = Some("no probeable provider for /v1/models".into());
+        }
         return;
     }
 

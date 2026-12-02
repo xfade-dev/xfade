@@ -116,14 +116,16 @@ fn resolve_existing_templates_path(
     }
     if let Some(legacy_path) = legacy {
         if legacy_path.exists() {
-            static WARNED: std::sync::Once = std::sync::Once::new();
-            WARNED.call_once(|| {
-                eprintln!(
-                    "[xfade] warning: loading custom model_map_templates.json from legacy path {}; new writes go to {}",
-                    legacy_path.display(),
-                    primary.display()
-                );
-            });
+            if !crate::store::secrets::StderrHintGuard::is_suppressed() {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| {
+                    eprintln!(
+                        "[xfade] warning: loading custom model_map_templates.json from legacy path {}; new writes go to {}",
+                        legacy_path.display(),
+                        primary.display()
+                    );
+                });
+            }
             return legacy_path.to_path_buf();
         }
     }
@@ -141,7 +143,8 @@ mod sync;
 use matching::*;
 
 pub use matching::{
-    infer_vendor_key, resolve_template_for_provider, resolve_template_with_provider,
+    candidate_models_for_rule, infer_vendor_key, resolve_template_auto_mix,
+    resolve_template_for_provider, resolve_template_with_provider,
 };
 pub use sync::{
     derive_templates_from_openrouter_bytes, model_map_templates_path,

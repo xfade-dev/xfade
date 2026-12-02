@@ -385,3 +385,170 @@ pub fn resolve_template_with_provider(
     let base_url = provider.and_then(|p| p.base_url.as_deref());
     resolve_template_for_provider(template, provider_id, base_url, discovered_models)
 }
+
+fn is_local_provider_url(url: Option<&str>) -> bool {
+    let lower = url.unwrap_or("").to_ascii_lowercase();
+    lower.contains("127.0.0.1") || lower.contains("localhost") || lower.contains(":11434")
+}
+
+/// Enumerate eligible upstream model candidates from `discovered_models` for a
+/// single template rule, ordered from best automatic match to broader fallback
+/// models on the same provider so interactive editors can cycle cleanly.
+pub fn candidate_models_for_rule(
+    template: &ModelMapTemplate,
+    rule: &TemplateAliasRule,
+    discovered_models: &[String],
+) -> Vec<String> {
+    if discovered_models.is_empty() {
+        return Vec::new();
+    }
+    let allow_downgrade = template.id == "cost-saver";
+    let expected_vendor = template_primary_vendor(&template.id);
+    let mut ranked: Vec<(u8, usize, String)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    // 1. Preferred pattern matches
+    for (pat_idx, pat) in rule.preferred_patterns.iter().enumerate() {
+        let p = pat.to_ascii_lowercase();
+        for cand in discovered_models {
+            if !is_vendor_allowed(cand, expected_vendor) {
+                continue;
+            }
+            if !allow_downgrade && is_cross_tier_downgrade(cand, rule.tier) {
+                continue;
+            }
+            let c = cand.to_ascii_lowercase();
+            let tail = c.rsplit('/').next().unwrap_or(&c);
+            let sub = if c == p {
+                Some(0usize)
+            } else if tail == p {
+                Some(1usize)
+            } else if tail.starts_with(&p) {
+                Some(2usize)
+            } else if c.contains(&p) {
+                Some(3usize)
+            } else {
+                None
+            };
+            if let Some(sub_rank) = sub {
+                if seen.insert(cand.clone()) {
+                    ranked.push((0, pat_idx * 10 + sub_rank, cand.clone()));
+                }
+            }
+        }
+    }
+
+    // 2. Same-tier models matching expected vendor, then any vendor (for multi-model gateways)
+    for (bucket, require_vendor) in [(1u8, true), (2u8, false)] {
+        for cand in discovered_models {
+            if seen.contains(cand) {
+                continue;
+            }
+            if require_vendor && !is_vendor_allowed(cand, expected_vendor) {
+                continue;
+            }
+            let inferred = crate::model_alias::normalize_model("*", cand).inferred_tier;
+            if inferred == Some(rule.tier) {
+                seen.insert(cand.clone());
+                ranked.push((bucket, 0, cand.clone()));
+            }
+        }
+    }
+
+    // 3. Remaining models from catalog so user can always override manually
+    for cand in discovered_models {
+        if seen.insert(cand.clone()) {
+            ranked.push((3, 0, cand.clone()));
+        }
+    }
+
+    ranked.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| {
+                let (va, da) = extract_version_key(&a.2);
+                let (vb, db) = extract_version_key(&b.2);
+                vb.cmp(&va).then_with(|| db.cmp(&da))
+            })
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    ranked.into_iter().map(|(_, _, m)| m).collect()
+}
+
+/// Resolve every rule in `template` across all registered `providers` (`*` Auto-Mix),
+/// choosing the best `(provider_id, upstream_model)` per rule based on probed
+/// catalogs, active/local affinity (for `cost-saver` or `Fast`/`Aux` rules), and
+/// vendor fallbacks.
+pub fn resolve_template_auto_mix(
+    template: &ModelMapTemplate,
+    providers: &[Provider],
+    catalogs: &std::collections::HashMap<String, Vec<String>>,
+) -> Vec<ResolvedTemplateRule> {
+    if providers.is_empty() {
+        return resolve_template_for_provider(template, "*", None, &[]);
+    }
+
+    let per_provider: Vec<(&Provider, Vec<ResolvedTemplateRule>)> = providers
+        .iter()
+        .map(|p| {
+            let cat = catalogs.get(&p.id).map(Vec::as_slice).unwrap_or(&[]);
+            (
+                p,
+                resolve_template_with_provider(template, Some(p), &p.id, cat),
+            )
+        })
+        .collect();
+
+    template
+        .rules
+        .iter()
+        .enumerate()
+        .map(|(rule_idx, rule)| {
+            let mut best: Option<((u8, u8, u8, usize), ResolvedTemplateRule)> = None;
+            for (prov_idx, (p, resolved_rules)) in per_provider.iter().enumerate() {
+                let Some(cand) = resolved_rules.get(rule_idx) else {
+                    continue;
+                };
+                if cand.upstream_model.trim().is_empty() {
+                    continue;
+                }
+                let src_score: u8 = match cand.match_source {
+                    MatchSource::ProbeExact => 3,
+                    MatchSource::ProbeTier => 2,
+                    MatchSource::Fallback => 1,
+                    MatchSource::Unmatched => 0,
+                };
+                let is_local = is_local_provider_url(p.base_url.as_deref());
+                let affinity_score: u8 = if template.id == "cost-saver"
+                    || matches!(rule.tier, Tier::Fast | Tier::Aux)
+                {
+                    if is_local {
+                        2
+                    } else if p.is_active {
+                        1
+                    } else {
+                        0
+                    }
+                } else if p.is_active {
+                    2
+                } else if !is_local {
+                    1
+                } else {
+                    0
+                };
+                let official_penalty: u8 = u8::from(p.base_url.is_some());
+                let key = (src_score, affinity_score, official_penalty, usize::MAX - prov_idx);
+                if best.as_ref().is_none_or(|(best_key, _)| key > *best_key) {
+                    best = Some((key, cand.clone()));
+                }
+            }
+            best.map(|(_, r)| r).unwrap_or_else(|| ResolvedTemplateRule {
+                client_alias: rule.client_alias.clone(),
+                provider_id: "*".to_string(),
+                upstream_model: String::new(),
+                tier: rule.tier,
+                match_source: MatchSource::Unmatched,
+            })
+        })
+        .collect()
+}

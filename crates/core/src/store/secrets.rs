@@ -5,7 +5,7 @@ use std::sync::{Mutex, RwLock};
 
 static SUPPRESS_STDERR_HINTS: AtomicBool = AtomicBool::new(false);
 
-/// RAII guard that suppresses `eprintln!` keychain-wait hints on stderr while
+/// RAII guard that suppresses `eprintln!` hints and warnings on stderr while
 /// active (e.g., while the TUI owns the alternate screen in raw mode).
 pub struct StderrHintGuard {
     prev: bool,
@@ -15,6 +15,10 @@ impl StderrHintGuard {
     pub fn suppress() -> Self {
         let prev = SUPPRESS_STDERR_HINTS.swap(true, Ordering::Relaxed);
         Self { prev }
+    }
+
+    pub fn is_suppressed() -> bool {
+        SUPPRESS_STDERR_HINTS.load(Ordering::Relaxed)
     }
 }
 
@@ -805,6 +809,16 @@ mod tests {
             vault.get("xfade/claude/office").unwrap(),
             "sk-legacy-office"
         );
+    }
+
+    #[test]
+    fn stderr_hint_guard_toggles_and_restores_suppression() {
+        let before = StderrHintGuard::is_suppressed();
+        {
+            let _guard = StderrHintGuard::suppress();
+            assert!(StderrHintGuard::is_suppressed());
+        }
+        assert_eq!(StderrHintGuard::is_suppressed(), before);
     }
 
     #[test]

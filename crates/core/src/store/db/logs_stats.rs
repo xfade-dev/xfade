@@ -28,6 +28,40 @@ impl Database {
         Ok(out)
     }
 
+    /// List recently observed 2xx models per `provider_id` within the last `days`,
+    /// ordered by successful request count descending.
+    pub fn list_successful_provider_models(
+        &self,
+        days: u32,
+    ) -> Result<std::collections::BTreeMap<String, Vec<String>>> {
+        let cutoff = (OffsetDateTime::now_utc() - time::Duration::days(days as i64))
+            .format(&Rfc3339)
+            .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string());
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT provider_id, model, COUNT(*) AS cnt
+             FROM request_logs
+             WHERE status >= 200
+               AND status < 300
+               AND provider_id IS NOT NULL
+               AND provider_id != ''
+               AND model IS NOT NULL
+               AND model != ''
+               AND ts >= ?1
+             GROUP BY provider_id, model
+             ORDER BY provider_id ASC, cnt DESC, model ASC",
+        )?;
+        let mut rows = stmt.query(params![cutoff])?;
+        let mut out: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            let pid: String = row.get(0)?;
+            let model: String = row.get(1)?;
+            out.entry(pid).or_default().push(model);
+        }
+        Ok(out)
+    }
+
     pub fn insert_request_log(&self, log: &RequestLog) -> Result<()> {
         let conn = self.conn();
         conn.execute(

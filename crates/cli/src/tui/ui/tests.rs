@@ -814,3 +814,163 @@ fn gateway_metrics_displays_cache_hit_rate() {
     );
     assert!(text.contains("500 write"), "cache write:\n{text}");
 }
+
+#[test]
+fn model_map_template_long_alias_recommended_and_diff_fit_in_90x24() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("agy-gw", ToolKind::Agy, Some("http://gw:3000".into())),
+        Some("sk-agy"),
+    )
+    .unwrap();
+    core.db()
+        .upsert_provider_catalog_batch(
+            "agy-gw",
+            &[
+                "gemini-3.1-pro-high".into(),
+                "gemini-3.1-flash-lite-preview".into(),
+                "claude-sonnet-4-6".into(),
+            ],
+        )
+        .unwrap();
+
+    let mut app = App::new(ToolKind::Agy, &core);
+    app.start_model_map(&core);
+    app.model_map_open_template();
+    app.model_map_template_refresh_plan(&core);
+
+    let backend = TestBackend::new(90, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(text.contains("[recommended]"), "missing badge:\n{text}");
+    assert!(text.contains("Diff (v2):"), "missing diff summary:\n{text}");
+    assert!(
+        text.contains("[probe]") || text.contains("[tier]"),
+        "missing probe/tier source badge:\n{text}"
+    );
+
+    // Cycle to 7-rule cost-saver template and focus the last row -> scroll window + Diff stay visible
+    let cs_idx = app
+        .model_map
+        .as_ref()
+        .unwrap()
+        .template_picker
+        .as_ref()
+        .unwrap()
+        .templates
+        .iter()
+        .position(|t| t.id == "cost-saver")
+        .unwrap();
+    {
+        let tp = app
+            .model_map
+            .as_mut()
+            .unwrap()
+            .template_picker
+            .as_mut()
+            .unwrap();
+        tp.template_idx = cs_idx;
+    }
+    app.model_map_template_refresh_preview();
+    app.model_map_template_refresh_plan(&core);
+    app.model_map_template_toggle_focus();
+    for _ in 0..6 {
+        app.model_map_template_row_step(true);
+    }
+
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let cs_text = buffer_text(&terminal);
+    assert!(
+        cs_text.contains("Diff (v2):"),
+        "Diff must remain visible on 90x24 with 7 rules:\n{cs_text}"
+    );
+    assert!(
+        cs_text.contains("▸"),
+        "focused row must remain visible in scroll window:\n{cs_text}"
+    );
+}
+
+#[test]
+fn model_map_unmatched_banner_and_fix_overlay_render_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("glm", ToolKind::ClaudeCode, Some("http://gw:3000".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    core.db()
+        .upsert_provider_catalog_batch("glm", &["glm-4.6".into()])
+        .unwrap();
+    core.db()
+        .insert_request_log(&xfade_core::store::db::RequestLog {
+            ts: "2099-01-01T00:00:00Z".to_string(),
+            endpoint: "/v1/messages".into(),
+            model: Some("weird-model-x".into()),
+            provider_id: "glm".into(),
+            tool: "claude".into(),
+            status: 400,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            cached_prompt_tokens: 0,
+            cache_write_tokens: 0,
+            duration_ms: 40,
+            error: Some("unmatched".into()),
+            session_id: None,
+            cost_usd_micros: 0,
+            route_match_status: Some("unmatched".into()),
+            matched_tier: None,
+            match_layer: None,
+        })
+        .unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+
+    let backend = TestBackend::new(90, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(
+        text.contains("1 (1 models — [f] fix)"),
+        "expected actionable unmatched banner:\n{text}"
+    );
+
+    app.model_map_open_unmatched_fix(&core);
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let fix_text = buffer_text(&terminal);
+    assert!(fix_text.contains("Model Map · Fix Unmatched Models"));
+    assert!(fix_text.contains("weird-model-x"));
+}
+
+#[test]
+fn model_map_footer_fits_in_80_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("glm", ToolKind::ClaudeCode, Some("http://gw:3000".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+
+    let backend = TestBackend::new(80, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let mm_text = buffer_text(&terminal);
+    assert!(
+        mm_text.contains("Esc back"),
+        "Model Map footer truncated at 80 cols:\n{mm_text}"
+    );
+
+    app.model_map_open_template();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let tp_text = buffer_text(&terminal);
+    assert!(
+        tp_text.contains("Esc back"),
+        "Template Picker footer truncated at 80 cols:\n{tp_text}"
+    );
+}

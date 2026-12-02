@@ -1504,3 +1504,44 @@ fn test_tier_routing_v2_migration_is_lossless_and_idempotent() {
     assert_eq!(db2.list_tier_routes(Some("*")).unwrap().len(), 1);
     assert_eq!(db2.list_model_overrides(Some("*")).unwrap().len(), 3);
 }
+
+#[test]
+fn list_successful_provider_models_orders_by_2xx_frequency() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&dir.path().join("db.sqlite")).unwrap();
+    let now = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+
+    for (model, status) in [
+        ("claude-sonnet-4-5", 200),
+        ("claude-sonnet-4-5", 200),
+        ("claude-opus-4-5", 200),
+        ("bad-model", 500),
+    ] {
+        db.insert_request_log(&RequestLog {
+            ts: now.clone(),
+            endpoint: "/v1/messages".into(),
+            model: Some(model.into()),
+            provider_id: "devops".into(),
+            tool: "claude".into(),
+            status,
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            cached_prompt_tokens: 0,
+            cache_write_tokens: 0,
+            duration_ms: 100,
+            error: None,
+            session_id: None,
+            cost_usd_micros: 0,
+            route_match_status: Some("matched".into()),
+            matched_tier: None,
+            match_layer: None,
+        })
+        .unwrap();
+    }
+
+    let map = db.list_successful_provider_models(7).unwrap();
+    let models = &map["devops"];
+    assert_eq!(models, &vec!["claude-sonnet-4-5".to_string(), "claude-opus-4-5".to_string()]);
+}
