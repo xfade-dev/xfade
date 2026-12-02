@@ -2,6 +2,14 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## v0.18.2 — 2026-12-02
+
+### Tier-First Model Map Template Blueprints
+- **feat(core,templates)**: Redesign built-in `model_map_templates.json` around Tier-first best-practice blueprints (`flagship`, `balanced`, `fast`, `aux`) with `role_hint` and `recommended_model` fields: add `hybrid-flagship-aux`, convert `codex-standard`, `agy-gemini`, and `cost-saver` to all-4-tier rules (removing legacy `o3`/`o4-mini`/`gpt-5`/`gemini-2.5-*` lock-in), and enrich `claude-code-standard`.
+- **feat(core,matching)**: Fall back to compatible `recommended_model` presets (`MatchSource::Fallback`) when a provider catalog has not been probed yet, cascade `cost-saver` tiers (`Flagship → Balanced → Fast`) on partial catalogs, and rank clean canonical model IDs ahead of channel wrappers (`-azure`, `-bedrock`, `-vertex`, `:free`, `:beta`, `:extended`) and pre-release variants (`-preview`, `-exp`, `-alpha`, `-beta`, `-latest`).
+- **feat(core,sync)**: Populate `rule.recommended_model` during OpenRouter catalog template derivation (`derive_templates_from_openrouter_bytes`).
+- **feat(tui,model-map)**: Render `tier (role_hint)` / `alias [tier]` labels, `[preset]` badges for unprobed presets, `+{n} ovr` override counts in `Diff (v2)`, and `[p]` probe-and-replace hints in the Template Picker.
+
 ## v0.18.1 — 2026-12-02
 
 ### Model Map UX Overhaul & Raw-Mode Fix
