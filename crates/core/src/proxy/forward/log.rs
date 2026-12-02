@@ -4,6 +4,7 @@ use super::*;
 /// (token accumulation + handover attribution). Best-effort: errors are
 /// swallowed (the proxy must not fail a successful forward because logging
 /// failed).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn log_request(
     svc: &ProxyService,
     session_id: Option<&str>,
@@ -40,6 +41,7 @@ pub(super) struct RouteLogMeta {
     pub(super) match_layer: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn log_request_full(
     svc: &ProxyService,
     session_id: Option<&str>,

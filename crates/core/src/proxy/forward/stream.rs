@@ -1,5 +1,6 @@
 use super::*;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn make_robust_stream<S>(
     stream: S,
     idle_timeout: Duration,
@@ -136,6 +137,7 @@ where
 }
 
 /// Handle committed streaming response with buffering flusher and post-commit idle/interruption wrapper.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn handle_success_streaming_committed<S>(
     svc: &ProxyService,
     session_id: Option<&str>,
@@ -422,6 +424,7 @@ pub(super) fn push_head_and_tail(head: &Mutex<Vec<u8>>, tail: &Mutex<Vec<u8>>, c
 ///
 /// The logging happens as a side effect of the stream being driven to
 /// completion by axum/the client.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn make_tapped_streaming_body_with_flag<S>(
     stream: S,
     head: Arc<Mutex<Vec<u8>>>,

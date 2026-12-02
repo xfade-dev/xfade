@@ -1,6 +1,7 @@
 use super::*;
 
 /// Handle successful non-streaming response from verified pre-commit bytes.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_success_non_streaming(
     svc: &ProxyService,
     session_id: Option<&str>,
@@ -152,6 +153,7 @@ pub(super) fn qualifies_for_4xx_failover(status: StatusCode, body: &[u8]) -> boo
 /// route (429/5xx always; a qualifying 4xx only when `failover_4xx` is on).
 /// A continuing route is also recorded as a circuit-breaker failure; a
 /// passthrough 4xx is not.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_upstream_error(
     svc: &ProxyService,
     session_id: Option<&str>,
@@ -246,6 +248,7 @@ impl Drop for ProbeGuard<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_unavailable_503_response(
     svc: &ProxyService,
     session_id: Option<&str>,
@@ -394,9 +397,7 @@ pub(super) async fn run_streaming_pre_commit(
     }
 }
 
-/// Execute the failover loop: try each route in order, skipping open circuits.
-/// Returns the final response (success or last error).
-#[allow(clippy::too_many_arguments)]
+/// Releases the session `ContextHold` entry when a route attempt fails or exits early.
 pub(super) struct HoldFailureGuard<'a> {
     hold: &'a Mutex<crate::router::execution::ContextHold>,
     key: Option<&'a (String, String, String)>,
@@ -436,6 +437,8 @@ pub(super) struct ForwardCtx<'a> {
     pub(super) hold_window: Duration,
 }
 
+/// Execute the failover loop: try each route in order, skipping open circuits.
+/// Returns the final response (success or last error).
 pub(super) async fn failover_loop(ctx: ForwardCtx<'_>) -> Response {
     let ForwardCtx {
         svc,
@@ -1250,6 +1253,7 @@ pub(super) async fn failover_loop(ctx: ForwardCtx<'_>) -> Response {
 
 // ── Main forward entry point ───────────────────────────────────────────────
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn forward_with_failover(
     svc: &ProxyService,
     method: &str,
