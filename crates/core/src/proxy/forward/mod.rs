@@ -1,13 +1,5 @@
 //! HTTP forward pipeline: routes resolution → body conversion → upstream
 //! request → streaming/non-streaming response handling → failover.
-//!
-//! # Clippy allowances
-//!
-//! Forward-pipeline functions naturally have many params (svc/headers/body/endpoint/model/route_id/...).
-//! The `result_large_err` / `type_complexity` lints are resolved via named types (`ResolvedRoutes`,
-//! `PreparedBodies`) and `Box<Response>`; only `too_many_arguments` remains allowed, as the
-//! forwarding scenario is inherently parameter-heavy:
-#![allow(clippy::too_many_arguments)]
 
 use super::auth::ClientIdentity;
 use super::circuit_breaker::CircuitBreaker;

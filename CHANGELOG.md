@@ -2,6 +2,14 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## v0.18.0 — 2026-12-02
+
+### Internal Refactoring & Maintainability
+- **refactor(core,store)**: Split `store/db.rs` into focused submodules under `crates/core/src/store/db/` (`schema_migrations`, `providers`, `routes`, `tokens`, `proxy_state`, `mappings`, `tier_routes`, `overrides`, `catalog`, `snapshots`, `logs_stats`, `repo_maps`, `egress`, `sessions`, `circuits`, `pricing`, `tests`).
+- **refactor(cli)**: Extract CLI arguments into `crates/cli/src/args.rs` and command handlers into `crates/cli/src/commands/*`, keeping `crates/cli/src/main.rs` as a thin entrypoint; split `tui/app.rs` and `tui/ui.rs` into `tui/app/*` and `tui/ui/*`.
+- **refactor(core,proxy)**: Split `proxy/forward.rs` into `crates/core/src/proxy/forward/{mod,convert_glue,log,resolve,stream,execute,tests}.rs`, split `proxy/router.rs` and `proxy/tests.rs` out of `proxy/mod.rs`, group `failover_loop` parameters into `ForwardCtx<'a>`, and narrow `#[allow(clippy::too_many_arguments)]` to individual functions.
+- **refactor(core,templates)**: Extract built-in model map templates into `crates/core/assets/model_map_templates.json` (`include_str!`), split `model_map_templates.rs` into `{mod,matching,sync,tests}.rs`, and add schema/tier coverage tests.
+
 ## v0.17.0 — 2026-12-02
 
 ### Routing Execution Unification & Hot-Path Caching
