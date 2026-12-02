@@ -1262,3 +1262,356 @@ fn model_map_explain_suggest_and_undo_overlays_work() {
         0
     );
 }
+
+#[test]
+fn model_map_hydrates_db_catalog_and_history_into_template_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new(
+            "anthropic",
+            ToolKind::ClaudeCode,
+            Some("https://api.anthropic.com".into()),
+        ),
+        Some("sk-ant"),
+    )
+    .unwrap();
+    core.add_provider(
+        Provider::new(
+            "hist-gw",
+            ToolKind::ClaudeCode,
+            Some("https://hist.example.com".into()),
+        ),
+        Some("sk-hist"),
+    )
+    .unwrap();
+    core.db()
+        .upsert_provider_catalog_batch(
+            "anthropic",
+            &[
+                "claude-opus-5-5".into(),
+                "claude-sonnet-5-5".into(),
+                "claude-haiku-5-5".into(),
+            ],
+        )
+        .unwrap();
+
+    let now = "2099-01-01T00:00:00Z".to_string();
+    core.db()
+        .insert_request_log(&xfade_core::store::db::RequestLog {
+            ts: now,
+            endpoint: "/v1/messages".into(),
+            model: Some("claude-sonnet-4-5".into()),
+            provider_id: "hist-gw".into(),
+            tool: "claude".into(),
+            status: 200,
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            cached_prompt_tokens: 0,
+            cache_write_tokens: 0,
+            duration_ms: 80,
+            error: None,
+            session_id: None,
+            cost_usd_micros: 0,
+            route_match_status: Some("matched".into()),
+            matched_tier: None,
+            match_layer: None,
+        })
+        .unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    assert!(!app.model_probes.contains_key("anthropic"));
+    app.start_model_map(&core);
+
+    // DB catalog hydrated automatically into model_probes
+    assert!(matches!(
+        app.model_probes.get("anthropic"),
+        Some(ModelProbeResult::Models(m)) if m.len() == 3
+    ));
+
+    // Switch template provider onto unprobed hist-gw -> 2xx history resolves sonnet rule
+    app.model_map_open_template();
+    let hist_idx = app
+        .model_map
+        .as_ref()
+        .unwrap()
+        .provider_choices
+        .iter()
+        .position(|p| p == "hist-gw")
+        .unwrap();
+    app.model_map
+        .as_mut()
+        .unwrap()
+        .template_picker
+        .as_mut()
+        .unwrap()
+        .provider_idx = hist_idx;
+    app.model_map_template_refresh_preview();
+
+    let tp = app
+        .model_map
+        .as_ref()
+        .unwrap()
+        .template_picker
+        .as_ref()
+        .unwrap();
+    assert!(tp
+        .preview
+        .iter()
+        .any(|r| r.upstream_model == "claude-sonnet-4-5"));
+}
+
+#[test]
+fn model_map_template_sorts_by_active_tool_and_wildcard_does_auto_mix() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new(
+            "local-ollama",
+            ToolKind::Codex,
+            Some("http://127.0.0.1:11434/v1".into()),
+        ),
+        None,
+    )
+    .unwrap();
+    core.add_provider(
+        Provider::new("openai", ToolKind::Codex, Some("https://api.openai.com".into())),
+        Some("sk-oa"),
+    )
+    .unwrap();
+    core.use_provider(ToolKind::Codex, "openai", true).unwrap();
+    core.db()
+        .upsert_provider_catalog_batch("local-ollama", &["qwen2.5-coder:32b".into()])
+        .unwrap();
+    core.db()
+        .upsert_provider_catalog_batch(
+            "openai",
+            &["gpt-5.3-codex".into(), "gpt-5.1-mini".into()],
+        )
+        .unwrap();
+
+    let mut app = App::new(ToolKind::Codex, &core);
+    app.start_model_map(&core);
+    app.model_map_open_template();
+
+    let tp = app
+        .model_map
+        .as_ref()
+        .unwrap()
+        .template_picker
+        .as_ref()
+        .unwrap();
+    assert_eq!(tp.templates[0].id, "codex-standard");
+
+    // Provider index 0 is "*" (Auto-Mix across registered providers)
+    app.model_map
+        .as_mut()
+        .unwrap()
+        .template_picker
+        .as_mut()
+        .unwrap()
+        .provider_idx = 0;
+    app.model_map_template_refresh_preview();
+    let tp = app
+        .model_map
+        .as_ref()
+        .unwrap()
+        .template_picker
+        .as_ref()
+        .unwrap();
+    assert!(tp.preview.iter().all(|r| !r.upstream_model.is_empty()));
+    assert!(tp.preview.iter().any(|r| r.provider_id == "openai"));
+}
+
+#[test]
+fn model_map_template_inline_row_edit_and_v2_commit_with_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new(
+            "devops",
+            ToolKind::ClaudeCode,
+            Some("https://api.anthropic.com".into()),
+        ),
+        Some("sk-devops"),
+    )
+    .unwrap();
+    core.db()
+        .upsert_provider_catalog_batch(
+            "devops",
+            &[
+                "claude-opus-5-5".into(),
+                "claude-sonnet-5-5".into(),
+                "claude-haiku-5-5".into(),
+                "claude-sonnet-4-5".into(),
+            ],
+        )
+        .unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    app.model_map_open_template();
+    app.model_map_template_refresh_plan(&core);
+    assert!(app
+        .model_map
+        .as_ref()
+        .unwrap()
+        .template_picker
+        .as_ref()
+        .unwrap()
+        .plan_preview
+        .is_some());
+
+    // Enter inline row edit, move to row 1 (sonnet), cycle upstream model
+    app.model_map_template_toggle_focus();
+    app.model_map_template_row_step(true);
+    let before = app
+        .model_map
+        .as_ref()
+        .unwrap()
+        .template_picker
+        .as_ref()
+        .unwrap()
+        .preview[1]
+        .upstream_model
+        .clone();
+    app.model_map_template_row_cycle_model(Some(&core), true);
+    let tp = app
+        .model_map
+        .as_ref()
+        .unwrap()
+        .template_picker
+        .as_ref()
+        .unwrap();
+    assert!(tp.has_manual_edits);
+    assert_ne!(tp.preview[1].upstream_model, before);
+    let edited_sonnet = tp.preview[1].upstream_model.clone();
+
+    // Apply writes BOTH v2 tier_routes and v1 model_mappings
+    app.model_map_template_apply(&core);
+    assert!(app.model_map.as_ref().unwrap().template_picker.is_none());
+    assert_eq!(app.model_map.as_ref().unwrap().rows.len(), 3);
+    let v2_cells = core
+        .db()
+        .list_tier_routes(Some(ToolKind::ClaudeCode.as_str()))
+        .unwrap();
+    assert_eq!(v2_cells.len(), 3);
+    assert!(v2_cells.iter().any(|c| c.upstream_model == edited_sonnet));
+
+    // Undo rolls back v2 matrix
+    app.model_map_undo(&core);
+    let after_undo = core
+        .db()
+        .list_tier_routes(Some(ToolKind::ClaudeCode.as_str()))
+        .unwrap();
+    assert_eq!(after_undo.len(), 0);
+}
+
+#[test]
+fn model_map_unmatched_quick_fix_commits_tier_and_override_with_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new(
+            "devops",
+            ToolKind::ClaudeCode,
+            Some("https://api.anthropic.com".into()),
+        ),
+        Some("sk-devops"),
+    )
+    .unwrap();
+    core.db()
+        .upsert_provider_catalog_batch(
+            "devops",
+            &[
+                "claude-sonnet-5-5".into(),
+                "claude-haiku-5-5".into(),
+                "glm-4.6".into(),
+            ],
+        )
+        .unwrap();
+
+    let now = "2099-01-01T00:00:00Z".to_string();
+    for m in ["claude-sonnet-4-5", "custom-agent-model"] {
+        core.db()
+            .insert_request_log(&xfade_core::store::db::RequestLog {
+                ts: now.clone(),
+                endpoint: "/v1/messages".into(),
+                model: Some(m.into()),
+                provider_id: "devops".into(),
+                tool: "claude".into(),
+                status: 400,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                cached_prompt_tokens: 0,
+                cache_write_tokens: 0,
+                duration_ms: 50,
+                error: Some("unmatched".into()),
+                session_id: None,
+                cost_usd_micros: 0,
+                route_match_status: Some("unmatched".into()),
+                matched_tier: None,
+                match_layer: None,
+            })
+            .unwrap();
+    }
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    app.model_map_open_unmatched_fix(&core);
+    let uf = app
+        .model_map
+        .as_ref()
+        .unwrap()
+        .unmatched_overlay
+        .as_ref()
+        .unwrap();
+    assert_eq!(uf.items.len(), 2);
+    assert!(!uf.as_override);
+
+    // Commit first item -> overlay stays open with 1 remaining item
+    app.model_map_unmatched_cycle_model(true);
+    app.model_map_unmatched_commit(&core);
+    assert_eq!(
+        app.model_map
+            .as_ref()
+            .unwrap()
+            .unmatched_overlay
+            .as_ref()
+            .unwrap()
+            .items
+            .len(),
+        1
+    );
+
+    // Commit second item -> overlay closes automatically once queue is empty
+    app.model_map_unmatched_commit(&core);
+    assert!(app.model_map.as_ref().unwrap().unmatched_overlay.is_none());
+
+    let cells = core
+        .db()
+        .list_tier_routes(Some(ToolKind::ClaudeCode.as_str()))
+        .unwrap();
+    let overrides = core
+        .db()
+        .list_model_overrides(Some(ToolKind::ClaudeCode.as_str()))
+        .unwrap();
+    assert_eq!(cells.len(), 1);
+    assert_eq!(overrides.len(), 1);
+    assert_eq!(overrides[0].client_model, "custom-agent-model");
+
+    // Undo restores state right before commit #2 (tier cell remains, override removed)
+    app.model_map_undo(&core);
+    assert_eq!(
+        core.db()
+            .list_tier_routes(Some(ToolKind::ClaudeCode.as_str()))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(core
+        .db()
+        .list_model_overrides(Some(ToolKind::ClaudeCode.as_str()))
+        .unwrap()
+        .is_empty());
+}

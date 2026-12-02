@@ -177,13 +177,35 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 ("Enter", "save"),
                 ("Esc", "back"),
             ])
-        } else if mm.template_picker.is_some() {
+        } else if let Some(tp) = mm.template_picker.as_ref() {
+            if tp.selected_row.is_some() {
+                keycap_line(&[
+                    ("↑/↓", "row"),
+                    ("←/→", "model"),
+                    ("v", "prov"),
+                    ("x", "clr"),
+                    ("Space", "mode"),
+                    ("Enter", "apply"),
+                    ("Tab", "hdr"),
+                ])
+            } else {
+                keycap_line(&[
+                    ("↑/↓", "tpl"),
+                    ("←/→", "prov"),
+                    ("Tab", "edit"),
+                    ("p", "prb"),
+                    ("s", "sync"),
+                    ("Space", "mode"),
+                    ("Enter", "ok"),
+                    ("Esc", "back"),
+                ])
+            }
+        } else if mm.unmatched_overlay.is_some() {
             keycap_line(&[
-                ("↑/↓", "template"),
-                ("←/→", "provider"),
-                ("p", "probe"),
-                ("s", "sync"),
-                ("Space", "mode"),
+                ("j/k", "row"),
+                ("←/→", "model"),
+                ("Tab", "prov"),
+                ("Space", "tier/ov"),
                 ("Enter", "apply"),
                 ("Esc", "back"),
             ])
@@ -206,16 +228,16 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             keycap_line(&[("Space", "strategy"), ("Enter", "commit"), ("Esc", "back")])
         } else {
             keycap_line(&[
-                ("j/k", "move"),
-                ("a", "add"),
-                ("e", "edit"),
-                ("d", "del"),
+                ("j/k", "mv"),
+                ("a/e/d", "rule"),
                 ("t", "tpl"),
-                ("?", "explain"),
-                ("g", "suggest"),
+                ("f", "fix"),
+                ("p", "prof"),
+                ("?", "exp"),
+                ("g", "ai"),
                 ("u", "undo"),
-                ("c", "catalog"),
-                ("Esc", "close"),
+                ("c", "cat"),
+                ("Esc", "back"),
             ])
         }
     } else if let Some(r) = app.routes_edit.as_ref() {

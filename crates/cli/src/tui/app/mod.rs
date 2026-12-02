@@ -179,6 +179,10 @@ pub struct TemplatePickerState {
     pub provider_idx: usize,
     pub merge: bool,
     pub preview: Vec<xfade_core::model_map_templates::ResolvedTemplateRule>,
+    pub selected_row: Option<usize>,
+    pub has_manual_edits: bool,
+    pub force_manual: bool,
+    pub plan_preview: Option<xfade_core::router::plan::PlanPreview>,
 }
 
 #[derive(Debug, Clone)]
@@ -204,17 +208,37 @@ pub struct SuggestOverlayState {
 }
 
 #[derive(Debug, Clone)]
+pub struct UnmatchedFixItem {
+    pub client_model: String,
+    pub count: u64,
+    pub inferred_tier: Option<xfade_core::model_alias::Tier>,
+    pub provider_id: String,
+    pub upstream_model: String,
+    pub candidate_models: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UnmatchedFixOverlayState {
+    pub items: Vec<UnmatchedFixItem>,
+    pub selected: usize,
+    pub as_override: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct ModelMapState {
     pub models_merge: bool,
     pub selected_row: usize,
     pub rows: Vec<(String, String, String)>,
     pub editing: Option<ModelMapEdit>,
     pub provider_choices: Vec<String>,
+    pub history_models: HashMap<String, Vec<String>>,
+    pub catalog_fetched_at: HashMap<String, i64>,
     pub template_picker: Option<TemplatePickerState>,
     pub profile_picker: Option<ProfilePickerState>,
     pub matrix: Option<xfade_core::router::plan::RoutingMatrixView>,
     pub explain_overlay: Option<ExplainOverlayState>,
     pub suggest_overlay: Option<SuggestOverlayState>,
+    pub unmatched_overlay: Option<UnmatchedFixOverlayState>,
 }
 
 #[derive(Debug, Clone)]

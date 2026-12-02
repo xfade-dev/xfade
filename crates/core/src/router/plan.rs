@@ -890,8 +890,9 @@ pub fn commit_route_plan(
         });
     }
 
-    // Save pre-apply undo snapshot of current tier_routes for plan.tool (incl. alias tool rows).
+    // Save pre-apply undo snapshot of current tier_routes and model_overrides for plan.tool.
     let existing = merged_tier_routes(db, &plan.tool)?;
+    let existing_overrides = db.list_model_overrides(Some(&plan.tool))?;
     let undo_plan = RoutePlan {
         plan_version: 1,
         tool: plan.tool.clone(),
@@ -907,10 +908,18 @@ pub fn commit_route_plan(
                 weight: r.weight,
             })
             .collect(),
-        override_ops: Vec::new(),
+        override_ops: existing_overrides
+            .into_iter()
+            .map(|o| OverrideOp::Upsert {
+                client_model: o.client_model,
+                provider_id: o.provider_id,
+                upstream_model: o.upstream_model,
+                priority: o.priority,
+            })
+            .collect(),
         rationale: Vec::new(),
     };
-    let ts = OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
+    let ts = OffsetDateTime::now_utc().unix_timestamp_nanos();
     let undo_snapshot_id = format!("pre-apply-{ts}");
     db.save_route_snapshot(
         &undo_snapshot_id,
@@ -957,6 +966,12 @@ pub fn commit_route_plan(
                 skipped_manual_cells += 1;
             }
             CellDiffAction::Unchanged { .. } => {}
+        }
+    }
+
+    if matches!(plan.origin, PlanOrigin::Undo) {
+        for cur in db.list_model_overrides(Some(&plan.tool))? {
+            db.delete_model_override(&plan.tool, &cur.client_model, &cur.provider_id)?;
         }
     }
 

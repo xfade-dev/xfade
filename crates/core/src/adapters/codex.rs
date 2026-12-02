@@ -172,11 +172,13 @@ impl ToolAdapter for CodexAdapter {
                 .as_bytes(),
         )?;
         // Scan the whole file for leftover deprecated wire_api="chat", which newer Codex's full-file validation rejects at startup.
-        for pid in find_legacy_wire_api(&cfg) {
-            eprintln!(
-                "[xfade] warning: model_providers.{pid} in config.toml still uses deprecated wire_api=\"chat\";\
-                 newer Codex will refuse to start, please change it to \"responses\""
-            );
+        if !crate::store::secrets::StderrHintGuard::is_suppressed() {
+            for pid in find_legacy_wire_api(&cfg) {
+                eprintln!(
+                    "[xfade] warning: model_providers.{pid} in config.toml still uses deprecated wire_api=\"chat\";\
+                     newer Codex will refuse to start, please change it to \"responses\""
+                );
+            }
         }
         Ok(())
     }

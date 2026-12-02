@@ -13,6 +13,37 @@ impl App {
         (rows, merge)
     }
 
+    pub(super) fn hydrate_catalog_into_probes(&mut self, core: &Core) -> HashMap<String, i64> {
+        let mut grouped: HashMap<String, Vec<String>> = HashMap::new();
+        let mut fetched_at: HashMap<String, i64> = HashMap::new();
+        if let Ok(entries) = core.db().list_provider_catalog(None) {
+            for row in entries {
+                grouped
+                    .entry(row.provider_id.clone())
+                    .or_default()
+                    .push(row.model_id);
+                fetched_at
+                    .entry(row.provider_id)
+                    .and_modify(|ts| *ts = (*ts).max(row.fetched_at))
+                    .or_insert(row.fetched_at);
+            }
+        }
+        for (pid, models) in grouped {
+            if models.is_empty() {
+                continue;
+            }
+            let has_mem = matches!(
+                self.model_probes.get(&pid),
+                Some(ModelProbeResult::Models(m)) if !m.is_empty()
+            );
+            if !has_mem {
+                self.model_probes
+                    .insert(pid, ModelProbeResult::Models(models));
+            }
+        }
+        fetched_at
+    }
+
     pub fn start_model_map(&mut self, core: &Core) {
         let (rows, models_merge) = Self::load_model_map_rows(core);
         let mut provider_choices = vec!["*".to_string()];
@@ -21,6 +52,13 @@ impl App {
                 provider_choices.push(p.id.clone());
             }
         }
+        let catalog_fetched_at = self.hydrate_catalog_into_probes(core);
+        let history_models: HashMap<String, Vec<String>> = core
+            .db()
+            .list_successful_provider_models(30)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
         let runtime = core.runtime_snapshot(std::time::Duration::from_millis(150));
         let matrix = core
             .get_routing_matrix(self.tool.as_str(), runtime.as_ref())
@@ -31,11 +69,14 @@ impl App {
             rows,
             editing: None,
             provider_choices,
+            history_models,
+            catalog_fetched_at,
             template_picker: None,
             profile_picker: None,
             matrix,
             explain_overlay: None,
             suggest_overlay: None,
+            unmatched_overlay: None,
         });
         self.message = None;
     }
@@ -143,9 +184,61 @@ impl App {
         }
     }
 
+    fn sort_templates_for_tool(
+        tool: ToolKind,
+        templates: &mut [xfade_core::model_map_templates::ModelMapTemplate],
+    ) {
+        templates.sort_by_key(|t| {
+            if t.client_tool == Some(tool) {
+                0u8
+            } else if t.client_tool.is_none() {
+                1u8
+            } else {
+                2u8
+            }
+        });
+    }
+
+    fn effective_models_for_provider(
+        model_probes: &HashMap<String, ModelProbeResult>,
+        history_models: &HashMap<String, Vec<String>>,
+        pid: &str,
+    ) -> Vec<String> {
+        if pid != "*" {
+            if let Some(ModelProbeResult::Models(ms)) = model_probes.get(pid) {
+                if !ms.is_empty() {
+                    return ms.clone();
+                }
+            }
+            if let Some(hist) = history_models.get(pid) {
+                if !hist.is_empty() {
+                    return hist.clone();
+                }
+            }
+            return Vec::new();
+        }
+        Self::models_for_provider_choice(model_probes, "*")
+    }
+
+    fn effective_catalog_map(
+        providers: &[Provider],
+        model_probes: &HashMap<String, ModelProbeResult>,
+        history_models: &HashMap<String, Vec<String>>,
+    ) -> HashMap<String, Vec<String>> {
+        let mut out = HashMap::new();
+        for p in providers {
+            let ms = Self::effective_models_for_provider(model_probes, history_models, &p.id);
+            if !ms.is_empty() {
+                out.insert(p.id.clone(), ms);
+            }
+        }
+        out
+    }
+
     fn compute_template_preview(
         providers: &[Provider],
         model_probes: &HashMap<String, ModelProbeResult>,
+        history_models: &HashMap<String, Vec<String>>,
         provider_choices: &[String],
         tpl: &xfade_core::model_map_templates::ModelMapTemplate,
         provider_idx: usize,
@@ -154,12 +247,14 @@ impl App {
             .get(provider_idx)
             .map(String::as_str)
             .unwrap_or("*");
-        let target_provider = if pid == "*" {
-            None
-        } else {
-            providers.iter().find(|p| p.id == pid)
-        };
-        let discovered = Self::models_for_provider_choice(model_probes, pid);
+        if pid == "*" {
+            let catalogs = Self::effective_catalog_map(providers, model_probes, history_models);
+            return xfade_core::model_map_templates::resolve_template_auto_mix(
+                tpl, providers, &catalogs,
+            );
+        }
+        let target_provider = providers.iter().find(|p| p.id == pid);
+        let discovered = Self::effective_models_for_provider(model_probes, history_models, pid);
         xfade_core::model_map_templates::resolve_template_with_provider(
             tpl,
             target_provider,
@@ -168,12 +263,99 @@ impl App {
         )
     }
 
+    fn build_template_route_plan(
+        tool: ToolKind,
+        tp: &TemplatePickerState,
+        provider_choices: &[String],
+    ) -> Option<xfade_core::router::plan::RoutePlan> {
+        use xfade_core::model_alias::Tier;
+        use xfade_core::router::plan::{
+            ApplyScope, OverrideOp, PlanOrigin, PlanRationale, RouteCellOp, RoutePlan,
+        };
+
+        let tpl = tp.templates.get(tp.template_idx)?;
+        let selected_provider = provider_choices
+            .get(tp.provider_idx)
+            .map(String::as_str)
+            .unwrap_or("*");
+        let mut preset_tiers: Vec<Tier> = Vec::new();
+        let mut cell_ops = Vec::new();
+        let mut override_ops = Vec::new();
+        let mut rationale = Vec::new();
+        let mut seen: HashSet<(Tier, String)> = HashSet::new();
+
+        for r in &tp.preview {
+            if r.upstream_model.trim().is_empty() {
+                continue;
+            }
+            if !preset_tiers.contains(&r.tier) {
+                preset_tiers.push(r.tier);
+            }
+            if seen.insert((r.tier, r.provider_id.clone())) {
+                rationale.push(PlanRationale {
+                    target: format!("{}/{}", r.tier.as_str(), r.provider_id),
+                    reason: format!("template '{}' ({:?})", tpl.id, r.match_source),
+                    confidence: 0.9,
+                });
+                cell_ops.push(RouteCellOp::Upsert {
+                    tier: r.tier,
+                    provider_id: r.provider_id.clone(),
+                    upstream_model: r.upstream_model.clone(),
+                    priority: None,
+                    weight: None,
+                });
+            } else {
+                rationale.push(PlanRationale {
+                    target: format!("{}/{}", r.client_alias, r.provider_id),
+                    reason: format!("template '{}' same-tier alias", tpl.id),
+                    confidence: 0.9,
+                });
+                override_ops.push(OverrideOp::Upsert {
+                    client_model: r.client_alias.clone(),
+                    provider_id: r.provider_id.clone(),
+                    upstream_model: r.upstream_model.clone(),
+                    priority: None,
+                });
+            }
+        }
+
+        if cell_ops.is_empty() && override_ops.is_empty() {
+            return None;
+        }
+        if preset_tiers.is_empty() {
+            for r in &tpl.rules {
+                if !preset_tiers.contains(&r.tier) {
+                    preset_tiers.push(r.tier);
+                }
+            }
+        }
+        let scope = ApplyScope::from_flags(!tp.merge, false, selected_provider, &preset_tiers)
+            .unwrap_or(ApplyScope::PartialUpsert);
+        let origin = if tp.has_manual_edits {
+            PlanOrigin::Manual
+        } else {
+            PlanOrigin::Preset {
+                preset_id: tpl.id.clone(),
+            }
+        };
+        Some(RoutePlan {
+            plan_version: 1,
+            tool: tool.as_str().to_string(),
+            scope,
+            origin,
+            cell_ops,
+            override_ops,
+            rationale,
+        })
+    }
+
     pub fn model_map_open_template(&mut self) {
-        let templates = xfade_core::model_map_templates::all_templates();
+        let mut templates = xfade_core::model_map_templates::all_templates();
         if templates.is_empty() {
             self.message = Some("No model map templates available".into());
             return;
         }
+        Self::sort_templates_for_tool(self.tool, &mut templates);
         let default_pid = self
             .selected_provider()
             .map(|p| p.id.clone())
@@ -189,17 +371,25 @@ impl App {
         let preview = Self::compute_template_preview(
             &self.providers,
             &self.model_probes,
+            &mm.history_models,
             &mm.provider_choices,
             &templates[0],
             provider_idx,
         );
         mm.profile_picker = None;
+        mm.explain_overlay = None;
+        mm.suggest_overlay = None;
+        mm.unmatched_overlay = None;
         mm.template_picker = Some(TemplatePickerState {
             templates,
             template_idx: 0,
             provider_idx,
             merge: false,
             preview,
+            selected_row: None,
+            has_manual_edits: false,
+            force_manual: false,
+            plan_preview: None,
         });
     }
 
@@ -220,11 +410,35 @@ impl App {
             tp.preview = Self::compute_template_preview(
                 &self.providers,
                 &self.model_probes,
+                &mm.history_models,
                 &mm.provider_choices,
                 tpl,
                 tp.provider_idx,
             );
+            tp.has_manual_edits = false;
+            if let Some(row) = tp.selected_row {
+                if tp.preview.is_empty() {
+                    tp.selected_row = None;
+                } else if row >= tp.preview.len() {
+                    tp.selected_row = Some(tp.preview.len() - 1);
+                }
+            }
         }
+    }
+
+    pub fn model_map_template_refresh_plan(&mut self, core: &Core) {
+        let Some(mm) = self.model_map.as_mut() else {
+            return;
+        };
+        let Some(tp) = mm.template_picker.as_mut() else {
+            return;
+        };
+        let opts = xfade_core::router::plan::ApplyOptions {
+            force_overwrite_manual: tp.force_manual,
+            dry_run_days: 7,
+        };
+        tp.plan_preview = Self::build_template_route_plan(self.tool, tp, &mm.provider_choices)
+            .and_then(|plan| core.preview_route_plan(&plan, &opts).ok());
     }
 
     pub fn model_map_template_step_tpl(&mut self, forward: bool) {
@@ -275,6 +489,218 @@ impl App {
         }
     }
 
+    pub fn model_map_template_toggle_force(&mut self, core: Option<&Core>) {
+        if let Some(tp) = self
+            .model_map
+            .as_mut()
+            .and_then(|mm| mm.template_picker.as_mut())
+        {
+            tp.force_manual = !tp.force_manual;
+        }
+        if let Some(c) = core {
+            self.model_map_template_refresh_plan(c);
+        }
+    }
+
+    pub fn model_map_template_toggle_focus(&mut self) {
+        if let Some(tp) = self
+            .model_map
+            .as_mut()
+            .and_then(|mm| mm.template_picker.as_mut())
+        {
+            if tp.selected_row.is_some() || tp.preview.is_empty() {
+                tp.selected_row = None;
+            } else {
+                tp.selected_row = Some(0);
+            }
+        }
+    }
+
+    pub fn model_map_template_exit_row_focus(&mut self) {
+        if let Some(tp) = self
+            .model_map
+            .as_mut()
+            .and_then(|mm| mm.template_picker.as_mut())
+        {
+            tp.selected_row = None;
+        }
+    }
+
+    pub fn model_map_template_row_step(&mut self, forward: bool) {
+        let Some(tp) = self
+            .model_map
+            .as_mut()
+            .and_then(|mm| mm.template_picker.as_mut())
+        else {
+            return;
+        };
+        if tp.preview.is_empty() {
+            tp.selected_row = None;
+            return;
+        }
+        let cur = tp.selected_row.unwrap_or(0);
+        let n = tp.preview.len();
+        tp.selected_row = Some(if forward {
+            (cur + 1) % n
+        } else {
+            (cur + n - 1) % n
+        });
+    }
+
+    pub fn model_map_template_row_cycle_model(&mut self, core: Option<&Core>, forward: bool) {
+        {
+            let Some(mm) = self.model_map.as_mut() else {
+                return;
+            };
+            let Some(tp) = mm.template_picker.as_mut() else {
+                return;
+            };
+            let Some(row_idx) = tp.selected_row else {
+                return;
+            };
+            let Some(tpl) = tp.templates.get(tp.template_idx) else {
+                return;
+            };
+            let Some(cur_row) = tp.preview.get(row_idx) else {
+                return;
+            };
+            let Some(rule) = tpl.rules.iter().find(|r| r.client_alias == cur_row.client_alias)
+            else {
+                return;
+            };
+            let discovered = Self::effective_models_for_provider(
+                &self.model_probes,
+                &mm.history_models,
+                &cur_row.provider_id,
+            );
+            let mut candidates = xfade_core::model_map_templates::candidate_models_for_rule(
+                tpl,
+                rule,
+                &discovered,
+            );
+            if !cur_row.upstream_model.is_empty() && !candidates.contains(&cur_row.upstream_model) {
+                candidates.insert(0, cur_row.upstream_model.clone());
+            }
+            if candidates.is_empty() {
+                self.message = Some(format!(
+                    "No probed models for '{}'; press p to probe",
+                    cur_row.provider_id
+                ));
+                return;
+            }
+            let pos = candidates
+                .iter()
+                .position(|m| m == &cur_row.upstream_model)
+                .map(|i| {
+                    if forward {
+                        (i + 1) % candidates.len()
+                    } else {
+                        (i + candidates.len() - 1) % candidates.len()
+                    }
+                })
+                .unwrap_or(0);
+            let next_model = candidates[pos].clone();
+            if let Some(mut_row) = tp.preview.get_mut(row_idx) {
+                mut_row.upstream_model = next_model;
+                mut_row.match_source = xfade_core::model_map_templates::MatchSource::ProbeExact;
+                tp.has_manual_edits = true;
+            }
+        }
+        if let Some(c) = core {
+            self.model_map_template_refresh_plan(c);
+        }
+    }
+
+    pub fn model_map_template_row_cycle_provider(&mut self, core: Option<&Core>, forward: bool) {
+        {
+            let Some(mm) = self.model_map.as_mut() else {
+                return;
+            };
+            let Some(tp) = mm.template_picker.as_mut() else {
+                return;
+            };
+            let Some(row_idx) = tp.selected_row else {
+                return;
+            };
+            let concrete: Vec<String> = mm
+                .provider_choices
+                .iter()
+                .filter(|p| p.as_str() != "*")
+                .cloned()
+                .collect();
+            if concrete.is_empty() {
+                return;
+            }
+            let Some(tpl) = tp.templates.get(tp.template_idx) else {
+                return;
+            };
+            let Some(cur_row) = tp.preview.get(row_idx) else {
+                return;
+            };
+            let pos = concrete
+                .iter()
+                .position(|p| p == &cur_row.provider_id)
+                .map(|i| {
+                    if forward {
+                        (i + 1) % concrete.len()
+                    } else {
+                        (i + concrete.len() - 1) % concrete.len()
+                    }
+                })
+                .unwrap_or(0);
+            let next_pid = concrete[pos].clone();
+            let target_provider = self.providers.iter().find(|p| p.id == next_pid);
+            let discovered = Self::effective_models_for_provider(
+                &self.model_probes,
+                &mm.history_models,
+                &next_pid,
+            );
+            let resolved_all = xfade_core::model_map_templates::resolve_template_with_provider(
+                tpl,
+                target_provider,
+                &next_pid,
+                &discovered,
+            );
+            let updated_rule = resolved_all
+                .into_iter()
+                .find(|r| r.client_alias == cur_row.client_alias);
+            if let Some(mut_row) = tp.preview.get_mut(row_idx) {
+                if let Some(u) = updated_rule {
+                    *mut_row = u;
+                } else {
+                    mut_row.provider_id = next_pid;
+                }
+                tp.has_manual_edits = true;
+            }
+        }
+        if let Some(c) = core {
+            self.model_map_template_refresh_plan(c);
+        }
+    }
+
+    pub fn model_map_template_row_clear(&mut self, core: Option<&Core>) {
+        {
+            let Some(tp) = self
+                .model_map
+                .as_mut()
+                .and_then(|mm| mm.template_picker.as_mut())
+            else {
+                return;
+            };
+            let Some(row_idx) = tp.selected_row else {
+                return;
+            };
+            if let Some(r) = tp.preview.get_mut(row_idx) {
+                r.upstream_model.clear();
+                r.match_source = xfade_core::model_map_templates::MatchSource::Unmatched;
+                tp.has_manual_edits = true;
+            }
+        }
+        if let Some(c) = core {
+            self.model_map_template_refresh_plan(c);
+        }
+    }
+
     pub fn model_map_template_sync(&mut self) {
         let res = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -290,7 +716,8 @@ impl App {
         };
         match res {
             Ok(stats) => {
-                let updated = xfade_core::model_map_templates::all_templates();
+                let mut updated = xfade_core::model_map_templates::all_templates();
+                Self::sort_templates_for_tool(self.tool, &mut updated);
                 if let Some(mm) = self.model_map.as_mut() {
                     if let Some(tp) = mm.template_picker.as_mut() {
                         tp.templates = updated;
@@ -312,12 +739,11 @@ impl App {
     }
 
     pub fn model_map_template_apply(&mut self, core: &Core) {
-        let Some(tp) = self
-            .model_map
-            .as_ref()
-            .and_then(|mm| mm.template_picker.as_ref())
-            .cloned()
-        else {
+        let Some((tp, provider_choices)) = self.model_map.as_ref().and_then(|mm| {
+            mm.template_picker
+                .as_ref()
+                .map(|tp| (tp.clone(), mm.provider_choices.clone()))
+        }) else {
             return;
         };
         let entries: Vec<(String, String, String)> = tp
@@ -337,6 +763,33 @@ impl App {
                 Some("0 rules resolved; press p to probe models, or switch to Merge".into());
             return;
         }
+        let tpl_id = tp
+            .templates
+            .get(tp.template_idx)
+            .map(|t| t.id.as_str())
+            .unwrap_or("template");
+        let mode_str = if tp.merge { "merge" } else { "replace" };
+
+        let opts = xfade_core::router::plan::ApplyOptions {
+            force_overwrite_manual: tp.force_manual,
+            dry_run_days: 7,
+        };
+        let mut undo_note = String::new();
+        let mut skipped_manual = 0usize;
+        if let Some(plan) = Self::build_template_route_plan(self.tool, &tp, &provider_choices) {
+            match core.commit_route_plan(&plan, &opts) {
+                Ok(receipt) => {
+                    undo_note = format!(" [undo: {}]", receipt.undo_snapshot_id);
+                    skipped_manual = receipt.skipped_manual_cells;
+                }
+                Err(e) => {
+                    self.model_map_template_refresh_plan(core);
+                    self.message = Some(format!("Apply failed: {e}"));
+                    return;
+                }
+            }
+        }
+
         match core.db().apply_model_mappings_batch(&entries, !tp.merge) {
             Ok(count) => {
                 let (rows, models_merge) = Self::load_model_map_rows(core);
@@ -346,29 +799,14 @@ impl App {
                     mm.selected_row = 0;
                     mm.template_picker = None;
                 }
-                let tpl_id = tp
-                    .templates
-                    .get(tp.template_idx)
-                    .map(|t| t.id.as_str())
-                    .unwrap_or("template");
-                let has_v2_routes = !core
-                    .db()
-                    .list_tier_routes(Some(self.tool.as_str()))
-                    .unwrap_or_default()
-                    .is_empty()
-                    || !core
-                        .db()
-                        .list_tier_routes(Some("*"))
-                        .unwrap_or_default()
-                        .is_empty();
-                let v2_note = if has_v2_routes {
-                    "; note: v2 tier_routes active — use 'xfade route apply' to update v2 matrix"
+                self.model_map_refresh_matrix(core);
+                let skipped_note = if skipped_manual > 0 {
+                    format!(", {skipped_manual} manual kept")
                 } else {
-                    ""
+                    String::new()
                 };
                 self.message = Some(format!(
-                    "Applied {count} rule(s) from '{tpl_id}' ({}){v2_note}",
-                    if tp.merge { "merge" } else { "replace" }
+                    "Applied {count} rule(s) from '{tpl_id}' ({mode_str}{skipped_note}){undo_note}"
                 ));
             }
             Err(e) => {
@@ -388,6 +826,9 @@ impl App {
         let selected = profiles.iter().position(|p| p.is_active).unwrap_or(0);
         if let Some(mm) = self.model_map.as_mut() {
             mm.template_picker = None;
+            mm.explain_overlay = None;
+            mm.suggest_overlay = None;
+            mm.unmatched_overlay = None;
             mm.profile_picker = Some(ProfilePickerState {
                 profiles,
                 selected,
@@ -576,12 +1017,21 @@ impl App {
     }
 
     pub fn model_map_refresh_matrix(&mut self, core: &Core) {
+        let catalog_fetched_at = self.hydrate_catalog_into_probes(core);
+        let history_models: HashMap<String, Vec<String>> = core
+            .db()
+            .list_successful_provider_models(30)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
         let runtime = core.runtime_snapshot(std::time::Duration::from_millis(150));
         let matrix = core
             .get_routing_matrix(self.tool.as_str(), runtime.as_ref())
             .ok();
         if let Some(mm) = self.model_map.as_mut() {
             mm.matrix = matrix;
+            mm.catalog_fetched_at = catalog_fetched_at;
+            mm.history_models = history_models;
         }
     }
 
@@ -595,6 +1045,7 @@ impl App {
             mm.template_picker = None;
             mm.profile_picker = None;
             mm.suggest_overlay = None;
+            mm.unmatched_overlay = None;
             mm.explain_overlay = Some(ExplainOverlayState {
                 query: default_query,
                 result,
@@ -653,6 +1104,7 @@ impl App {
             mm.template_picker = None;
             mm.profile_picker = None;
             mm.explain_overlay = None;
+            mm.unmatched_overlay = None;
             mm.suggest_overlay = Some(SuggestOverlayState {
                 strategy_idx: 0,
                 strategies,
@@ -710,6 +1162,279 @@ impl App {
             }
             Err(e) => {
                 self.message = Some(format!("Suggest commit failed: {e}"));
+            }
+        }
+    }
+
+    fn candidates_for_unmatched_provider(
+        model_probes: &HashMap<String, ModelProbeResult>,
+        history_models: &HashMap<String, Vec<String>>,
+        provider_id: &str,
+        inferred_tier: Option<xfade_core::model_alias::Tier>,
+    ) -> Vec<String> {
+        let mut raw = Self::effective_models_for_provider(model_probes, history_models, provider_id);
+        if raw.is_empty() {
+            return raw;
+        }
+        if let Some(target_tier) = inferred_tier {
+            raw.sort_by_key(|m| {
+                let t = xfade_core::model_alias::normalize_model("*", m).inferred_tier;
+                if t == Some(target_tier) {
+                    0u8
+                } else {
+                    1u8
+                }
+            });
+        }
+        raw
+    }
+
+    pub fn model_map_open_unmatched_fix(&mut self, core: &Core) {
+        let unmatched = self
+            .model_map
+            .as_ref()
+            .and_then(|mm| mm.matrix.as_ref())
+            .map(|m| m.recent_unmatched.clone())
+            .unwrap_or_else(|| {
+                core.db()
+                    .list_recent_unmatched_models(7)
+                    .unwrap_or_default()
+            });
+        if unmatched.is_empty() {
+            self.message = Some("No unmatched models in the last 7 days".into());
+            return;
+        }
+        let default_provider = self
+            .active_provider()
+            .or_else(|| self.selected_provider())
+            .map(|p| p.id.clone())
+            .unwrap_or_else(|| "*".to_string());
+        let Some(mm) = self.model_map.as_mut() else {
+            return;
+        };
+        let items: Vec<UnmatchedFixItem> = unmatched
+            .into_iter()
+            .map(|u| {
+                let norm = xfade_core::model_alias::normalize_model(self.tool.as_str(), &u.model);
+                let cands = Self::candidates_for_unmatched_provider(
+                    &self.model_probes,
+                    &mm.history_models,
+                    &default_provider,
+                    norm.inferred_tier,
+                );
+                let upstream_model = cands.first().cloned().unwrap_or_default();
+                UnmatchedFixItem {
+                    client_model: u.model,
+                    count: u.count,
+                    inferred_tier: norm.inferred_tier,
+                    provider_id: default_provider.clone(),
+                    upstream_model,
+                    candidate_models: cands,
+                }
+            })
+            .collect();
+        mm.template_picker = None;
+        mm.profile_picker = None;
+        mm.explain_overlay = None;
+        mm.suggest_overlay = None;
+        mm.unmatched_overlay = Some(UnmatchedFixOverlayState {
+            items,
+            selected: 0,
+            as_override: false,
+        });
+    }
+
+    pub fn model_map_close_unmatched_fix(&mut self) {
+        if let Some(mm) = self.model_map.as_mut() {
+            mm.unmatched_overlay = None;
+        }
+    }
+
+    pub fn model_map_unmatched_step(&mut self, forward: bool) {
+        if let Some(uf) = self
+            .model_map
+            .as_mut()
+            .and_then(|mm| mm.unmatched_overlay.as_mut())
+        {
+            if uf.items.is_empty() {
+                return;
+            }
+            let n = uf.items.len();
+            uf.selected = if forward {
+                (uf.selected + 1) % n
+            } else {
+                (uf.selected + n - 1) % n
+            };
+        }
+    }
+
+    pub fn model_map_unmatched_toggle_mode(&mut self) {
+        if let Some(uf) = self
+            .model_map
+            .as_mut()
+            .and_then(|mm| mm.unmatched_overlay.as_mut())
+        {
+            uf.as_override = !uf.as_override;
+        }
+    }
+
+    pub fn model_map_unmatched_cycle_model(&mut self, forward: bool) {
+        let Some(uf) = self
+            .model_map
+            .as_mut()
+            .and_then(|mm| mm.unmatched_overlay.as_mut())
+        else {
+            return;
+        };
+        let Some(item) = uf.items.get_mut(uf.selected) else {
+            return;
+        };
+        if item.candidate_models.is_empty() {
+            self.message = Some(format!(
+                "No probed models for '{}'; press c to refresh catalog",
+                item.provider_id
+            ));
+            return;
+        }
+        let pos = item
+            .candidate_models
+            .iter()
+            .position(|m| m == &item.upstream_model)
+            .map(|i| {
+                if forward {
+                    (i + 1) % item.candidate_models.len()
+                } else {
+                    (i + item.candidate_models.len() - 1) % item.candidate_models.len()
+                }
+            })
+            .unwrap_or(0);
+        item.upstream_model = item.candidate_models[pos].clone();
+    }
+
+    pub fn model_map_unmatched_cycle_provider(&mut self, forward: bool) {
+        let Some(mm) = self.model_map.as_mut() else {
+            return;
+        };
+        let choices: Vec<String> = mm
+            .provider_choices
+            .iter()
+            .filter(|p| p.as_str() != "*")
+            .cloned()
+            .collect();
+        if choices.is_empty() {
+            return;
+        }
+        let Some(uf) = mm.unmatched_overlay.as_mut() else {
+            return;
+        };
+        let Some(item) = uf.items.get_mut(uf.selected) else {
+            return;
+        };
+        let pos = choices
+            .iter()
+            .position(|p| p == &item.provider_id)
+            .map(|i| {
+                if forward {
+                    (i + 1) % choices.len()
+                } else {
+                    (i + choices.len() - 1) % choices.len()
+                }
+            })
+            .unwrap_or(0);
+        let next_pid = choices[pos].clone();
+        let cands = Self::candidates_for_unmatched_provider(
+            &self.model_probes,
+            &mm.history_models,
+            &next_pid,
+            item.inferred_tier,
+        );
+        item.upstream_model = cands.first().cloned().unwrap_or_default();
+        item.provider_id = next_pid;
+        item.candidate_models = cands;
+    }
+
+    pub fn model_map_unmatched_commit(&mut self, core: &Core) {
+        use xfade_core::router::plan::{
+            ApplyOptions, ApplyScope, OverrideOp, PlanOrigin, PlanRationale, RouteCellOp, RoutePlan,
+        };
+        let Some((item, as_override)) = self
+            .model_map
+            .as_ref()
+            .and_then(|mm| mm.unmatched_overlay.as_ref())
+            .and_then(|uf| uf.items.get(uf.selected).cloned().map(|i| (i, uf.as_override)))
+        else {
+            return;
+        };
+        if item.upstream_model.trim().is_empty() || item.provider_id == "*" {
+            self.message = Some("Select a concrete provider and upstream model first".into());
+            return;
+        }
+
+        let (cell_ops, override_ops) = match (as_override, item.inferred_tier) {
+            (false, Some(tier)) => (
+                vec![RouteCellOp::Upsert {
+                    tier,
+                    provider_id: item.provider_id.clone(),
+                    upstream_model: item.upstream_model.clone(),
+                    priority: None,
+                    weight: None,
+                }],
+                Vec::new(),
+            ),
+            _ => (
+                Vec::new(),
+                vec![OverrideOp::Upsert {
+                    client_model: item.client_model.clone(),
+                    provider_id: item.provider_id.clone(),
+                    upstream_model: item.upstream_model.clone(),
+                    priority: None,
+                }],
+            ),
+        };
+        let plan = RoutePlan {
+            plan_version: 1,
+            tool: self.tool.as_str().to_string(),
+            scope: ApplyScope::PartialUpsert,
+            origin: PlanOrigin::Manual,
+            cell_ops,
+            override_ops,
+            rationale: vec![PlanRationale {
+                target: item.client_model.clone(),
+                reason: "unmatched quick-fix".into(),
+                confidence: 1.0,
+            }],
+        };
+        match core.commit_route_plan(&plan, &ApplyOptions::default()) {
+            Ok(receipt) => {
+                let _ = core.db().set_model_mapping(
+                    &item.client_model,
+                    &item.provider_id,
+                    &item.upstream_model,
+                );
+                let (rows, models_merge) = Self::load_model_map_rows(core);
+                if let Some(mm) = self.model_map.as_mut() {
+                    mm.rows = rows;
+                    mm.models_merge = models_merge;
+                    if let Some(uf) = mm.unmatched_overlay.as_mut() {
+                        uf.items.retain(|it| it.client_model != item.client_model);
+                        if uf.items.is_empty() {
+                            mm.unmatched_overlay = None;
+                        } else if uf.selected >= uf.items.len() {
+                            uf.selected = uf.items.len() - 1;
+                        }
+                    }
+                }
+                self.model_map_refresh_matrix(core);
+                self.message = Some(format!(
+                    "Mapped {} -> {}/{} [undo: {}]",
+                    item.client_model,
+                    item.provider_id,
+                    item.upstream_model,
+                    receipt.undo_snapshot_id
+                ));
+            }
+            Err(e) => {
+                self.message = Some(format!("Quick-fix failed: {e}"));
             }
         }
     }

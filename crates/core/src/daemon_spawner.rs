@@ -94,7 +94,9 @@ fn raw_get_health(port: u16, timeout: Duration) -> RawHealth {
                 }
             }
             Err(e) => {
-                eprintln!("[debug probe_health read err] {e:?}");
+                if !crate::store::secrets::StderrHintGuard::is_suppressed() {
+                    eprintln!("[debug probe_health read err] {e:?}");
+                }
                 break;
             }
         }
@@ -249,11 +251,15 @@ fn ensure_daemon_version(port: u16) {
         Some(v) if v == own => {}
         running => {
             let shown = running.as_deref().unwrap_or("(unknown)");
-            eprintln!(
-                "xfade: gateway daemon is v{shown} but this CLI is v{own}; restarting the daemon"
-            );
+            if !crate::store::secrets::StderrHintGuard::is_suppressed() {
+                eprintln!(
+                    "xfade: gateway daemon is v{shown} but this CLI is v{own}; restarting the daemon"
+                );
+            }
             if let Err(e) = crate::daemon::restart() {
-                eprintln!("xfade: daemon auto-restart failed ({e}); run `xfade serve restart`");
+                if !crate::store::secrets::StderrHintGuard::is_suppressed() {
+                    eprintln!("xfade: daemon auto-restart failed ({e}); run `xfade serve restart`");
+                }
                 return;
             }
             let start = Instant::now();
@@ -264,9 +270,11 @@ fn ensure_daemon_version(port: u16) {
                     return;
                 }
             }
-            eprintln!(
-                "xfade: daemon did not report healthy after restart; check ~/.config/xfade/serve.log"
-            );
+            if !crate::store::secrets::StderrHintGuard::is_suppressed() {
+                eprintln!(
+                    "xfade: daemon did not report healthy after restart; check ~/.config/xfade/serve.log"
+                );
+            }
         }
     }
 }
