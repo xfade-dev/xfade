@@ -1,0 +1,1264 @@
+use super::*;
+use std::sync::Arc;
+use xfade_core::store::secrets::FileStore;
+
+fn test_core(dir: &tempfile::TempDir) -> Core {
+    std::env::set_var("XFADE_TEST_SKIP_SPAWN", "1");
+    let home = dir.path().join("home");
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    Core::with_paths(
+        &home,
+        &data,
+        Arc::new(FileStore::new(data.join("secrets.json"))),
+    )
+    .unwrap()
+}
+
+fn add(core: &Core, tool: ToolKind, id: &str, base_url: Option<&str>) {
+    core.add_provider(
+        Provider::new(id, tool, base_url.map(str::to_string)),
+        Some("sk-test"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn next_wraps_around_the_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "a", Some("http://x"));
+    add(&core, ToolKind::ClaudeCode, "b", Some("http://y"));
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    assert_eq!(app.selected, 0);
+    app.next();
+    assert_eq!(app.selected, 1);
+    app.next();
+    assert_eq!(app.selected, 0);
+}
+
+#[test]
+fn prev_wraps_to_last_from_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "a", Some("http://x"));
+    add(&core, ToolKind::ClaudeCode, "b", Some("http://y"));
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.prev();
+    assert_eq!(app.selected, 1);
+}
+
+#[test]
+fn new_selects_the_active_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "a", Some("http://x"));
+    add(&core, ToolKind::ClaudeCode, "b", Some("http://y"));
+    core.use_provider(ToolKind::ClaudeCode, "b", true).unwrap();
+    let app = App::new(ToolKind::ClaudeCode, &core);
+    assert_eq!(app.selected_provider().map(|p| p.id.as_str()), Some("b"));
+}
+
+#[test]
+fn next_tool_cycles_through_all_tools_and_reloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::Codex, "cx", Some("http://x"));
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    let mut seen = vec![app.tool];
+    for _ in 0..ToolKind::ALL.len() {
+        app.next_tool(&core);
+        seen.push(app.tool);
+    }
+    // Full cycle returns to the starting tool.
+    assert_eq!(seen.first(), seen.last());
+    // Every tool was visited exactly once in between.
+    let mut middle = seen[..seen.len() - 1].to_vec();
+    middle.sort_by_key(|t| t.as_str());
+    middle.dedup();
+    assert_eq!(middle.len(), ToolKind::ALL.len());
+    // Providers were reloaded for the final tool.
+    assert!(app.providers.iter().all(|p| p.tool == app.tool));
+}
+
+#[test]
+fn prev_tool_cycles_backwards() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    let start = app.tool;
+    app.next_tool(&core);
+    assert_ne!(app.tool, start);
+    app.prev_tool(&core);
+    assert_eq!(app.tool, start);
+}
+
+#[test]
+fn next_tool_selects_new_tools_active_provider_not_colliding_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    // Same id "dup" in both tools, but with different roles. The old tool's
+    // first provider id must not leak selection into the new tool.
+    add(&core, ToolKind::ClaudeCode, "dup", Some("http://old"));
+    add(&core, ToolKind::ClaudeCode, "z", Some("http://z"));
+    add(&core, ToolKind::Codex, "dup", Some("http://new"));
+    add(&core, ToolKind::Codex, "active-cx", Some("http://a"));
+    core.use_provider(ToolKind::Codex, "active-cx", true)
+        .unwrap();
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    assert_eq!(app.selected_provider().map(|p| p.id.as_str()), Some("dup"));
+    app.next_tool(&core); // claude -> codex
+    assert_eq!(
+        app.selected_provider().map(|p| p.id.as_str()),
+        Some("active-cx"),
+        "tool switch must select the new tool's active provider, not the colliding id"
+    );
+}
+
+#[test]
+fn next_tool_clears_probes_from_previous_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "dup", Some("http://old"));
+    add(&core, ToolKind::Codex, "dup", Some("http://new"));
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.probes.insert("dup".into(), ProbeResult::Ms(42));
+    app.next_tool(&core);
+    assert!(
+        !app.probes.contains_key("dup"),
+        "probes must not leak across tools with colliding ids"
+    );
+}
+
+#[test]
+fn switch_selected_activates_and_sets_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "a", Some("http://x"));
+    add(&core, ToolKind::ClaudeCode, "b", Some("http://y"));
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.next();
+    app.switch_selected(&core);
+    assert_eq!(
+        app.active_provider().map(|p| p.id.as_str()),
+        Some("b"),
+        "provider b should be active after switch"
+    );
+    assert!(app.message.as_deref().unwrap_or("").contains('b'));
+}
+
+#[test]
+fn open_animates_from_center_with_scheduled_intro() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(
+        &core,
+        ToolKind::ClaudeCode,
+        "glm",
+        Some("http://gw.example:3000"),
+    );
+    core.use_provider(ToolKind::ClaudeCode, "glm", true)
+        .unwrap();
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    // The knob starts centered, not snapped to the cloud target, and the
+    // intro fade is scheduled to run.
+    assert!(
+        (app.fader_pos - 0.5).abs() < 1e-6,
+        "open must start centered, got {}",
+        app.fader_pos
+    );
+    assert!(app.is_animating(), "open must animate");
+    assert!(app.intro_until.is_some(), "intro must be scheduled");
+    // Re-pin the deadline so a stalled test runner (> INTRO_DURATION
+    // between new() and this line) can't clamp progress to 1.0.
+    app.intro_until = Some(Instant::now() + INTRO_DURATION);
+    assert!(
+        app.intro_progress() < 1.0,
+        "intro must not be complete at open"
+    );
+}
+
+#[test]
+fn fader_eases_to_local_target_after_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(
+        &core,
+        ToolKind::ClaudeCode,
+        "cloudy",
+        Some("http://gw.example:3000"),
+    );
+    add(
+        &core,
+        ToolKind::ClaudeCode,
+        "localy",
+        Some("http://127.0.0.1:11434"),
+    );
+    core.use_provider(ToolKind::ClaudeCode, "cloudy", true)
+        .unwrap();
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.intro_until = None; // isolate the switch slide from the open intro
+    app.next(); // select localy
+    app.switch_selected(&core);
+    assert!(app.is_animating(), "switch must start a slide");
+    let mut positions = vec![app.fader_pos];
+    for _ in 0..60 {
+        app.tick();
+        positions.push(app.fader_pos);
+    }
+    assert!(
+        positions.windows(2).any(|w| (w[0] - w[1]).abs() > 1e-4),
+        "knob must move across frames: {positions:?}"
+    );
+    assert!(
+        (app.fader_pos - FADER_LOCAL).abs() < 1e-3,
+        "knob must settle on the local target, got {}",
+        app.fader_pos
+    );
+    // is_animating also covers the (time-based) switch flash; clear it so
+    // the final assert reflects the fader alone.
+    app.flash_until = None;
+    assert!(!app.is_animating());
+}
+
+#[test]
+fn is_animating_includes_active_flash() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "a", Some("http://x"));
+    add(&core, ToolKind::ClaudeCode, "b", Some("http://y"));
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.intro_until = None;
+    app.next();
+    app.switch_selected(&core);
+    assert!(app.flash_until.is_some(), "switch must set a flash");
+    // Simulate the fader having settled while the flash is still active:
+    // the frame loop must keep repainting so the flash actually clears.
+    app.fader_pos = app.fader_target();
+    assert!(
+        app.is_animating(),
+        "an active flash must keep is_animating true"
+    );
+}
+
+#[test]
+fn user_interaction_overrides_slow_intro_easing() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(
+        &core,
+        ToolKind::ClaudeCode,
+        "glm",
+        Some("http://gw.example:3000"),
+    );
+    core.use_provider(ToolKind::ClaudeCode, "glm", true)
+        .unwrap();
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    assert!(app.intro_until.is_some(), "intro must be running");
+    // Before interaction: one tick advances the knob by the slow factor.
+    app.fader_pos = 0.5;
+    app.tick();
+    let slow_step = app.fader_pos;
+    // After interaction: the same tick must advance faster, even while
+    // the intro window is still open.
+    app.fader_pos = 0.5;
+    app.user_interacted = true;
+    app.tick();
+    assert!(
+        app.fader_pos > slow_step,
+        "interacted tick must outpace the intro glide: {} vs {slow_step}",
+        app.fader_pos
+    );
+}
+
+#[test]
+fn successful_switch_sets_flash_and_tick_expires_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "a", Some("http://x"));
+    add(&core, ToolKind::ClaudeCode, "b", Some("http://y"));
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.next();
+    app.switch_selected(&core);
+    assert!(app.flash_until.is_some(), "flash must follow a switch");
+    app.flash_until = Some(Instant::now() - Duration::from_millis(1));
+    app.tick();
+    assert!(app.flash_until.is_none(), "expired flash must clear");
+}
+
+#[test]
+fn tick_cycles_the_spinner_glyph() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "a", Some("http://x"));
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    let first = app.spinner_glyph();
+    app.tick();
+    assert_ne!(first, app.spinner_glyph(), "spinner must advance");
+    for _ in 0..(SPINNER.len() - 1) {
+        app.tick();
+    }
+    assert_eq!(
+        app.spinner_glyph(),
+        first,
+        "spinner must wrap the full cycle"
+    );
+}
+
+#[test]
+fn start_edit_prefills_from_selected_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    let mut p = Provider::new("glm", ToolKind::ClaudeCode, Some("http://gw:3000".into()));
+    p.extra = serde_json::json!({"model": "glm-4.6"});
+    core.add_provider(p, Some("sk-test")).unwrap();
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_edit();
+    let edit = app.edit.as_ref().expect("edit state");
+    assert_eq!(edit.provider_id, "glm");
+    assert_eq!(edit.base_url, "http://gw:3000");
+    assert_eq!(edit.model, "glm-4.6");
+    assert!(edit.api_key.is_empty(), "api key starts blank = keep");
+    assert_eq!(edit.field, EditField::BaseUrl);
+}
+
+#[test]
+fn edit_char_and_backspace_touch_only_focused_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "a", Some("http://x"));
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_edit();
+    app.edit_char('!');
+    assert!(app.edit.as_ref().unwrap().base_url.ends_with('!'));
+    assert_eq!(app.edit.as_ref().unwrap().model, "");
+    app.edit_backspace();
+    assert_eq!(app.edit.as_ref().unwrap().base_url, "http://x");
+    app.edit_next_field(); // -> Model
+    app.edit_char('m');
+    assert_eq!(app.edit.as_ref().unwrap().model, "m");
+    assert_eq!(app.edit.as_ref().unwrap().base_url, "http://x");
+}
+
+#[test]
+fn edit_next_field_cycles_base_url_model_apikey() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "a", Some("http://x"));
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_edit();
+    assert_eq!(app.edit.as_ref().unwrap().field, EditField::BaseUrl);
+    app.edit_next_field();
+    assert_eq!(app.edit.as_ref().unwrap().field, EditField::Model);
+    app.edit_next_field();
+    assert_eq!(app.edit.as_ref().unwrap().field, EditField::Protocol);
+    app.edit_next_field();
+    assert_eq!(app.edit.as_ref().unwrap().field, EditField::ApiKey);
+    app.edit_next_field();
+    assert_eq!(app.edit.as_ref().unwrap().field, EditField::BaseUrl);
+}
+
+#[test]
+fn edit_prev_field_moves_backwards() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "a", Some("http://x"));
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_edit();
+    assert_eq!(app.edit.as_ref().unwrap().field, EditField::BaseUrl);
+    app.edit_prev_field();
+    assert_eq!(app.edit.as_ref().unwrap().field, EditField::ApiKey);
+    app.edit_prev_field();
+    assert_eq!(app.edit.as_ref().unwrap().field, EditField::Protocol);
+    app.edit_prev_field();
+    assert_eq!(app.edit.as_ref().unwrap().field, EditField::Model);
+    app.edit_prev_field();
+    assert_eq!(app.edit.as_ref().unwrap().field, EditField::BaseUrl);
+}
+
+#[test]
+fn edit_protocol_saves_and_select_tool_jumps() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "a", Some("http://x"));
+    add(&core, ToolKind::ClaudeCode, "b", Some("http://y"));
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+
+    app.last();
+    assert_eq!(app.selected, 1);
+    app.first();
+    assert_eq!(app.selected, 0);
+
+    app.start_edit();
+    app.edit_next_field(); // -> Model
+    app.edit_next_field(); // -> Protocol
+    app.edit_cycle(true); // chat -> messages
+    app.submit_edit(&core);
+    let p = core
+        .list(Some(ToolKind::ClaudeCode))
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == "a")
+        .unwrap();
+    assert_eq!(p.protocol, ProviderProtocol::Messages);
+
+    app.select_tool(&core, 1);
+    assert_eq!(app.tool, ToolKind::ALL[1]);
+}
+
+#[test]
+fn cancel_edit_discards_and_returns_to_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "a", Some("http://x"));
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_edit();
+    app.edit_char('z');
+    app.cancel_edit();
+    assert!(!app.is_editing());
+    let p = &app.providers[0];
+    assert_eq!(p.base_url.as_deref(), Some("http://x"));
+}
+
+#[test]
+fn submit_edit_updates_base_url_and_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "a", Some("http://x"));
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_edit();
+    {
+        let e = app.edit.as_mut().unwrap();
+        e.base_url = "http://new:8080".into();
+        e.model = "m-1".into();
+    }
+    app.submit_edit(&core);
+    assert!(!app.is_editing());
+    let p = &app.providers[0];
+    assert_eq!(p.base_url.as_deref(), Some("http://new:8080"));
+    assert_eq!(p.extra["model"].as_str(), Some("m-1"));
+}
+
+#[test]
+fn submit_edit_blank_base_url_switches_to_official() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "a", Some("http://x"));
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_edit();
+    app.edit.as_mut().unwrap().base_url = "   ".into();
+    app.submit_edit(&core);
+    assert!(app.providers[0].is_official());
+}
+
+#[test]
+fn submit_edit_blank_api_key_keeps_existing_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "a", Some("http://x"));
+    let before = core.secrets().get("xfade/claude/a").unwrap();
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_edit();
+    app.submit_edit(&core);
+    let after = core.secrets().get("xfade/claude/a").unwrap();
+    assert_eq!(before, after, "blank api key must not rotate the secret");
+    assert_eq!(after, "sk-test");
+}
+
+#[test]
+fn submit_edit_preserves_original_capture_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    let mut p = Provider::new("cx", ToolKind::Codex, Some("http://gw:3000".into()));
+    p.extra = serde_json::json!({
+        "model": "glm-4.6",
+        "_original_model": "gpt-5",
+        "_original_context_window": 200000
+    });
+    core.add_provider(p, Some("sk-test")).unwrap();
+    let mut app = App::new(ToolKind::Codex, &core);
+    app.start_edit();
+    {
+        let e = app.edit.as_mut().unwrap();
+        e.base_url = "http://new:8080".into();
+        e.model = "glm-4.7".into();
+    }
+    app.submit_edit(&core);
+    let p = &app.providers[0];
+    assert_eq!(p.extra["model"], "glm-4.7", "model must be updated");
+    assert_eq!(
+        p.extra["_original_model"], "gpt-5",
+        "_original_* must survive"
+    );
+    assert_eq!(p.extra["_original_context_window"], 200000);
+}
+
+#[test]
+fn submit_edit_reapplies_adapter_when_active() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "a", Some("http://x"));
+    core.use_provider(ToolKind::ClaudeCode, "a", true).unwrap();
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_edit();
+    {
+        let e = app.edit.as_mut().unwrap();
+        e.base_url = "http://new:8080".into();
+    }
+    app.submit_edit(&core);
+    // The adapter config on disk must reflect the new base_url.
+    let written = std::fs::read_to_string(
+        dir.path()
+            .join("home")
+            .join(".claude")
+            .join("settings.json"),
+    )
+    .unwrap();
+    assert!(
+        written.contains("new:8080"),
+        "active provider's live config must be re-applied, got: {written}"
+    );
+}
+
+#[test]
+fn submit_add_uses_shared_global_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.update_config(
+        None,
+        Some("https://global.example"),
+        Some("global-model"),
+        None,
+    )
+    .unwrap();
+    core.set_global_api_key("sk-global").unwrap();
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+
+    app.start_add(&core);
+    {
+        let add = app.add.as_mut().unwrap();
+        add.id = "shared".into();
+        // Blank values exercise the shared Core defaults rather than
+        // merely persisting the values prefilled by start_add.
+        add.base_url.clear();
+        add.model.clear();
+    }
+    app.submit_input(&core);
+
+    let provider = app
+        .providers
+        .iter()
+        .find(|provider| provider.id == "shared")
+        .unwrap();
+    assert_eq!(provider.base_url.as_deref(), Some("https://global.example"));
+    assert_eq!(provider.extra["model"], "global-model");
+    assert_eq!(core.secrets().get(&provider.key_ref).unwrap(), "sk-global");
+}
+
+#[test]
+fn start_add_leaves_fields_blank_and_keeps_global_as_hints() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.update_config(None, Some("https://g.example"), Some("g-model"), None)
+        .unwrap();
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_add(&core);
+    let add = app.add.as_ref().unwrap();
+    assert!(add.base_url.is_empty() && add.model.is_empty());
+    assert_eq!(add.global_base_url.as_deref(), Some("https://g.example"));
+    assert_eq!(add.global_model.as_deref(), Some("g-model"));
+}
+
+#[test]
+fn submit_add_blank_url_without_global_requires_official() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_add(&core);
+    app.add.as_mut().unwrap().id = "x".into();
+    app.submit_input(&core);
+    assert!(app.is_adding(), "form must stay open so input isn't lost");
+    assert!(app
+        .message
+        .as_deref()
+        .unwrap()
+        .contains("Base URL required"));
+    assert!(core.list(Some(ToolKind::ClaudeCode)).unwrap().is_empty());
+
+    app.add.as_mut().unwrap().official = true;
+    app.submit_input(&core);
+    assert!(!app.is_adding());
+    assert!(app.providers[0].is_official());
+}
+
+#[test]
+fn submit_add_duplicate_id_keeps_existing_and_form() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "a", Some("http://x"));
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_add(&core);
+    {
+        let add = app.add.as_mut().unwrap();
+        add.id = "a".into();
+        add.base_url = "http://other".into();
+        add.api_key = "sk-new".into();
+    }
+    app.submit_input(&core);
+    assert!(app.is_adding());
+    assert!(app.message.as_deref().unwrap().contains("already exists"));
+    assert_eq!(app.providers[0].base_url.as_deref(), Some("http://x"));
+    assert_eq!(core.secrets().get("xfade/claude/a").unwrap(), "sk-test");
+}
+
+#[test]
+fn submit_add_selects_the_new_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "a", Some("http://x"));
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_add(&core);
+    {
+        let add = app.add.as_mut().unwrap();
+        add.id = "z".into();
+        add.base_url = "http://z".into();
+        add.api_key = "sk".into();
+    }
+    app.submit_input(&core);
+    assert_eq!(app.selected_provider().map(|p| p.id.as_str()), Some("z"));
+}
+
+#[test]
+fn pending_backend_switch_refuses_global_key_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    // test_core injects a store, so "active" falls back to the config value
+    // (keyring). Asking for a different backend therefore models the
+    // pending-switch state: a key must not be written to the old store.
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_config(&core);
+    let active = app.config_edit.as_ref().unwrap().active_secrets;
+    assert_eq!(active, SecretsBackend::Keyring);
+    {
+        let c = app.config_edit.as_mut().unwrap();
+        c.secrets = "file".into();
+        c.api_key = "sk-would-go-to-old-store".into();
+    }
+    app.submit_input(&core);
+    assert!(app.is_configuring(), "form must stay open");
+    assert!(app.message.as_deref().unwrap().contains("backend change"));
+    assert!(core.global_api_key().is_none());
+    assert_eq!(core.config().secrets, SecretsBackend::Keyring);
+}
+
+#[test]
+fn delete_clears_stale_probe_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "gone", Some("http://x"));
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.probes.insert("gone".into(), ProbeResult::Ms(5));
+    app.request_delete();
+    app.confirm_delete(&core, true);
+    assert!(!app.probes.contains_key("gone"));
+}
+
+#[test]
+fn config_choice_fields_cycle_instead_of_accepting_typed_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_config(&core);
+
+    // Secrets: typed text is ignored; Space/Right/Left cycle and wrap.
+    app.edit_char('x');
+    assert_eq!(app.config_edit.as_ref().unwrap().secrets, "keyring");
+    app.edit_char(' ');
+    assert_eq!(app.config_edit.as_ref().unwrap().secrets, "file");
+    app.edit_cycle(true);
+    assert_eq!(app.config_edit.as_ref().unwrap().secrets, "keyring");
+    app.edit_cycle(false);
+    assert_eq!(app.config_edit.as_ref().unwrap().secrets, "file");
+    app.edit_backspace();
+    assert_eq!(app.config_edit.as_ref().unwrap().secrets, "file");
+
+    // API: openai (preselected) <-> anthropic; Backspace resets.
+    app.edit_next_field();
+    app.edit_next_field();
+    app.edit_next_field();
+    assert_eq!(app.config_edit.as_ref().unwrap().field, ConfigField::Api);
+    assert_eq!(app.config_edit.as_ref().unwrap().api, "openai-completions");
+    app.edit_cycle(true);
+    assert_eq!(app.config_edit.as_ref().unwrap().api, "anthropic-messages");
+    app.edit_cycle(true);
+    assert_eq!(app.config_edit.as_ref().unwrap().api, "openai-completions");
+    app.edit_cycle(false);
+    assert_eq!(app.config_edit.as_ref().unwrap().api, "anthropic-messages");
+    app.edit_backspace();
+    assert_eq!(app.config_edit.as_ref().unwrap().api, "openai-completions");
+}
+
+#[test]
+fn add_protocol_and_official_are_choices() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_add(&core);
+    for _ in 0..4 {
+        app.edit_next_field();
+    }
+    assert_eq!(app.add.as_ref().unwrap().field, AddField::Protocol);
+    app.edit_char('z'); // ignored
+    assert_eq!(app.add.as_ref().unwrap().protocol, "");
+    app.edit_cycle(true);
+    assert_eq!(app.add.as_ref().unwrap().protocol, "chat");
+    app.edit_char(' ');
+    assert_eq!(app.add.as_ref().unwrap().protocol, "messages");
+    app.edit_cycle(false);
+    app.edit_cycle(false);
+    assert_eq!(app.add.as_ref().unwrap().protocol, "");
+    app.edit_cycle(false);
+    assert_eq!(app.add.as_ref().unwrap().protocol, "responses");
+    app.edit_backspace();
+    assert_eq!(app.add.as_ref().unwrap().protocol, "");
+
+    app.edit_next_field();
+    assert_eq!(app.add.as_ref().unwrap().field, AddField::Official);
+    app.edit_cycle(true);
+    assert!(app.add.as_ref().unwrap().official);
+    app.edit_cycle(false);
+    assert!(!app.add.as_ref().unwrap().official);
+}
+
+#[test]
+fn cycle_choice_recovers_from_unknown_value() {
+    // A hand-edited config.json value outside the list must not trap the
+    // user: stepping lands on a valid option in either direction.
+    assert_eq!(
+        cycle_choice(&API_CHOICES, "weird", true),
+        "openai-completions"
+    );
+    assert_eq!(
+        cycle_choice(&API_CHOICES, "weird", false),
+        "anthropic-messages"
+    );
+}
+
+#[test]
+fn config_saves_chosen_secrets_and_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_config(&core);
+    app.edit_cycle(true); // secrets -> file
+    for _ in 0..3 {
+        app.edit_next_field();
+    }
+    assert_eq!(app.config_edit.as_ref().unwrap().api, "openai-completions");
+    app.edit_cycle(true); // api -> anthropic-messages
+    app.submit_input(&core);
+    let cfg = core.config();
+    assert_eq!(cfg.secrets, SecretsBackend::File);
+    assert_eq!(cfg.api.as_deref(), Some("anthropic-messages"));
+    assert!(app.message.as_deref().unwrap().contains("restart"));
+}
+
+#[test]
+fn submit_global_config_updates_cli_visible_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_config(&core);
+    {
+        let config = app.config_edit.as_mut().unwrap();
+        config.base_url = "https://gateway.example".into();
+        config.model = "model-x".into();
+        config.api = "anthropic-messages".into();
+        config.api_key = "sk-shared".into();
+    }
+    app.submit_input(&core);
+
+    let config = core.config();
+    assert_eq!(config.base_url.as_deref(), Some("https://gateway.example"));
+    assert_eq!(config.model.as_deref(), Some("model-x"));
+    assert_eq!(config.api.as_deref(), Some("anthropic-messages"));
+    assert_eq!(core.global_api_key().as_deref(), Some("sk-shared"));
+}
+
+#[test]
+fn delete_requires_confirmation_and_removes_non_active_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "unused", Some("http://x"));
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+
+    app.request_delete();
+    assert_eq!(app.delete_confirm.as_deref(), Some("unused"));
+    assert!(core
+        .list(Some(ToolKind::ClaudeCode))
+        .unwrap()
+        .iter()
+        .any(|provider| provider.id == "unused"));
+    app.confirm_delete(&core, true);
+    assert!(app.providers.is_empty());
+}
+
+#[test]
+fn is_local_url_detects_loopback_and_treats_official_as_cloud() {
+    assert!(is_local_url(Some("http://127.0.0.1:24860")));
+    assert!(is_local_url(Some("http://localhost:11434/v1")));
+    assert!(is_local_url(Some("http://[::1]:8080")));
+    assert!(is_local_url(Some("http://192.168.1.10:11434")));
+    assert!(is_local_url(Some("http://10.0.0.5:3000")));
+    assert!(is_local_url(Some("http://172.16.3.4:8080")));
+    assert!(!is_local_url(Some("https://api.deepseek.com")));
+    assert!(!is_local_url(Some("https://8.8.8.8")));
+    assert!(!is_local_url(None), "official login counts as cloud side");
+}
+
+#[test]
+fn probe_target_parses_host_and_default_ports() {
+    assert_eq!(
+        probe_target("http://127.0.0.1:24860"),
+        Some(("127.0.0.1".into(), 24860))
+    );
+    assert_eq!(
+        probe_target("https://api.deepseek.com/v1"),
+        Some(("api.deepseek.com".into(), 443))
+    );
+    assert_eq!(
+        probe_target("http://localhost:11434"),
+        Some(("localhost".into(), 11434))
+    );
+    assert_eq!(
+        probe_target("http://[::1]:8080"),
+        Some(("::1".into(), 8080))
+    );
+    assert_eq!(probe_target("not a url"), None);
+}
+
+#[test]
+fn probe_latency_measures_a_listening_socket() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let ms = probe_latency("127.0.0.1", port, std::time::Duration::from_millis(500));
+    assert!(ms.is_some(), "probe to a live listener should succeed");
+}
+
+#[test]
+fn probe_latency_returns_none_for_a_closed_port() {
+    // Bind then drop to get a port that is closed again.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    assert!(probe_latency("127.0.0.1", port, std::time::Duration::from_millis(200)).is_none());
+}
+
+#[test]
+fn cycle_model_candidate_wraps_and_handles_empty() {
+    assert_eq!(cycle_model_candidate(&[], "x", true), None);
+    let models = vec!["m1".into(), "m2".into(), "m3".into()];
+    assert_eq!(cycle_model_candidate(&models, "", true), Some("m1".into()));
+    assert_eq!(cycle_model_candidate(&models, "", false), Some("m3".into()));
+    assert_eq!(
+        cycle_model_candidate(&models, "m1", true),
+        Some("m2".into())
+    );
+    assert_eq!(
+        cycle_model_candidate(&models, "m1", false),
+        Some("m3".into())
+    );
+}
+
+#[test]
+fn start_edit_and_cycle_use_probed_models_and_tool_switch_clears_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("glm", ToolKind::ClaudeCode, Some("http://gw:3000".into())),
+        Some("sk"),
+    )
+    .unwrap();
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.model_probes.insert(
+        "glm".into(),
+        ModelProbeResult::Models(vec!["glm-4".into(), "glm-4-plus".into()]),
+    );
+    app.model_probing.insert("glm".into());
+    assert!(app.is_animating());
+
+    app.start_edit();
+    app.edit_next_field(); // -> EditField::Model
+    app.edit_cycle(true);
+    assert_eq!(app.edit.as_ref().unwrap().model, "glm-4");
+    app.edit_cycle(true);
+    assert_eq!(app.edit.as_ref().unwrap().model, "glm-4-plus");
+    app.cancel_edit();
+
+    app.next_tool(&core);
+    assert!(app.model_probes.is_empty());
+    assert!(app.model_probing.is_empty());
+}
+
+#[test]
+fn model_map_add_edit_delete_and_toggle_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("glm", ToolKind::ClaudeCode, Some("http://gw:3000".into())),
+        Some("sk"),
+    )
+    .unwrap();
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.model_probes.insert(
+        "glm".into(),
+        ModelProbeResult::Models(vec!["glm-4".into(), "glm-4-plus".into()]),
+    );
+
+    app.start_model_map(&core);
+    assert!(app.is_model_mapping());
+    assert!(!app.model_map.as_ref().unwrap().models_merge);
+
+    app.model_map_toggle_merge(&core);
+    assert!(app.model_map.as_ref().unwrap().models_merge);
+    assert!(core.db().models_merge_enabled().unwrap());
+
+    app.model_map_start_add();
+    for c in "sonnet".chars() {
+        app.edit_char(c);
+    }
+    app.edit_next_field(); // Provider (defaults to "glm")
+    app.edit_next_field(); // UpstreamModel
+    app.edit_cycle(true); // picks "glm-4"
+    app.submit_input(&core);
+
+    let mm = app.model_map.as_ref().unwrap();
+    assert!(mm.editing.is_none());
+    assert_eq!(
+        mm.rows,
+        vec![("sonnet".into(), "glm".into(), "glm-4".into())]
+    );
+    assert_eq!(
+        core.db()
+            .get_model_mappings()
+            .unwrap()
+            .get("sonnet")
+            .and_then(|m| m.get("glm"))
+            .map(String::as_str),
+        Some("glm-4")
+    );
+
+    app.model_map_delete(&core);
+    assert!(app.model_map.as_ref().unwrap().rows.is_empty());
+    app.cancel_edit();
+    assert!(!app.is_model_mapping());
+}
+
+#[test]
+fn routes_toggle_reorder_edit_model_and_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("glm", ToolKind::ClaudeCode, Some("http://gw:3000".into())),
+        Some("sk1"),
+    )
+    .unwrap();
+    core.add_provider(
+        Provider::new("ds", ToolKind::ClaudeCode, Some("http://ds:3000".into())),
+        Some("sk2"),
+    )
+    .unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.model_probes.insert(
+        "ds".into(),
+        ModelProbeResult::Models(vec!["deepseek-chat".into(), "deepseek-reasoner".into()]),
+    );
+
+    app.start_routes(&core);
+    assert!(app.is_routing());
+
+    // Enable first route ("ds" or "glm" depending on list order)
+    let first_id = app.routes_edit.as_ref().unwrap().entries[0]
+        .provider_id
+        .clone();
+    app.routes_toggle_selected();
+    app.routes_next();
+    let second_id = app.routes_edit.as_ref().unwrap().entries[1]
+        .provider_id
+        .clone();
+    app.routes_toggle_selected();
+
+    // Swap second into first place
+    app.routes_move_up();
+    assert_eq!(
+        app.routes_edit.as_ref().unwrap().entries[0].provider_id,
+        second_id
+    );
+
+    // Set model on whichever is "ds"
+    if second_id == "ds" {
+        app.routes_start_edit_model();
+        app.edit_cycle(true);
+        app.routes_finish_edit_model();
+    } else {
+        app.routes_next();
+        app.routes_start_edit_model();
+        app.edit_cycle(true);
+        app.routes_finish_edit_model();
+    }
+
+    app.submit_input(&core);
+    assert!(!app.is_routing());
+
+    let (routes, _, _) = core.db().get_routes().unwrap().unwrap();
+    assert_eq!(routes, vec![second_id, first_id]);
+    let rm = core.db().get_route_models().unwrap();
+    assert_eq!(rm.get("ds").map(String::as_str), Some("deepseek-chat"));
+}
+
+#[test]
+fn delete_clears_stale_model_probe_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "gone", Some("http://x"));
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.model_probes
+        .insert("gone".into(), ModelProbeResult::Models(vec!["m1".into()]));
+    app.model_probing.insert("gone".into());
+    app.request_delete();
+    app.confirm_delete(&core, true);
+    assert!(!app.model_probes.contains_key("gone"));
+    assert!(!app.model_probing.contains("gone"));
+}
+
+#[test]
+fn model_map_provider_field_is_cycle_only_and_wildcard_models_sorted() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "glm", Some("http://gw:3000"));
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.model_probes.insert(
+        "glm".into(),
+        ModelProbeResult::Models(vec!["z-model".into(), "a-model".into()]),
+    );
+
+    let sorted = App::models_for_provider_choice(&app.model_probes, "*");
+    assert_eq!(sorted, vec!["a-model", "z-model"]);
+
+    app.start_model_map(&core);
+    app.model_map_start_add();
+    app.edit_next_field(); // move to Provider
+    let initial = app
+        .model_map
+        .as_ref()
+        .unwrap()
+        .editing
+        .as_ref()
+        .unwrap()
+        .provider_id
+        .clone();
+    app.edit_char('x');
+    app.edit_backspace();
+    assert_eq!(
+        app.model_map
+            .as_ref()
+            .unwrap()
+            .editing
+            .as_ref()
+            .unwrap()
+            .provider_id,
+        initial
+    );
+}
+
+#[test]
+fn model_map_template_and_profile_overlays_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new(
+            "anthropic",
+            ToolKind::ClaudeCode,
+            Some("https://api.anthropic.com".into()),
+        ),
+        Some("sk-ant"),
+    )
+    .unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.model_probes.insert(
+        "anthropic".into(),
+        ModelProbeResult::Models(vec![
+            "claude-opus-5-5".into(),
+            "claude-sonnet-5-5".into(),
+            "claude-haiku-5-5".into(),
+        ]),
+    );
+    app.start_model_map(&core);
+
+    // Open template picker (defaults to selected provider "ds"), apply
+    app.model_map_open_template();
+    assert!(app.model_map.as_ref().unwrap().template_picker.is_some());
+    app.model_map_template_apply(&core);
+    assert!(app.model_map.as_ref().unwrap().template_picker.is_none());
+    assert_eq!(app.model_map.as_ref().unwrap().rows.len(), 3);
+
+    // Open profile picker, save, clear, switch back, delete
+    app.model_map_open_profile(&core);
+    app.model_map_profile_start_save();
+    for c in "ds-fast".chars() {
+        app.model_map_profile_save_char(c);
+    }
+    app.model_map_profile_commit_save(&core);
+    assert_eq!(
+        app.model_map
+            .as_ref()
+            .unwrap()
+            .profile_picker
+            .as_ref()
+            .unwrap()
+            .profiles
+            .len(),
+        1
+    );
+
+    core.db().clear_model_mappings().unwrap();
+    app.model_map_profile_switch(&core);
+    assert_eq!(app.model_map.as_ref().unwrap().rows.len(), 3);
+
+    app.model_map_open_profile(&core);
+    app.model_map_profile_delete(&core);
+    assert!(app
+        .model_map
+        .as_ref()
+        .unwrap()
+        .profile_picker
+        .as_ref()
+        .unwrap()
+        .profiles
+        .is_empty());
+}
+
+#[test]
+fn model_map_template_replace_refuses_zero_resolved_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new(
+            "custom-gw",
+            ToolKind::ClaudeCode,
+            Some("https://custom.example.com".into()),
+        ),
+        Some("sk-custom"),
+    )
+    .unwrap();
+    core.db()
+        .set_model_mapping("claude-sonnet-5-5[1m]", "custom-gw", "claude-sonnet-5-5")
+        .unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    // Open template picker for "custom-gw" without probing -> all rules unmatched
+    app.model_map_open_template();
+    let tp = app
+        .model_map
+        .as_ref()
+        .unwrap()
+        .template_picker
+        .as_ref()
+        .unwrap();
+    assert!(!tp.merge);
+    assert!(tp.preview.iter().all(|r| r.upstream_model.is_empty()));
+
+    app.model_map_template_apply(&core);
+    // Template picker stays open with guidance message, and DB mapping is preserved
+    assert!(app.model_map.as_ref().unwrap().template_picker.is_some());
+    assert!(app
+        .message
+        .as_deref()
+        .unwrap_or("")
+        .contains("0 rules resolved"));
+    let saved = core.db().get_model_mappings().unwrap();
+    assert_eq!(
+        saved["claude-sonnet-5-5[1m]"]["custom-gw"],
+        "claude-sonnet-5-5"
+    );
+}
+
+#[test]
+fn model_map_explain_suggest_and_undo_overlays_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new(
+            "devops",
+            ToolKind::ClaudeCode,
+            Some("https://api.anthropic.com".into()),
+        ),
+        Some("sk-devops"),
+    )
+    .unwrap();
+    core.db()
+        .upsert_provider_catalog_batch(
+            "devops",
+            &[
+                "claude-opus-5-5".into(),
+                "claude-sonnet-5-5".into(),
+                "claude-haiku-5-5".into(),
+            ],
+        )
+        .unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+
+    // Open L1 suggest, cycle strategy, commit
+    app.model_map_open_suggest(&core);
+    assert!(app.model_map.as_ref().unwrap().suggest_overlay.is_some());
+    app.model_map_suggest_cycle_strategy(&core);
+    app.model_map_suggest_commit(&core);
+    assert!(app.model_map.as_ref().unwrap().suggest_overlay.is_none());
+    assert_eq!(
+        core.db()
+            .list_tier_routes(Some(ToolKind::ClaudeCode.as_str()))
+            .unwrap()
+            .len(),
+        3
+    );
+
+    // Open Explain overlay and verify resolution
+    app.model_map_open_explain(&core);
+    let ex = app
+        .model_map
+        .as_ref()
+        .unwrap()
+        .explain_overlay
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        ex.result
+            .as_ref()
+            .unwrap()
+            .resolved
+            .as_ref()
+            .unwrap()
+            .candidates[0]
+            .provider_id,
+        "devops"
+    );
+    app.model_map_close_explain();
+
+    // Undo restores empty matrix
+    app.model_map_undo(&core);
+    assert_eq!(
+        core.db()
+            .list_tier_routes(Some(ToolKind::ClaudeCode.as_str()))
+            .unwrap()
+            .len(),
+        0
+    );
+}

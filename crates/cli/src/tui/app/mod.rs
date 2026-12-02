@@ -1,0 +1,557 @@
+//! Testable state machine behind the TUI. Rendering lives in `ui.rs`;
+//! everything here is pure logic over `Core` so it can be unit-tested
+//! without a terminal.
+
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+use xfade_core::{AddProviderInput, Core, Provider, ProviderProtocol, SecretsBackend, ToolKind};
+
+/// Normalized knob positions (0.0 = far local end, 1.0 = far cloud end).
+pub const FADER_LOCAL: f32 = 0.2;
+pub const FADER_CLOUD: f32 = 0.8;
+/// Braille spinner frames shown while a latency probe is in flight.
+pub const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+/// How long the fader/status highlight lasts after a successful switch.
+const FLASH_DURATION: Duration = Duration::from_millis(450);
+/// How long the open animation runs: the header gradients fade in while the
+/// knob eases from center to the active provider's side. Long enough to be
+/// clearly visible on launch — the terminal's alt-screen switch would otherwise
+/// mask a shorter intro.
+const INTRO_DURATION: Duration = Duration::from_millis(1200);
+
+/// Fixed-choice fields are picked with Left/Right/Space instead of typed, so a
+/// first-time user sees every valid value. Each entry is `(stored, shown)`.
+pub const SECRETS_CHOICES: [(&str, &str); 2] = [("keyring", "keyring"), ("file", "file")];
+pub const API_CHOICES: [(&str, &str); 2] = [
+    ("openai-completions", "openai-completions"),
+    ("anthropic-messages", "anthropic-messages"),
+];
+/// Pre-selected API type; matches what Pi/OMP/OpenClaw fall back to when unset.
+const DEFAULT_API: &str = "openai-completions";
+pub const PROTOCOL_CHOICES: [(&str, &str); 4] = [
+    ("", "auto"),
+    ("chat", "chat"),
+    ("messages", "messages"),
+    ("responses", "responses"),
+];
+
+/// Next/previous stored value in `choices`, wrapping. A current value outside
+/// the list (e.g. hand-edited `config.json`) steps onto the first/last entry.
+fn cycle_choice(choices: &[(&str, &str)], current: &str, forward: bool) -> String {
+    let n = choices.len();
+    let next = match choices.iter().position(|(v, _)| *v == current) {
+        Some(i) if forward => (i + 1) % n,
+        Some(i) => (i + n - 1) % n,
+        None if forward => 0,
+        None => n - 1,
+    };
+    choices[next].0.to_string()
+}
+
+/// Outcome of a latency probe against one provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeResult {
+    Ms(u128),
+    Failed,
+}
+
+/// Outcome of a `/v1/models` catalog probe against one provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelProbeResult {
+    Models(Vec<String>),
+    Failed(String),
+}
+
+/// Cycle through discovered model candidates when the user presses Left/Right on
+/// a model field. Returns `None` when no candidates are available.
+pub fn cycle_model_candidate(
+    candidates: &[String],
+    current: &str,
+    forward: bool,
+) -> Option<String> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let n = candidates.len();
+    let next = match candidates.iter().position(|m| m == current) {
+        Some(i) if forward => (i + 1) % n,
+        Some(i) => (i + n - 1) % n,
+        None if forward => 0,
+        None => n - 1,
+    };
+    Some(candidates[next].clone())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditField {
+    BaseUrl,
+    Model,
+    Protocol,
+    ApiKey,
+}
+
+#[derive(Debug, Clone)]
+pub struct EditState {
+    pub provider_id: String,
+    pub field: EditField,
+    pub base_url: String,
+    pub model: String,
+    pub protocol: String,
+    pub api_key: String,
+    pub available_models: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddField {
+    Id,
+    BaseUrl,
+    Model,
+    ApiKey,
+    Protocol,
+    Official,
+}
+
+#[derive(Debug, Clone)]
+pub struct AddState {
+    pub field: AddField,
+    pub id: String,
+    pub base_url: String,
+    pub model: String,
+    pub api_key: String,
+    pub protocol: String,
+    pub official: bool,
+    /// Global defaults shown as placeholders. They are applied by `Core` when a
+    /// field is left blank, not prefilled, so a blank field never looks like
+    /// an editable value that silently comes back.
+    pub global_base_url: Option<String>,
+    pub global_model: Option<String>,
+    pub available_models: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigField {
+    Secrets,
+    BaseUrl,
+    Model,
+    Api,
+    TtftTimeout,
+    IdleTimeout,
+    ApiKey,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConfigState {
+    pub field: ConfigField,
+    /// Backend this process is really using (not merely what `config.json`
+    /// says), so a pending backend switch can't send a key to the old store.
+    pub active_secrets: SecretsBackend,
+    pub secrets: String,
+    pub base_url: String,
+    pub model: String,
+    pub api: String,
+    pub ttft_timeout_secs: String,
+    pub idle_timeout_secs: String,
+    pub api_key: String,
+    pub api_key_is_set: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelMapField {
+    Alias,
+    Provider,
+    UpstreamModel,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelMapEdit {
+    pub field: ModelMapField,
+    pub alias: String,
+    pub provider_id: String,
+    pub upstream_model: String,
+    pub available_models: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TemplatePickerState {
+    pub templates: Vec<xfade_core::model_map_templates::ModelMapTemplate>,
+    pub template_idx: usize,
+    pub provider_idx: usize,
+    pub merge: bool,
+    pub preview: Vec<xfade_core::model_map_templates::ResolvedTemplateRule>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProfilePickerState {
+    pub profiles: Vec<xfade_core::models::ModelMapProfile>,
+    pub selected: usize,
+    pub merge: bool,
+    pub saving_name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExplainOverlayState {
+    pub query: String,
+    pub result: Option<xfade_core::router::execution::ExplainResult>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SuggestOverlayState {
+    pub strategy_idx: usize,
+    pub strategies: Vec<xfade_core::router::plan::SuggestStrategy>,
+    pub plan: Option<xfade_core::router::plan::RoutePlan>,
+    pub preview: Option<xfade_core::router::plan::PlanPreview>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelMapState {
+    pub models_merge: bool,
+    pub selected_row: usize,
+    pub rows: Vec<(String, String, String)>,
+    pub editing: Option<ModelMapEdit>,
+    pub provider_choices: Vec<String>,
+    pub template_picker: Option<TemplatePickerState>,
+    pub profile_picker: Option<ProfilePickerState>,
+    pub matrix: Option<xfade_core::router::plan::RoutingMatrixView>,
+    pub explain_overlay: Option<ExplainOverlayState>,
+    pub suggest_overlay: Option<SuggestOverlayState>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RouteEntry {
+    pub provider_id: String,
+    pub enabled: bool,
+    pub model: String,
+    pub available_models: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RoutesState {
+    pub entries: Vec<RouteEntry>,
+    pub selected_row: usize,
+    pub editing_model: bool,
+    pub target_protocol: String,
+    pub model_override: Option<String>,
+}
+
+pub struct App {
+    pub tool: ToolKind,
+    pub providers: Vec<Provider>,
+    pub selected: usize,
+    pub message: Option<String>,
+    pub edit: Option<EditState>,
+    pub add: Option<AddState>,
+    pub config_edit: Option<ConfigState>,
+    pub model_map: Option<ModelMapState>,
+    pub routes_edit: Option<RoutesState>,
+    pub delete_confirm: Option<String>,
+    /// Whether the `?` keyboard shortcuts overlay is open.
+    pub show_help: bool,
+    /// provider id -> outcome of the latest `t` probe.
+    pub probes: HashMap<String, ProbeResult>,
+    /// Animated knob position; eased toward [`fader_target`] on every tick.
+    pub fader_pos: f32,
+    /// provider ids with in-flight probes (the `t` key probes all probeable
+    /// providers of the current tool in parallel).
+    pub probing: HashSet<String>,
+    /// provider id -> outcome of the latest `p` (`/v1/models`) probe.
+    pub model_probes: HashMap<String, ModelProbeResult>,
+    /// provider ids with in-flight `/v1/models` probes.
+    pub model_probing: HashSet<String>,
+    /// Frame counter driving the braille spinner.
+    pub spinner_tick: usize,
+    /// Trust status of the environment
+    pub trust: xfade_core::security::TrustState,
+    /// Timestamp of last trust state refresh (throttles expensive security scans)
+    pub last_trust_refresh: Instant,
+    /// Switch-flash highlight deadline; cleared by [`tick`] once expired.
+    pub flash_until: Option<Instant>,
+    /// Open-animation deadline; the header fades in and the knob slides until
+    /// then. Cleared by [`tick`] once finished.
+    pub intro_until: Option<Instant>,
+    /// Set on the first key press; once true the knob always uses the snappy
+    /// switch easing, so provider switches made during the intro window don't
+    /// inherit the slow opening glide.
+    pub user_interacted: bool,
+}
+
+impl App {
+    pub fn new(tool: ToolKind, core: &Core) -> Self {
+        let mut app = Self {
+            tool,
+            providers: Vec::new(),
+            selected: 0,
+            message: None,
+            edit: None,
+            add: None,
+            config_edit: None,
+            model_map: None,
+            routes_edit: None,
+            delete_confirm: None,
+            show_help: false,
+            probes: HashMap::new(),
+            fader_pos: 0.5,
+            probing: HashSet::new(),
+            model_probes: HashMap::new(),
+            model_probing: HashSet::new(),
+            spinner_tick: 0,
+            trust: core
+                .trust_state()
+                .unwrap_or(xfade_core::security::TrustState::Guarded),
+            last_trust_refresh: Instant::now(),
+            flash_until: None,
+            intro_until: None,
+            user_interacted: false,
+        };
+        app.reload(core);
+        // Start centered and fade the header in, so the knob eases to the
+        // active provider's side on open — a brief "xfade resolves the route"
+        // intro instead of snapping straight to the target.
+        app.intro_until = Some(Instant::now() + INTRO_DURATION);
+        app
+    }
+
+    /// Refresh the provider list for the current tool; selection follows the
+    /// active provider on first load and is clamped afterwards.
+    pub fn reload(&mut self, core: &Core) {
+        let previous = self.selected_provider().map(|p| p.id.clone());
+        self.providers = core.list(Some(self.tool)).unwrap_or_default();
+        if self.last_trust_refresh.elapsed() >= std::time::Duration::from_secs(3) {
+            self.trust = core
+                .trust_state()
+                .unwrap_or(xfade_core::security::TrustState::Guarded);
+            self.last_trust_refresh = Instant::now();
+        }
+        self.selected = self
+            .providers
+            .iter()
+            .position(|p| Some(&p.id) == previous.as_ref())
+            .or_else(|| self.providers.iter().position(|p| p.is_active))
+            .unwrap_or(0);
+        if self.selected >= self.providers.len() {
+            self.selected = self.providers.len().saturating_sub(1);
+        }
+    }
+
+    pub fn next(&mut self) {
+        if !self.providers.is_empty() {
+            self.selected = (self.selected + 1) % self.providers.len();
+        }
+    }
+
+    pub fn prev(&mut self) {
+        if !self.providers.is_empty() {
+            self.selected = (self.selected + self.providers.len() - 1) % self.providers.len();
+        }
+    }
+
+    pub fn first(&mut self) {
+        self.selected = 0;
+    }
+
+    pub fn last(&mut self) {
+        if !self.providers.is_empty() {
+            self.selected = self.providers.len() - 1;
+        }
+    }
+
+    fn switch_tool_to(&mut self, core: &Core, target: ToolKind) {
+        if self.tool == target {
+            return;
+        }
+        self.tool = target;
+        // Drop state tied to the previous tool so `reload` doesn't try to carry
+        // the old selection forward (ids can collide across tools), and probes
+        // don't bleed into the new tool's providers.
+        self.providers.clear();
+        self.probes.clear();
+        self.probing.clear();
+        self.model_probes.clear();
+        self.model_probing.clear();
+        self.message = None;
+        self.selected = 0;
+        self.reload(core);
+    }
+
+    pub fn select_tool(&mut self, core: &Core, idx: usize) {
+        if let Some(&target) = ToolKind::ALL.get(idx) {
+            self.switch_tool_to(core, target);
+        }
+    }
+
+    pub fn next_tool(&mut self, core: &Core) {
+        let idx = ToolKind::ALL
+            .iter()
+            .position(|t| *t == self.tool)
+            .unwrap_or(0);
+        self.switch_tool_to(core, ToolKind::ALL[(idx + 1) % ToolKind::ALL.len()]);
+    }
+
+    pub fn prev_tool(&mut self, core: &Core) {
+        let idx = ToolKind::ALL
+            .iter()
+            .position(|t| *t == self.tool)
+            .unwrap_or(0);
+        let n = ToolKind::ALL.len();
+        self.switch_tool_to(core, ToolKind::ALL[(idx + n - 1) % n]);
+    }
+
+    pub fn selected_provider(&self) -> Option<&Provider> {
+        self.providers.get(self.selected)
+    }
+
+    pub fn active_provider(&self) -> Option<&Provider> {
+        self.providers.iter().find(|p| p.is_active)
+    }
+
+    /// Where the knob *should* rest for the current active provider.
+    fn fader_target(&self) -> f32 {
+        if is_local_url(self.active_provider().and_then(|p| p.base_url.as_deref())) {
+            FADER_LOCAL
+        } else {
+            FADER_CLOUD
+        }
+    }
+
+    /// True while the fader is mid-slide, a probe is in flight, the intro is
+    /// running, or a switch flash is showing — the event loop uses this to
+    /// shorten its poll timeout and keep repainting until every transient
+    /// (including the flash clearing) has actually been rendered.
+    pub fn is_animating(&self) -> bool {
+        (self.fader_pos - self.fader_target()).abs() > 0.005
+            || !self.probing.is_empty()
+            || !self.model_probing.is_empty()
+            || self.intro_until.is_some()
+            || self.flash_until.is_some()
+    }
+
+    /// 0.0 at open → 1.0 once the intro finishes. The header gradients use it
+    /// to fade in from dark; it reads as 1.0 after the intro completes.
+    pub fn intro_progress(&self) -> f32 {
+        match self.intro_until {
+            None => 1.0,
+            Some(until) => {
+                let remaining = until.saturating_duration_since(Instant::now());
+                let elapsed = INTRO_DURATION.saturating_sub(remaining);
+                (elapsed.as_secs_f32() / INTRO_DURATION.as_secs_f32()).clamp(0.0, 1.0)
+            }
+        }
+    }
+
+    /// Advance all time-based state: fader easing, spinner frame, flash expiry.
+    pub fn tick(&mut self) {
+        self.spinner_tick = self.spinner_tick.wrapping_add(1);
+        let target = self.fader_target();
+        let delta = target - self.fader_pos;
+        // The opening glide eases more slowly than a mid-session switch, but
+        // only until the user interacts — switches made during the intro
+        // window must stay snappy.
+        let factor = if self.intro_until.is_some() && !self.user_interacted {
+            0.08
+        } else {
+            0.35
+        };
+        if delta.abs() > 0.005 {
+            self.fader_pos += delta * factor;
+        } else {
+            self.fader_pos = target;
+        }
+        if self
+            .flash_until
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            self.flash_until = None;
+        }
+        if self
+            .intro_until
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            self.intro_until = None;
+        }
+    }
+
+    pub fn spinner_glyph(&self) -> char {
+        SPINNER[self.spinner_tick % SPINNER.len()]
+    }
+
+    pub fn is_editing(&self) -> bool {
+        self.edit.is_some()
+    }
+
+    pub fn is_adding(&self) -> bool {
+        self.add.is_some()
+    }
+
+    pub fn is_configuring(&self) -> bool {
+        self.config_edit.is_some()
+    }
+
+    pub fn is_model_mapping(&self) -> bool {
+        self.model_map.is_some()
+    }
+
+    pub fn is_routing(&self) -> bool {
+        self.routes_edit.is_some()
+    }
+
+    pub fn is_input_mode(&self) -> bool {
+        self.is_editing()
+            || self.is_adding()
+            || self.is_configuring()
+            || self.is_model_mapping()
+            || self.is_routing()
+    }
+}
+
+fn focused_field_mut(e: &mut EditState) -> &mut String {
+    match e.field {
+        EditField::BaseUrl => &mut e.base_url,
+        EditField::Model => &mut e.model,
+        EditField::Protocol => &mut e.protocol,
+        EditField::ApiKey => &mut e.api_key,
+    }
+}
+
+/// Loopback or RFC1918 private range: these count as the "local" side of the
+/// fader; everything else (and official login, None) is the cloud side.
+pub fn is_local_url(base_url: Option<&str>) -> bool {
+    let Some(url) = base_url else {
+        return false;
+    };
+    let Some((host, _)) = probe_target(url) else {
+        return false;
+    };
+    is_loopback_or_private(&host)
+}
+
+fn is_loopback_or_private(host: &str) -> bool {
+    if host == "localhost" || host == "::1" {
+        return true;
+    }
+    // `parse::<u8>` must be explicit: on Windows, crossterm pulls in
+    // `encode_unicode`, whose extra `FromIterator<u8>` impls make the
+    // inferred collect target ambiguous (E0283/E0284).
+    let octets: Vec<u8> = host
+        .split('.')
+        .filter_map(|s| s.parse::<u8>().ok())
+        .collect();
+    if octets.len() != 4 {
+        return false;
+    }
+    match octets.as_slice() {
+        [127, ..] => true,
+        [10, ..] => true,
+        [192, 168, ..] => true,
+        [172, b, ..] if (16..=31).contains(b) => true,
+        _ => false,
+    }
+}
+
+pub use xfade_core::service::{probe_latency, probe_target};
+
+mod forms;
+mod providers;
+mod routing;
+
+#[cfg(test)]
+mod tests;

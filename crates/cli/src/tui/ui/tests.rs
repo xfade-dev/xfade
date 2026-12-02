@@ -1,0 +1,816 @@
+use super::*;
+use crate::tui::app::{App, FADER_CLOUD, FADER_LOCAL, SPINNER};
+use ratatui::backend::TestBackend;
+use ratatui::Terminal;
+use std::sync::Arc;
+use xfade_core::store::secrets::FileStore;
+use xfade_core::{Core, Provider, ToolKind};
+
+fn test_core(dir: &tempfile::TempDir) -> Core {
+    std::env::set_var("XFADE_TEST_SKIP_SPAWN", "1");
+    let home = dir.path().join("home");
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    Core::with_paths(
+        &home,
+        &data,
+        Arc::new(FileStore::new(data.join("secrets.json"))),
+    )
+    .unwrap()
+}
+
+fn buffer_text(t: &Terminal<TestBackend>) -> String {
+    let b = t.backend().buffer().clone();
+    b.content().iter().map(|c| c.symbol()).collect()
+}
+
+#[test]
+fn test_compact_terminal_degrades_to_single_pane() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("glm", ToolKind::ClaudeCode, Some("http://gw:3000".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    let app = App::new(ToolKind::ClaudeCode, &core);
+
+    let backend = TestBackend::new(60, 20); // Width 60 < 70
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(
+        !text.contains("Provider Details:"),
+        "should not render right pane in narrow mode:\n{text}"
+    );
+    assert!(
+        text.contains("Providers (claude)"),
+        "should render list:\n{text}"
+    );
+}
+
+#[test]
+fn test_dual_pane_degrades_when_short_height() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("glm", ToolKind::ClaudeCode, Some("http://gw:3000".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    let app = App::new(ToolKind::ClaudeCode, &core);
+
+    let backend = TestBackend::new(80, 15); // Width 80 >= 70, but Height 15 < 18
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(
+        !text.contains("Provider Details:"),
+        "should degrade vertically to single pane:\n{text}"
+    );
+    assert!(
+        text.contains("Providers (claude)"),
+        "should render list:\n{text}"
+    );
+}
+
+#[test]
+fn test_empty_provider_list_renders_clear_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    let app = App::new(ToolKind::ClaudeCode, &core); // No providers added
+
+    let backend = TestBackend::new(80, 20);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(
+        text.contains("No providers configured for"),
+        "empty msg:\n{text}"
+    );
+    assert!(
+        text.contains("Press [a] to add a provider"),
+        "actionable instructions:\n{text}"
+    );
+}
+
+#[test]
+fn test_token_saturation_large_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    let p = Provider::new("sat", ToolKind::ClaudeCode, Some("http://sat:3000".into()));
+    core.add_provider(p, Some("sk-sat")).unwrap();
+    core.use_provider(ToolKind::ClaudeCode, "sat", true)
+        .unwrap();
+    let app = App::new(ToolKind::ClaudeCode, &core);
+
+    let stats = vec![StatsRow {
+        group: "sat".into(),
+        requests: 1,
+        prompt_tokens: i64::MAX - 10,
+        completion_tokens: 100, // Would overflow i64 without saturating_add
+        cost_usd_micros: 1000,
+        errors: 0,
+        avg_duration_ms: 10,
+        ..Default::default()
+    }];
+
+    let backend = TestBackend::new(100, 25);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &stats)).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(
+        text.contains("Tokens(7d):"),
+        "header tokens present:\n{text}"
+    );
+}
+
+#[test]
+fn test_dual_pane_renders_details_and_metrics_when_wide() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    let mut p = Provider::new(
+        "deepseek",
+        ToolKind::ClaudeCode,
+        Some("https://api.deepseek.com/v1".into()),
+    );
+    p.protocol = xfade_core::ProviderProtocol::Chat;
+    p.extra = serde_json::json!({"model": "deepseek-chat"});
+    core.add_provider(p, Some("sk-secret")).unwrap();
+    core.use_provider(ToolKind::ClaudeCode, "deepseek", true)
+        .unwrap();
+
+    let app = App::new(ToolKind::ClaudeCode, &core);
+    let stats = vec![StatsRow {
+        group: "deepseek".into(),
+        requests: 50,
+        prompt_tokens: 10_000,
+        completion_tokens: 2_000,
+        cost_usd_micros: 35_000, // $0.035
+        errors: 0,
+        avg_duration_ms: 220,
+        ..Default::default()
+    }];
+
+    let backend = TestBackend::new(100, 25);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &stats)).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(
+        text.contains("Provider Details: deepseek"),
+        "details title:\n{text}"
+    );
+    assert!(
+        text.contains("https://api.deepseek.com/v1"),
+        "endpoint:\n{text}"
+    );
+    assert!(text.contains("Chat"), "protocol:\n{text}");
+    assert!(
+        text.contains("Gateway & Traffic Health"),
+        "metrics title:\n{text}"
+    );
+    assert!(text.contains("$0.0350"), "estimated cost:\n{text}");
+}
+
+#[test]
+fn fader_header_shows_route_and_knob_on_cloud_side_for_remote() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new(
+            "glmcc",
+            ToolKind::ClaudeCode,
+            Some("http://gw.example:3000".into()),
+        ),
+        Some("sk-test"),
+    )
+    .unwrap();
+    core.use_provider(ToolKind::ClaudeCode, "glmcc", true)
+        .unwrap();
+    let app = App::new(ToolKind::ClaudeCode, &core);
+
+    let backend = TestBackend::new(80, 20);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(text.contains("local"), "fader label missing:\n{text}");
+    assert!(text.contains("cloud"), "fader label missing:\n{text}");
+    assert!(text.contains('■'), "fader knob missing:\n{text}");
+    assert!(
+        text.contains("Route: glmcc"),
+        "status line missing:\n{text}"
+    );
+}
+
+#[test]
+fn fader_knob_moves_toward_local_end_as_pos_decreases() {
+    let local = fader_line(60, FADER_LOCAL, false, 1.0);
+    let cloud = fader_line(60, FADER_CLOUD, false, 1.0);
+    let pos = |l: &Line| {
+        l.spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect::<String>()
+            .find('■')
+            .unwrap()
+    };
+    assert!(pos(&local) < pos(&cloud));
+    let mid = fader_line(60, 0.5, false, 1.0);
+    assert!(pos(&local) < pos(&mid) && pos(&mid) < pos(&cloud));
+}
+
+#[test]
+fn fader_knob_is_white_and_inverts_on_flash() {
+    let knob_style = |l: &Line| {
+        l.spans
+            .iter()
+            .find(|s| s.content.as_ref() == "■")
+            .unwrap()
+            .style
+    };
+    // The track now carries the side via a gradient plus the knob's
+    // position; the knob itself is always white and inverts on flash.
+    assert_eq!(
+        knob_style(&fader_line(60, FADER_LOCAL, false, 1.0)).fg,
+        Some(Color::White)
+    );
+    assert_eq!(
+        knob_style(&fader_line(60, FADER_CLOUD, false, 1.0)).fg,
+        Some(Color::White)
+    );
+    let flashed = knob_style(&fader_line(60, 0.5, true, 1.0));
+    assert_eq!(flashed.fg, Some(Color::White));
+    assert!(
+        flashed.add_modifier.contains(Modifier::REVERSED),
+        "flash must invert the knob"
+    );
+}
+
+#[test]
+fn gradient_lerps_between_endpoints() {
+    assert_eq!(
+        lerp_rgb(GRADIENT_FROM, GRADIENT_TO, 0.0),
+        Color::Rgb(0, 195, 255)
+    );
+    assert_eq!(
+        lerp_rgb(GRADIENT_FROM, GRADIENT_TO, 1.0),
+        Color::Rgb(255, 60, 190)
+    );
+    assert_eq!(
+        lerp_rgb((0, 0, 0), (200, 200, 200), 0.5),
+        Color::Rgb(100, 100, 100)
+    );
+}
+
+#[test]
+fn gradient_mode_detection_follows_env_rules() {
+    // NO_COLOR wins over everything.
+    assert_eq!(detect_gradient_mode(true, true), GradientMode::NoColor);
+    assert_eq!(detect_gradient_mode(true, false), GradientMode::NoColor);
+    // COLORTERM=truecolor/24bit enables the RGB gradient.
+    assert_eq!(detect_gradient_mode(false, true), GradientMode::Truecolor);
+    // Otherwise: the ANSI two-tone fallback.
+    assert_eq!(detect_gradient_mode(false, false), GradientMode::Ansi);
+}
+
+#[test]
+fn gradient_color_degrades_gracefully() {
+    // NoColor: terminal default fg — meaning carried by bold + glyphs.
+    assert_eq!(
+        gradient_color(GradientMode::NoColor, 0.0, 1.0),
+        Color::Reset
+    );
+    // Ansi: two-tone crossfade between the label colors.
+    assert_eq!(gradient_color(GradientMode::Ansi, 0.0, 1.0), Color::Cyan);
+    assert_eq!(gradient_color(GradientMode::Ansi, 0.5, 1.0), Color::Magenta);
+    // Truecolor: full gradient, faded toward black by progress.
+    assert_eq!(
+        gradient_color(GradientMode::Truecolor, 0.0, 1.0),
+        lerp_rgb(GRADIENT_FROM, GRADIENT_TO, 0.0)
+    );
+    assert_eq!(
+        gradient_color(GradientMode::Truecolor, 1.0, 0.0),
+        Color::Rgb(0, 0, 0)
+    );
+}
+
+#[test]
+fn fader_line_survives_degenerate_widths() {
+    // Track goes to zero below the label+borders width; the knob must
+    // still render and nothing may panic.
+    for width in [0u16, 5, 10, 11] {
+        let line = fader_line(width, 0.5, false, 1.0);
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(
+            text.contains('■'),
+            "width {width} must keep the knob: {text}"
+        );
+    }
+}
+
+#[test]
+fn status_line_shows_spinner_while_probing_active_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("glm", ToolKind::ClaudeCode, Some("http://gw:3000".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    core.use_provider(ToolKind::ClaudeCode, "glm", true)
+        .unwrap();
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.probing.insert("glm".to_string());
+
+    let backend = TestBackend::new(80, 20);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(
+        SPINNER.iter().any(|g| text.contains(*g)),
+        "spinner glyph must render while probing:\n{text}"
+    );
+    assert!(!text.contains("Latency: -"), "no dead dash:\n{text}");
+}
+
+#[test]
+fn tab_bar_renders_all_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("glm", ToolKind::ClaudeCode, Some("http://gw:3000".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    let app = App::new(ToolKind::ClaudeCode, &core);
+
+    let backend = TestBackend::new(80, 20);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    for t in ToolKind::ALL {
+        assert!(
+            text.contains(t.as_str()),
+            "tab for {} missing:\n{text}",
+            t.as_str()
+        );
+    }
+}
+
+#[test]
+fn latency_badge_tiers_and_timeout() {
+    assert_eq!(latency_badge(&ProbeResult::Ms(12)).0, "⚡ 12ms");
+    assert_eq!(latency_badge(&ProbeResult::Ms(12)).1, Color::Cyan);
+    assert_eq!(latency_badge(&ProbeResult::Ms(201)).0, "● 201ms");
+    assert_eq!(latency_badge(&ProbeResult::Ms(201)).1, Color::Green);
+    assert_eq!(latency_badge(&ProbeResult::Ms(600)).1, Color::Yellow);
+    assert_eq!(latency_badge(&ProbeResult::Ms(1500)).1, Color::Red);
+    assert_eq!(latency_badge(&ProbeResult::Failed).0, "✖ timeout");
+    assert_eq!(latency_badge(&ProbeResult::Failed).1, Color::Red);
+}
+
+#[test]
+fn list_rows_show_badge_and_success_rate() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("glm", ToolKind::ClaudeCode, Some("http://gw:3000".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    core.use_provider(ToolKind::ClaudeCode, "glm", true)
+        .unwrap();
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.probes.insert("glm".into(), ProbeResult::Ms(12));
+    let stats = vec![StatsRow {
+        group: "glm".into(),
+        requests: 100,
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        cost_usd_micros: 0,
+        errors: 2,
+        avg_duration_ms: 150,
+        ..Default::default()
+    }];
+
+    let backend = TestBackend::new(100, 20);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &stats)).unwrap();
+    let text = buffer_text(&terminal);
+    // ⚡ is a wide (2-column) glyph, so assert the parts separately.
+    assert!(text.contains('⚡'), "badge glyph missing:\n{text}");
+    assert!(text.contains("12ms"), "badge latency missing:\n{text}");
+    assert!(text.contains("98% ok"), "success rate missing:\n{text}");
+}
+
+#[test]
+fn edit_mode_shows_fields_and_masks_api_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    let mut p = Provider::new("glm", ToolKind::ClaudeCode, Some("http://gw:3000".into()));
+    p.extra = serde_json::json!({"model": "glm-4.6"});
+    core.add_provider(p, None).unwrap();
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_edit();
+    app.edit_next_field(); // -> Model
+    app.edit_next_field(); // -> Protocol
+    app.edit_next_field(); // -> ApiKey
+    for c in "secret".chars() {
+        app.edit_char(c);
+    }
+
+    let backend = TestBackend::new(80, 20);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Edit provider: glm"), "edit title:\n{text}");
+    assert!(text.contains("http://gw:3000"), "base url:\n{text}");
+    assert!(text.contains("glm-4.6"), "model:\n{text}");
+    assert!(text.contains("******"), "masked key:\n{text}");
+    assert!(!text.contains("secret"), "api key must not render in clear");
+}
+
+#[test]
+fn add_mode_renders_cli_synced_provider_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_add(&core);
+
+    let backend = TestBackend::new(100, 25);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Add provider for claude"), "{text}");
+    assert!(text.contains("Protocol:"), "{text}");
+    assert!(text.contains("Official:"), "{text}");
+    assert!(text.contains("blank = global key"), "{text}");
+}
+
+#[test]
+fn add_mode_shows_global_defaults_as_placeholders() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.update_config(None, Some("https://g.example"), Some("g-model"), None)
+        .unwrap();
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_add(&core);
+
+    let backend = TestBackend::new(100, 25);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(text.contains("blank = global: https://g.example"), "{text}");
+    assert!(text.contains("blank = global: g-model"), "{text}");
+}
+
+#[test]
+fn form_scrolls_to_keep_focused_field_visible_in_short_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_add(&core);
+    for _ in 0..5 {
+        app.edit_next_field(); // -> Official, the 6th row
+    }
+    // Minimum height leaves only a few rows for the form.
+    let backend = TestBackend::new(60, MIN_HEIGHT);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Official:"), "focused row clipped:\n{text}");
+}
+
+#[test]
+fn wrapped_rows_counts_word_wrap() {
+    let line = Line::from("aaaa bbbb cccc");
+    assert_eq!(wrapped_rows(&line, 20), 1);
+    assert_eq!(wrapped_rows(&line, 9), 2);
+    assert_eq!(wrapped_rows(&line, 4), 3);
+    assert_eq!(wrapped_rows(&line, 0), 1);
+    assert_eq!(wrapped_rows(&Line::from("abcdefghij"), 4), 3);
+}
+
+#[test]
+fn focused_field_stays_visible_when_option_rows_wrap() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_config(&core);
+    for _ in 0..6 {
+        app.edit_next_field(); // -> API Key, the last field
+    }
+    // Narrow + short: the Secrets/API option rows wrap here.
+    let backend = TestBackend::new(40, 14);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(text.contains("API Key:"), "focused row clipped:\n{text}");
+}
+
+#[test]
+fn footer_hints_fit_in_80_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    let app = App::new(ToolKind::ClaudeCode, &core);
+    let backend = TestBackend::new(80, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(text.contains("q quit"), "footer truncated:\n{text}");
+}
+
+#[test]
+fn global_form_lists_every_secrets_and_api_option() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_config(&core);
+
+    let backend = TestBackend::new(120, 30);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    for option in [
+        "keyring",
+        "file",
+        "default",
+        "openai-completions",
+        "anthropic-messages",
+    ] {
+        assert!(text.contains(option), "option {option} missing:\n{text}");
+    }
+    assert!(text.contains("(•) keyring"), "selection marker:\n{text}");
+    // Focus starts on Secrets, so its explanation is on screen.
+    assert!(text.contains("OS keychain"), "secrets hint:\n{text}");
+}
+
+#[test]
+fn global_form_explains_api_field_when_focused() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_config(&core);
+    for _ in 0..3 {
+        app.edit_next_field();
+    }
+    let backend = TestBackend::new(120, 30);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Only Pi, Oh My Pi and OpenClaw"), "{text}");
+}
+
+#[test]
+fn add_form_lists_protocol_options_and_hints_focus() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_add(&core);
+    for _ in 0..4 {
+        app.edit_next_field(); // -> Protocol
+    }
+    let backend = TestBackend::new(120, 30);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    for option in ["auto", "chat", "messages", "responses"] {
+        assert!(text.contains(option), "option {option} missing:\n{text}");
+    }
+    assert!(text.contains("How xfade talks to this upstream"), "{text}");
+}
+
+#[test]
+fn global_config_mode_labels_values_as_creation_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_config(&core);
+
+    let backend = TestBackend::new(100, 25);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Global defaults"), "{text}");
+    assert!(text.contains("used when creating providers"), "{text}");
+    assert!(text.contains("Secrets:"), "{text}");
+}
+
+#[test]
+fn format_tokens_compacts_large_counts() {
+    assert_eq!(format_tokens(999), "999");
+    assert_eq!(format_tokens(1_234), "1.2k");
+    assert_eq!(format_tokens(2_500_000), "2.5M");
+}
+
+#[test]
+fn too_small_terminal_shows_guard_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("glm", ToolKind::ClaudeCode, Some("http://gw:3000".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    let app = App::new(ToolKind::ClaudeCode, &core);
+
+    let backend = TestBackend::new(MIN_WIDTH - 1, MIN_HEIGHT - 1);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(
+        text.contains("terminal too small"),
+        "guard message missing:\n{text}"
+    );
+}
+
+#[test]
+fn header_title_renders_crossfade_wordmark() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("glm", ToolKind::ClaudeCode, Some("http://gw:3000".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    let app = App::new(ToolKind::ClaudeCode, &core);
+
+    let backend = TestBackend::new(80, 20);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(
+        text.contains("◀ xfade ▶"),
+        "crossfade wordmark missing in title:\n{text}"
+    );
+}
+
+#[test]
+fn selected_row_uses_reverse_video() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("a", ToolKind::ClaudeCode, Some("http://x".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    core.add_provider(
+        Provider::new("b", ToolKind::ClaudeCode, Some("http://y".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    let app = App::new(ToolKind::ClaudeCode, &core);
+
+    let backend = TestBackend::new(80, 20);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let buffer = terminal.backend().buffer().clone();
+    let reversed = buffer
+        .content()
+        .iter()
+        .filter(|c| c.modifier.contains(Modifier::REVERSED))
+        .count();
+    assert!(
+        reversed > 0,
+        "selected row must render reverse-video; no REVERSED cell found"
+    );
+}
+
+#[test]
+fn provider_details_shows_probed_model_catalog_and_spinner() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("glm", ToolKind::ClaudeCode, Some("http://gw:3000".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.model_probes.insert(
+        "glm".into(),
+        ModelProbeResult::Models(vec!["glm-4".into(), "glm-4-air".into()]),
+    );
+
+    let backend = TestBackend::new(90, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(text.contains("2 models (glm-4, glm-4-air)"));
+
+    app.model_probing.insert("glm".into());
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(text.contains("probing /v1/models"));
+}
+
+#[test]
+fn model_map_view_renders_rules_and_merge_toggle() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("glm", ToolKind::ClaudeCode, Some("http://gw:3000".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    core.db()
+        .set_model_mappings_batch("sonnet", &[("glm".into(), "glm-4".into())])
+        .unwrap();
+    core.db().set_models_merge_enabled(true).unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+
+    let backend = TestBackend::new(90, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Model Map (1 rule)"));
+    assert!(text.contains("ON (aggregated /v1/models)"));
+    assert!(text.contains("sonnet  ->  glm=glm-4"));
+
+    app.model_map_open_template();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let tpl_text = buffer_text(&terminal);
+    assert!(tpl_text.contains("Model Map · Apply Template"));
+    assert!(tpl_text.contains("Claude Code Standard"));
+}
+
+#[test]
+fn routes_view_renders_active_routes_and_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("glm", ToolKind::ClaudeCode, Some("http://gw:3000".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    let mut rm = std::collections::BTreeMap::new();
+    rm.insert("glm".to_string(), "glm-4-plus".to_string());
+    core.db()
+        .set_routes_with_models(&["glm".to_string()], None, "chat", &rm)
+        .unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_routes(&core);
+
+    let backend = TestBackend::new(90, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Proxy Routes (1 active)"));
+    assert!(text.contains("[x] glm  ->  glm-4-plus"));
+}
+
+#[test]
+fn help_overlay_renders_shortcuts() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.show_help = true;
+
+    let backend = TestBackend::new(90, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Keyboard Shortcuts (?)"));
+    assert!(text.contains("1-9, ←/→, h/l"));
+    assert!(text.contains("Global config (incl. TTFT)"));
+}
+
+#[test]
+fn gateway_metrics_displays_cache_hit_rate() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new(
+            "devops",
+            ToolKind::ClaudeCode,
+            Some("http://gw:3000".into()),
+        ),
+        Some("sk-test"),
+    )
+    .unwrap();
+    let app = App::new(ToolKind::ClaudeCode, &core);
+    let stats = vec![StatsRow {
+        group: "devops".into(),
+        requests: 2,
+        prompt_tokens: 2_000,
+        completion_tokens: 300,
+        cached_prompt_tokens: 8_000,
+        cache_write_tokens: 500,
+        cost_usd_micros: 12_000,
+        errors: 0,
+        avg_duration_ms: 450,
+    }];
+
+    let backend = TestBackend::new(100, 25);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &stats)).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(
+        text.contains("8.0k read (80.0% hit)"),
+        "cache read:\n{text}"
+    );
+    assert!(text.contains("500 write"), "cache write:\n{text}");
+}
