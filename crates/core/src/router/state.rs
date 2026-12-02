@@ -10,7 +10,7 @@ use crate::store::db::{
 
 /// Immutable snapshot of all routing tables and proxy toggles.
 /// Invalidated via `(PRAGMA data_version, Database::routing_gen())`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RoutingState {
     pub generation: (i64, u64),
     pub tier_routes: HashMap<(String, Tier), Vec<TierRouteRow>>,
@@ -29,6 +29,15 @@ pub struct RoutingState {
 }
 
 impl RoutingState {
+    /// Sentinel empty state used only if initial DB load fails; its generation
+    /// forces `ProxyService::routing_state()` to retry loading on the next request.
+    pub fn empty() -> Self {
+        Self {
+            generation: (-1, u64::MAX),
+            ..Self::default()
+        }
+    }
+
     pub fn load(db: &Database) -> Result<Self> {
         let data_version = db.data_version().unwrap_or(0);
         let routing_gen = db.routing_gen();

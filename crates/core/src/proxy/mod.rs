@@ -129,8 +129,12 @@ impl ProxyService {
             .expect("reqwest Client::builder should not fail");
         let token_manager = Arc::new(TokenManager::new(Arc::new(core.db().clone())));
         let initial_state = Arc::new(
-            crate::router::state::RoutingState::load(core.db())
-                .expect("RoutingState::load should succeed on ProxyService::new"),
+            crate::router::state::RoutingState::load(core.db()).unwrap_or_else(|e| {
+                eprintln!(
+                    "[xfade] warning: RoutingState::load failed on ProxyService::new ({e}); using empty fallback state"
+                );
+                crate::router::state::RoutingState::empty()
+            }),
         );
         Self {
             core,
