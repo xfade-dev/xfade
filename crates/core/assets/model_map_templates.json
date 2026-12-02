@@ -1,0 +1,352 @@
+[
+  {
+    "id": "claude-code-standard",
+    "name": "Claude Code Standard",
+    "description": "Map Opus/Sonnet/Haiku family aliases to matched upstream models",
+    "client_tool": "claude-code",
+    "rules": [
+      {
+        "client_alias": "opus",
+        "tier": "flagship",
+        "preferred_patterns": [
+          "claude-opus-5-5",
+          "claude-opus-5.5",
+          "claude-opus-5",
+          "claude-opus-4",
+          "claude-opus"
+        ],
+        "vendor_fallbacks": {
+          "anthropic": "claude-opus-5-5",
+          "openrouter": "anthropic/claude-opus-5-5"
+        }
+      },
+      {
+        "client_alias": "sonnet",
+        "tier": "balanced",
+        "preferred_patterns": [
+          "claude-sonnet-5-5",
+          "claude-sonnet-5.5",
+          "claude-sonnet-5",
+          "claude-sonnet-4",
+          "claude-3-7-sonnet",
+          "claude-sonnet"
+        ],
+        "vendor_fallbacks": {
+          "anthropic": "claude-sonnet-5-5",
+          "openrouter": "anthropic/claude-sonnet-5-5"
+        }
+      },
+      {
+        "client_alias": "haiku",
+        "tier": "fast",
+        "preferred_patterns": [
+          "claude-haiku-5-5",
+          "claude-haiku-5.5",
+          "claude-haiku-5",
+          "claude-haiku-4-5",
+          "claude-3-5-haiku",
+          "claude-haiku"
+        ],
+        "vendor_fallbacks": {
+          "anthropic": "claude-haiku-5-5",
+          "openrouter": "anthropic/claude-haiku-5-5"
+        }
+      }
+    ]
+  },
+  {
+    "id": "codex-standard",
+    "name": "Codex / Responses Standard",
+    "description": "Map OpenAI/Codex model aliases (gpt-5, gpt-5-mini, o3, o4-mini) to latest models",
+    "client_tool": "codex",
+    "rules": [
+      {
+        "client_alias": "o3",
+        "tier": "flagship",
+        "preferred_patterns": [
+          "gpt-6.2-astra",
+          "o3-pro",
+          "o3"
+        ],
+        "vendor_fallbacks": {
+          "openai": "gpt-6.2-astra",
+          "openrouter": "openai/gpt-6.2-astra"
+        }
+      },
+      {
+        "client_alias": "gpt-5",
+        "tier": "balanced",
+        "preferred_patterns": [
+          "gpt-6.2-sol",
+          "gpt-6.1-terra",
+          "gpt-5",
+          "gpt-4.1",
+          "gpt-4o"
+        ],
+        "vendor_fallbacks": {
+          "openai": "gpt-6.2-sol",
+          "openrouter": "openai/gpt-6.2-sol"
+        }
+      },
+      {
+        "client_alias": "gpt-5-mini",
+        "tier": "fast",
+        "preferred_patterns": [
+          "gpt-6-luna",
+          "gpt-5-mini",
+          "gpt-4.1-mini",
+          "gpt-4o-mini"
+        ],
+        "vendor_fallbacks": {
+          "openai": "gpt-6-luna",
+          "openrouter": "openai/gpt-6-luna"
+        }
+      },
+      {
+        "client_alias": "o4-mini",
+        "tier": "fast",
+        "preferred_patterns": [
+          "gpt-6-luna",
+          "o4-mini",
+          "o3-mini"
+        ],
+        "vendor_fallbacks": {
+          "openai": "gpt-6-luna",
+          "openrouter": "openai/gpt-6-luna"
+        }
+      }
+    ]
+  },
+  {
+    "id": "agy-gemini",
+    "name": "Antigravity / Gemini",
+    "description": "Map Gemini Pro/Flash & auxiliary title-gen aliases",
+    "client_tool": "agy",
+    "rules": [
+      {
+        "client_alias": "gemini-2.5-pro",
+        "tier": "flagship",
+        "preferred_patterns": [
+          "gemini-4-neon",
+          "gemini-3",
+          "gemini-2.5-pro",
+          "gemini-pro"
+        ],
+        "vendor_fallbacks": {
+          "gemini": "gemini-4-neon",
+          "openrouter": "google/gemini-4-neon"
+        }
+      },
+      {
+        "client_alias": "gemini-2.5-flash",
+        "tier": "fast",
+        "preferred_patterns": [
+          "gemini-4-hydrogen",
+          "gemini-4-carbon",
+          "gemini-3.8-flash",
+          "gemini-2.5-flash",
+          "gemini-flash"
+        ],
+        "vendor_fallbacks": {
+          "gemini": "gemini-4-hydrogen",
+          "openrouter": "google/gemini-4-hydrogen"
+        }
+      },
+      {
+        "client_alias": "gemini-3.1-flash-lite-preview",
+        "tier": "aux",
+        "preferred_patterns": [
+          "gemini-4-carbon",
+          "gemini-3.8-flash",
+          "gemini-2.5-flash-lite",
+          "gemini-2.5-flash"
+        ],
+        "vendor_fallbacks": {
+          "gemini": "gemini-4-carbon",
+          "openrouter": "google/gemini-4-carbon"
+        }
+      }
+    ]
+  },
+  {
+    "id": "cost-saver",
+    "name": "Cost Saver (All Fast/Balanced)",
+    "description": "Route flagship & standard client aliases to fast/low-cost upstream models",
+    "client_tool": null,
+    "rules": [
+      {
+        "client_alias": "claude-opus-4",
+        "tier": "fast",
+        "preferred_patterns": [
+          "claude-haiku-5.5",
+          "deepseek-v4.1-flash",
+          "glm-5.3-flash",
+          "gpt-6-luna",
+          "claude-haiku",
+          "deepseek-chat",
+          "glm-4.5-air",
+          "gpt-5-mini"
+        ],
+        "vendor_fallbacks": {
+          "anthropic": "claude-haiku-5-5",
+          "deepseek": "deepseek-v4.1-flash",
+          "gemini": "gemini-4-carbon",
+          "glm": "glm-5.3-flash",
+          "kimi": "kimi-k2.5",
+          "minimax": "MiniMax-M3.1-Flash",
+          "openai": "gpt-6-luna",
+          "openrouter": "anthropic/claude-haiku-5-5",
+          "qwen": "qwen3.8-flash"
+        }
+      },
+      {
+        "client_alias": "opus",
+        "tier": "fast",
+        "preferred_patterns": [
+          "claude-haiku-5.5",
+          "deepseek-v4.1-flash",
+          "glm-5.3-flash",
+          "gpt-6-luna",
+          "claude-haiku",
+          "deepseek-chat",
+          "glm-4.5-air",
+          "gpt-5-mini"
+        ],
+        "vendor_fallbacks": {
+          "anthropic": "claude-haiku-5-5",
+          "deepseek": "deepseek-v4.1-flash",
+          "gemini": "gemini-4-carbon",
+          "glm": "glm-5.3-flash",
+          "kimi": "kimi-k2.5",
+          "minimax": "MiniMax-M3.1-Flash",
+          "openai": "gpt-6-luna",
+          "openrouter": "anthropic/claude-haiku-5-5",
+          "qwen": "qwen3.8-flash"
+        }
+      },
+      {
+        "client_alias": "claude-sonnet-4",
+        "tier": "fast",
+        "preferred_patterns": [
+          "claude-haiku-5.5",
+          "deepseek-v4.1-flash",
+          "glm-5.3-flash",
+          "gpt-6-luna",
+          "claude-haiku",
+          "deepseek-chat",
+          "glm-4.5-air",
+          "gpt-5-mini"
+        ],
+        "vendor_fallbacks": {
+          "anthropic": "claude-haiku-5-5",
+          "deepseek": "deepseek-v4.1-flash",
+          "gemini": "gemini-4-carbon",
+          "glm": "glm-5.3-flash",
+          "kimi": "kimi-k2.5",
+          "minimax": "MiniMax-M3.1-Flash",
+          "openai": "gpt-6-luna",
+          "openrouter": "anthropic/claude-haiku-5-5",
+          "qwen": "qwen3.8-flash"
+        }
+      },
+      {
+        "client_alias": "sonnet",
+        "tier": "fast",
+        "preferred_patterns": [
+          "claude-haiku-5.5",
+          "deepseek-v4.1-flash",
+          "glm-5.3-flash",
+          "gpt-6-luna",
+          "claude-haiku",
+          "deepseek-chat",
+          "glm-4.5-air",
+          "gpt-5-mini"
+        ],
+        "vendor_fallbacks": {
+          "anthropic": "claude-haiku-5-5",
+          "deepseek": "deepseek-v4.1-flash",
+          "gemini": "gemini-4-carbon",
+          "glm": "glm-5.3-flash",
+          "kimi": "kimi-k2.5",
+          "minimax": "MiniMax-M3.1-Flash",
+          "openai": "gpt-6-luna",
+          "openrouter": "anthropic/claude-haiku-5-5",
+          "qwen": "qwen3.8-flash"
+        }
+      },
+      {
+        "client_alias": "claude-haiku-4-5",
+        "tier": "fast",
+        "preferred_patterns": [
+          "claude-haiku-5.5",
+          "deepseek-v4.1-flash",
+          "glm-5.3-flash",
+          "gpt-6-luna",
+          "claude-haiku",
+          "deepseek-chat",
+          "glm-4.5-air",
+          "gpt-5-mini"
+        ],
+        "vendor_fallbacks": {
+          "anthropic": "claude-haiku-5-5",
+          "deepseek": "deepseek-v4.1-flash",
+          "gemini": "gemini-4-carbon",
+          "glm": "glm-5.3-flash",
+          "kimi": "kimi-k2.5",
+          "minimax": "MiniMax-M3.1-Flash",
+          "openai": "gpt-6-luna",
+          "openrouter": "anthropic/claude-haiku-5-5",
+          "qwen": "qwen3.8-flash"
+        }
+      },
+      {
+        "client_alias": "haiku",
+        "tier": "fast",
+        "preferred_patterns": [
+          "claude-haiku-5.5",
+          "deepseek-v4.1-flash",
+          "glm-5.3-flash",
+          "gpt-6-luna",
+          "claude-haiku",
+          "deepseek-chat",
+          "glm-4.5-air",
+          "gpt-5-mini"
+        ],
+        "vendor_fallbacks": {
+          "anthropic": "claude-haiku-5-5",
+          "deepseek": "deepseek-v4.1-flash",
+          "gemini": "gemini-4-carbon",
+          "glm": "glm-5.3-flash",
+          "kimi": "kimi-k2.5",
+          "minimax": "MiniMax-M3.1-Flash",
+          "openai": "gpt-6-luna",
+          "openrouter": "anthropic/claude-haiku-5-5",
+          "qwen": "qwen3.8-flash"
+        }
+      },
+      {
+        "client_alias": "gpt-5",
+        "tier": "fast",
+        "preferred_patterns": [
+          "gpt-6-luna",
+          "deepseek-v4.1-flash",
+          "glm-5.3-flash",
+          "gpt-5-mini",
+          "deepseek-chat",
+          "glm-4.5-air"
+        ],
+        "vendor_fallbacks": {
+          "anthropic": "claude-haiku-5-5",
+          "deepseek": "deepseek-v4.1-flash",
+          "gemini": "gemini-4-carbon",
+          "glm": "glm-5.3-flash",
+          "kimi": "kimi-k2.5",
+          "minimax": "MiniMax-M3.1-Flash",
+          "openai": "gpt-6-luna",
+          "openrouter": "anthropic/claude-haiku-5-5",
+          "qwen": "qwen3.8-flash"
+        }
+      }
+    ]
+  }
+]
