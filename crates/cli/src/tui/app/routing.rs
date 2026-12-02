@@ -564,7 +564,10 @@ impl App {
             let Some(cur_row) = tp.preview.get(row_idx) else {
                 return;
             };
-            let Some(rule) = tpl.rules.iter().find(|r| r.client_alias == cur_row.client_alias)
+            let Some(rule) = tpl
+                .rules
+                .iter()
+                .find(|r| r.client_alias == cur_row.client_alias)
             else {
                 return;
             };
@@ -573,11 +576,8 @@ impl App {
                 &mm.history_models,
                 &cur_row.provider_id,
             );
-            let mut candidates = xfade_core::model_map_templates::candidate_models_for_rule(
-                tpl,
-                rule,
-                &discovered,
-            );
+            let mut candidates =
+                xfade_core::model_map_templates::candidate_models_for_rule(tpl, rule, &discovered);
             if !cur_row.upstream_model.is_empty() && !candidates.contains(&cur_row.upstream_model) {
                 candidates.insert(0, cur_row.upstream_model.clone());
             }
@@ -1172,7 +1172,8 @@ impl App {
         provider_id: &str,
         inferred_tier: Option<xfade_core::model_alias::Tier>,
     ) -> Vec<String> {
-        let mut raw = Self::effective_models_for_provider(model_probes, history_models, provider_id);
+        let mut raw =
+            Self::effective_models_for_provider(model_probes, history_models, provider_id);
         if raw.is_empty() {
             return raw;
         }
@@ -1361,7 +1362,12 @@ impl App {
             .model_map
             .as_ref()
             .and_then(|mm| mm.unmatched_overlay.as_ref())
-            .and_then(|uf| uf.items.get(uf.selected).cloned().map(|i| (i, uf.as_override)))
+            .and_then(|uf| {
+                uf.items
+                    .get(uf.selected)
+                    .cloned()
+                    .map(|i| (i, uf.as_override))
+            })
         else {
             return;
         };

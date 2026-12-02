@@ -519,36 +519,41 @@ pub fn resolve_template_auto_mix(
                     MatchSource::Unmatched => 0,
                 };
                 let is_local = is_local_provider_url(p.base_url.as_deref());
-                let affinity_score: u8 = if template.id == "cost-saver"
-                    || matches!(rule.tier, Tier::Fast | Tier::Aux)
-                {
-                    if is_local {
-                        2
+                let affinity_score: u8 =
+                    if template.id == "cost-saver" || matches!(rule.tier, Tier::Fast | Tier::Aux) {
+                        if is_local {
+                            2
+                        } else if p.is_active {
+                            1
+                        } else {
+                            0
+                        }
                     } else if p.is_active {
+                        2
+                    } else if !is_local {
                         1
                     } else {
                         0
-                    }
-                } else if p.is_active {
-                    2
-                } else if !is_local {
-                    1
-                } else {
-                    0
-                };
+                    };
                 let official_penalty: u8 = u8::from(p.base_url.is_some());
-                let key = (src_score, affinity_score, official_penalty, usize::MAX - prov_idx);
+                let key = (
+                    src_score,
+                    affinity_score,
+                    official_penalty,
+                    usize::MAX - prov_idx,
+                );
                 if best.as_ref().is_none_or(|(best_key, _)| key > *best_key) {
                     best = Some((key, cand.clone()));
                 }
             }
-            best.map(|(_, r)| r).unwrap_or_else(|| ResolvedTemplateRule {
-                client_alias: rule.client_alias.clone(),
-                provider_id: "*".to_string(),
-                upstream_model: String::new(),
-                tier: rule.tier,
-                match_source: MatchSource::Unmatched,
-            })
+            best.map(|(_, r)| r)
+                .unwrap_or_else(|| ResolvedTemplateRule {
+                    client_alias: rule.client_alias.clone(),
+                    provider_id: "*".to_string(),
+                    upstream_model: String::new(),
+                    tier: rule.tier,
+                    match_source: MatchSource::Unmatched,
+                })
         })
         .collect()
 }

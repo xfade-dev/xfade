@@ -84,10 +84,18 @@ pub(super) fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
         };
 
         let narrow_hdr = usable_w < 64;
-        let tpl_prefix = if narrow_hdr { "  Tpl: " } else { "  Template: " };
+        let tpl_prefix = if narrow_hdr {
+            "  Tpl: "
+        } else {
+            "  Template: "
+        };
         let count_str = format!(" ({}/{})", tp.template_idx + 1, tp.templates.len());
         let rec_str = if is_recommended {
-            if narrow_hdr { " [recommended]" } else { "  [recommended]" }
+            if narrow_hdr {
+                " [recommended]"
+            } else {
+                "  [recommended]"
+            }
         } else {
             ""
         };
@@ -110,16 +118,27 @@ pub(super) fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
         }
 
         let mode_disp = if narrow_hdr {
-            if tp.merge { "Merge" } else { "Replace" }
+            if tp.merge {
+                "Merge"
+            } else {
+                "Replace"
+            }
         } else {
             mode_str
         };
-        let prov_prefix = if narrow_hdr { "  Prov: " } else { "  Provider: " };
+        let prov_prefix = if narrow_hdr {
+            "  Prov: "
+        } else {
+            "  Provider: "
+        };
         let mode_sep = if narrow_hdr { "  Mode: " } else { "   Mode: " };
         let mut mode_spans = vec![
             Span::styled(prov_prefix, Style::default().fg(Color::DarkGray)),
             Span::styled(prov, Style::default().fg(Color::Cyan)),
-            Span::styled(format!(" {prov_meta}"), Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                format!(" {prov_meta}"),
+                Style::default().fg(Color::DarkGray),
+            ),
             Span::styled(mode_sep, Style::default().fg(Color::DarkGray)),
             Span::styled(mode_disp, Style::default().fg(Color::Green)),
         ];
@@ -183,7 +202,10 @@ pub(super) fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
             let mut diff_spans = vec![
                 Span::styled("  Diff (v2): ", Style::default().fg(Color::DarkGray)),
                 Span::styled(format!("+{added} add  "), Style::default().fg(Color::Green)),
-                Span::styled(format!("~{updated} upd  "), Style::default().fg(Color::Cyan)),
+                Span::styled(
+                    format!("~{updated} upd  "),
+                    Style::default().fg(Color::Cyan),
+                ),
                 Span::styled(format!("-{removed} del"), Style::default().fg(Color::Red)),
             ];
             if kept_manual > 0 {
@@ -259,9 +281,9 @@ pub(super) fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
 
         for idx in win_start..win_end {
             let r = &tp.preview[idx];
-            let row_probed = app.model_probes.get(&r.provider_id).is_some_and(|p| {
-                matches!(p, crate::tui::app::ModelProbeResult::Models(m) if !m.is_empty())
-            });
+            let row_probed = app.model_probes.get(&r.provider_id).is_some_and(
+                |p| matches!(p, crate::tui::app::ModelProbeResult::Models(m) if !m.is_empty()),
+            );
             let row_history = mm
                 .history_models
                 .get(&r.provider_id)
@@ -558,10 +580,7 @@ pub(super) fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
                 Style::default()
             };
             let prefix = if selected { "▸ " } else { "  " };
-            let tier_lbl = it
-                .inferred_tier
-                .map(|t| t.as_str())
-                .unwrap_or("override");
+            let tier_lbl = it.inferred_tier.map(|t| t.as_str()).unwrap_or("override");
             let up = if it.upstream_model.is_empty() {
                 "(no catalog model)"
             } else {

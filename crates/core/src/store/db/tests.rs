@@ -1543,5 +1543,11 @@ fn list_successful_provider_models_orders_by_2xx_frequency() {
 
     let map = db.list_successful_provider_models(7).unwrap();
     let models = &map["devops"];
-    assert_eq!(models, &vec!["claude-sonnet-4-5".to_string(), "claude-opus-4-5".to_string()]);
+    assert_eq!(
+        models,
+        &vec![
+            "claude-sonnet-4-5".to_string(),
+            "claude-opus-4-5".to_string()
+        ]
+    );
 }
