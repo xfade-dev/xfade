@@ -37,11 +37,20 @@ export XFADE_TEST_SKIP_SPAWN=1
 export XFADE_TEST_SKIP_LAUNCHCTL=1
 export XFADE_TEST_NO_DAEMON_RESTART=1
 
+PREEXISTING_24860=0
+if command -v nc >/dev/null 2>&1 && nc -z 127.0.0.1 24860 >/dev/null 2>&1; then
+  PREEXISTING_24860=1
+fi
+
 cargo test --workspace --exclude xfade-gui
 
-if command -v nc >/dev/null 2>&1 && nc -z 127.0.0.1 24860 >/dev/null 2>&1; then
-  echo "ERROR: port 24860 is listening after cargo test!" >&2
-  exit 1
+if [ "$PREEXISTING_24860" -eq 0 ]; then
+  if command -v nc >/dev/null 2>&1 && nc -z 127.0.0.1 24860 >/dev/null 2>&1; then
+    echo "ERROR: port 24860 is listening after cargo test!" >&2
+    exit 1
+  fi
+else
+  echo "isolation-guard: port 24860 was already listening before tests; skipping post-test port check"
 fi
 
 [ "$(hash_file "$PRIMARY_DIR/model_map_templates.json")" = "$H1" ]

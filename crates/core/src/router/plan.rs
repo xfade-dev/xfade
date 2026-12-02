@@ -63,6 +63,7 @@ pub enum PlanOrigin {
         preset_id: String,
     },
     Manual,
+    Undo,
     AutoRule {
         strategy: String,
     },
@@ -630,21 +631,32 @@ pub fn preview_route_plan(
                     &plan.origin,
                     PlanOrigin::Preset { preset_id } if preset_id == "cost-saver"
                 );
-                if !cost_saver {
+                let is_undo = matches!(&plan.origin, PlanOrigin::Undo);
+                if !cost_saver && !is_undo {
                     if let Some(src) =
                         crate::model_alias::normalize_model(&plan.tool, upstream_model)
                             .inferred_tier
                     {
                         // Tier enum order: Flagship < Balanced < Fast < Aux
                         if src > *tier {
+                            let is_manual = matches!(&plan.origin, PlanOrigin::Manual);
                             issues.push(ValidationIssue {
-                                severity: IssueSeverity::Error,
+                                severity: if is_manual {
+                                    IssueSeverity::Warning
+                                } else {
+                                    IssueSeverity::Error
+                                },
                                 code: "TIER_DOWNGRADE".into(),
                                 target: format!("{}/{}", tier.as_str(), provider_id),
                                 message: format!(
-                                    "'{upstream_model}' has tier {} which is lower than target tier {}; downgrade is only allowed for cost-saver",
+                                    "'{upstream_model}' has tier {} which is lower than target tier {}; {}",
                                     src.as_str(),
-                                    tier.as_str()
+                                    tier.as_str(),
+                                    if is_manual {
+                                        "manual override allowed"
+                                    } else {
+                                        "downgrade is only allowed for cost-saver"
+                                    }
                                 ),
                             });
                         }
@@ -910,7 +922,7 @@ pub fn commit_route_plan(
 
     let source = match &plan.origin {
         PlanOrigin::Preset { .. } => RouteSource::Preset,
-        PlanOrigin::Manual => RouteSource::Manual,
+        PlanOrigin::Manual | PlanOrigin::Undo => RouteSource::Manual,
         PlanOrigin::AutoRule { .. } => RouteSource::Probe,
         PlanOrigin::AiAssisted { .. } => RouteSource::Ai,
     };
@@ -1002,6 +1014,7 @@ pub fn undo_route_change(
 
     let mut plan: RoutePlan = serde_json::from_str(&snap.plan_json)?;
     plan.scope = ApplyScope::ReplaceAllTool;
+    plan.origin = PlanOrigin::Undo;
     let opts = ApplyOptions {
         force_overwrite_manual: true,
         dry_run_days: 7,
@@ -1307,7 +1320,7 @@ mod tests {
     }
 
     #[test]
-    fn manual_flagship_to_haiku_is_rejected() {
+    fn manual_flagship_to_haiku_warns_but_commits() {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(&dir.path().join("p.db")).unwrap();
         let providers = vec![Provider::new(
@@ -1329,8 +1342,51 @@ mod tests {
             &ApplyOptions::default(),
         )
         .unwrap();
+        assert!(preview.can_commit);
+        assert!(preview
+            .issues
+            .iter()
+            .any(|i| i.code == "TIER_DOWNGRADE" && i.severity == IssueSeverity::Warning));
+        assert!(commit_route_plan(
+            &db,
+            &providers,
+            &HashSet::new(),
+            &plan,
+            &ApplyOptions::default(),
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn preset_flagship_to_haiku_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("p.db")).unwrap();
+        let providers = vec![Provider::new(
+            "devops",
+            ToolKind::ClaudeCode,
+            Some("https://gw/v1".into()),
+        )];
+        let plan = make_single_upsert_plan(
+            PlanOrigin::Preset {
+                preset_id: "quality-first".into(),
+            },
+            Tier::Flagship,
+            "devops",
+            "claude-haiku-5-5",
+        );
+        let preview = preview_route_plan(
+            &db,
+            &providers,
+            &HashSet::new(),
+            &plan,
+            &ApplyOptions::default(),
+        )
+        .unwrap();
         assert!(!preview.can_commit);
-        assert!(preview.issues.iter().any(|i| i.code == "TIER_DOWNGRADE"));
+        assert!(preview
+            .issues
+            .iter()
+            .any(|i| i.code == "TIER_DOWNGRADE" && i.severity == IssueSeverity::Error));
         assert!(commit_route_plan(
             &db,
             &providers,
@@ -1342,6 +1398,87 @@ mod tests {
             }
         )
         .is_err());
+    }
+
+    #[test]
+    fn undo_allows_tier_downgrade_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("p.db")).unwrap();
+        let providers = vec![
+            Provider::new(
+                "office",
+                ToolKind::ClaudeCode,
+                Some("https://gw1/v1".into()),
+            ),
+            Provider::new(
+                "devops",
+                ToolKind::ClaudeCode,
+                Some("https://gw2/v1".into()),
+            ),
+        ];
+        // Pre-existing cost-oriented/legacy row: fast model in balanced tier
+        db.upsert_tier_route(
+            "claude",
+            Tier::Balanced,
+            "office",
+            "claude-haiku-5-5",
+            Some(1),
+            None,
+            RouteSource::Manual,
+        )
+        .unwrap();
+        db.upsert_tier_route(
+            "claude",
+            Tier::Flagship,
+            "devops",
+            "claude-opus-5-5",
+            Some(1),
+            None,
+            RouteSource::Manual,
+        )
+        .unwrap();
+
+        // Remove Flagship/devops via a Manual plan -> saves pre-apply snapshot containing Balanced/office=haiku
+        let remove_plan = RoutePlan {
+            plan_version: 1,
+            tool: "claude".into(),
+            scope: ApplyScope::PartialUpsert,
+            origin: PlanOrigin::Manual,
+            cell_ops: vec![RouteCellOp::Remove {
+                tier: Tier::Flagship,
+                provider_id: "devops".into(),
+            }],
+            override_ops: Vec::new(),
+            rationale: Vec::new(),
+        };
+        let receipt = commit_route_plan(
+            &db,
+            &providers,
+            &HashSet::new(),
+            &remove_plan,
+            &ApplyOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(receipt.applied_cells, 1);
+
+        // Undo must succeed even though the snapshot contains balanced/office -> claude-haiku-5-5
+        let undo_receipt = undo_route_change(
+            &db,
+            &providers,
+            &HashSet::new(),
+            "claude",
+            Some(&receipt.undo_snapshot_id),
+        )
+        .unwrap();
+        assert!(undo_receipt.applied_cells >= 1);
+
+        let restored = db.list_tier_routes(Some("claude")).unwrap();
+        assert!(restored.iter().any(|r| r.tier == Tier::Balanced
+            && r.provider_id == "office"
+            && r.upstream_model == "claude-haiku-5-5"));
+        assert!(restored.iter().any(|r| r.tier == Tier::Flagship
+            && r.provider_id == "devops"
+            && r.upstream_model == "claude-opus-5-5"));
     }
 
     #[test]

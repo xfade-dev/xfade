@@ -209,6 +209,7 @@ export interface RoutePlan {
   origin:
     | { kind: "preset"; preset_id: string }
     | { kind: "manual" }
+    | { kind: "undo" }
     | { kind: "auto_rule"; strategy: string }
     | { kind: "ai_assisted"; model: string; prompt: string | null };
   cell_ops: Array<
