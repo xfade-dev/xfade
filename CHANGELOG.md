@@ -2,6 +2,15 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## v0.18.1 — 2026-12-02
+
+### Model Map UX Overhaul & Raw-Mode Fix
+- **feat(tui,core)**: Hydrate DB `provider_catalog` into TUI probes on Model Map open, persist `/v1/models` results back to DB, auto-probe unprobed single providers on demand, sort templates by active tool (`[recommended]`), and adapt column widths / scroll windows cleanly to 80–90 col terminals.
+- **feat(tui,core)**: Unify Template Apply onto v2 `tier_routes` via `commit_route_plan` (syncing legacy `model_mappings`), add `*` cross-provider Auto-Mix (`resolve_template_auto_mix`), `Tab` inline per-row model/provider customization, and live Dry-Run `Diff (v2)` / 7d impact preview.
+- **feat(tui,core)**: Add recent 2xx `request_logs` model memory fallback (`list_successful_provider_models`) and `[f]` Unmatched Models Quick-Fix overlay writing Tier cells or Exact Overrides with `[u]` undo.
+- **fix(core,router)**: Snapshot and restore `model_overrides` in `commit_route_plan` / `undo_route_change` using nanosecond snapshot IDs to avoid rapid-commit collisions.
+- **fix(tui,core)**: Suppress background stderr hints while `StderrHintGuard` is active so raw-mode alternate screens never get corrupted.
+
 ## v0.18.0 — 2026-12-02
 
 ### Internal Refactoring & Maintainability
