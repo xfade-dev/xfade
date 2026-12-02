@@ -530,7 +530,10 @@ fn resolve_template_auto_mix_routes_fast_to_local_and_flagship_to_active_cloud()
             "claude-sonnet-5-5".to_string(),
         ],
     );
-    catalogs.insert("local-proxy".to_string(), vec!["claude-haiku-5-5".to_string()]);
+    catalogs.insert(
+        "local-proxy".to_string(),
+        vec!["claude-haiku-5-5".to_string()],
+    );
 
     let resolved = resolve_template_auto_mix(&tpl, &[cloud, local], &catalogs);
     let opus = resolved.iter().find(|r| r.client_alias == "opus").unwrap();

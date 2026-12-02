@@ -1375,7 +1375,11 @@ fn model_map_template_sorts_by_active_tool_and_wildcard_does_auto_mix() {
     )
     .unwrap();
     core.add_provider(
-        Provider::new("openai", ToolKind::Codex, Some("https://api.openai.com".into())),
+        Provider::new(
+            "openai",
+            ToolKind::Codex,
+            Some("https://api.openai.com".into()),
+        ),
         Some("sk-oa"),
     )
     .unwrap();
@@ -1384,10 +1388,7 @@ fn model_map_template_sorts_by_active_tool_and_wildcard_does_auto_mix() {
         .upsert_provider_catalog_batch("local-ollama", &["qwen2.5-coder:32b".into()])
         .unwrap();
     core.db()
-        .upsert_provider_catalog_batch(
-            "openai",
-            &["gpt-5.3-codex".into(), "gpt-5.1-mini".into()],
-        )
+        .upsert_provider_catalog_batch("openai", &["gpt-5.3-codex".into(), "gpt-5.1-mini".into()])
         .unwrap();
 
     let mut app = App::new(ToolKind::Codex, &core);

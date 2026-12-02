@@ -646,8 +646,10 @@ fn maybe_auto_probe_template_provider(
     if matches!(
         app.model_probes.get(&pid),
         Some(ModelProbeResult::Models(m)) if !m.is_empty()
-    ) || matches!(app.model_probes.get(&pid), Some(ModelProbeResult::Failed(_)))
-    {
+    ) || matches!(
+        app.model_probes.get(&pid),
+        Some(ModelProbeResult::Failed(_))
+    ) {
         return;
     }
     start_model_probes_for(core, app, model_probe_tx, Some(&pid), true);
