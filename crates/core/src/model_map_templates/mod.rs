@@ -25,11 +25,15 @@ pub enum ApplyMode {
     Merge,
 }
 
-/// Single alias rule inside a [`ModelMapTemplate`].
+/// Single tier/alias rule inside a [`ModelMapTemplate`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TemplateAliasRule {
     pub client_alias: String,
     pub tier: Tier,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_model: Option<String>,
     #[serde(default)]
     pub preferred_patterns: Vec<String>,
     #[serde(default)]
@@ -56,6 +60,8 @@ pub struct ResolvedTemplateRule {
     pub upstream_model: String,
     pub tier: Tier,
     pub match_source: MatchSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_hint: Option<String>,
 }
 
 const BUILTIN_TEMPLATES_JSON: &str = include_str!("../../assets/model_map_templates.json");

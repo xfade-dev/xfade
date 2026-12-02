@@ -1298,17 +1298,9 @@ mod tests {
             Some("openai"),
         )
         .unwrap();
-        // `codex-standard` has Flagship (`o3`), Balanced (`gpt-5.3-codex`), and two Fast rules
-        // (`gpt-5-mini`, `o4-mini`): the second Fast rule must be preserved in `override_ops`.
-        assert_eq!(plan.cell_ops.len(), 3);
-        assert!(plan.override_ops.iter().any(|op| matches!(
-            op,
-            OverrideOp::Upsert {
-                client_model,
-                provider_id,
-                ..
-            } if client_model == "o4-mini" && provider_id == "openai"
-        )));
+        // Tier-first `codex-standard` populates all 4 distinct Tiers (`Flagship`, `Balanced`, `Fast`, `Aux`).
+        assert_eq!(plan.cell_ops.len(), 4);
+        assert!(plan.override_ops.is_empty());
     }
 
     fn make_single_upsert_plan(

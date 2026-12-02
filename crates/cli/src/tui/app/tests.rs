@@ -1162,17 +1162,38 @@ fn model_map_template_replace_refuses_zero_resolved_rules() {
 
     let mut app = App::new(ToolKind::ClaudeCode, &core);
     app.start_model_map(&core);
-    // Open template picker for "custom-gw" without probing -> all rules unmatched
+    // Open template picker for "custom-gw" without probing -> shows best-practice preset targets
     app.model_map_open_template();
-    let tp = app
+    {
+        let tp = app
+            .model_map
+            .as_ref()
+            .unwrap()
+            .template_picker
+            .as_ref()
+            .unwrap();
+        assert!(!tp.merge);
+        assert!(tp.preview.iter().all(|r| r.match_source
+            == xfade_core::model_map_templates::MatchSource::Fallback
+            && !r.upstream_model.is_empty()));
+    }
+
+    // Probing an incompatible catalog yields 0 resolved rules; replace refuses and preserves DB
+    app.model_probes.insert(
+        "custom-gw".into(),
+        ModelProbeResult::Models(vec!["deepseek-chat".into()]),
+    );
+    app.model_map_template_refresh_preview();
+    assert!(app
         .model_map
         .as_ref()
         .unwrap()
         .template_picker
         .as_ref()
-        .unwrap();
-    assert!(!tp.merge);
-    assert!(tp.preview.iter().all(|r| r.upstream_model.is_empty()));
+        .unwrap()
+        .preview
+        .iter()
+        .all(|r| r.upstream_model.is_empty()));
 
     app.model_map_template_apply(&core);
     // Template picker stays open with guidance message, and DB mapping is preserved
