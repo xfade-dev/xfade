@@ -15,10 +15,7 @@ fn resolve_template_prefers_probe_exact_over_tier_and_fallback() {
         &catalog,
     );
     assert_eq!(resolved.len(), 3);
-    let sonnet = resolved
-        .iter()
-        .find(|r| r.client_alias == "sonnet")
-        .unwrap();
+    let sonnet = resolved.iter().find(|r| r.tier == Tier::Balanced).unwrap();
     assert_eq!(sonnet.upstream_model, "anthropic/claude-sonnet-4");
     assert_eq!(sonnet.match_source, MatchSource::ProbeExact);
 }
@@ -32,10 +29,7 @@ fn resolve_template_uses_probe_tier_for_heterogeneous_catalog() {
     ];
     let resolved =
         resolve_template_for_provider(&saver, "ds", Some("https://api.deepseek.com"), &catalog);
-    let sonnet = resolved
-        .iter()
-        .find(|r| r.client_alias == "sonnet")
-        .unwrap();
+    let sonnet = resolved.iter().find(|r| r.tier == Tier::Balanced).unwrap();
     assert_eq!(sonnet.upstream_model, "deepseek-turbo");
     assert_eq!(sonnet.match_source, MatchSource::ProbeTier);
 
@@ -71,10 +65,7 @@ fn resolve_template_falls_back_when_catalog_empty() {
         Some("https://open.bigmodel.cn/api/anthropic"),
         &[],
     );
-    let saver_haiku = glm_resolved
-        .iter()
-        .find(|r| r.client_alias == "haiku")
-        .unwrap();
+    let saver_haiku = glm_resolved.iter().find(|r| r.tier == Tier::Fast).unwrap();
     assert_eq!(saver_haiku.upstream_model, "glm-5.3-flash");
     assert_eq!(saver_haiku.match_source, MatchSource::Fallback);
 }
@@ -221,7 +212,7 @@ fn infers_qwen_and_minimax_vendors_and_resolves_fallbacks() {
     assert_eq!(
         qwen_res
             .iter()
-            .find(|r| r.client_alias == "haiku")
+            .find(|r| r.tier == Tier::Fast)
             .unwrap()
             .upstream_model,
         "qwen3.8-flash"
@@ -232,7 +223,7 @@ fn infers_qwen_and_minimax_vendors_and_resolves_fallbacks() {
     assert_eq!(
         mm_res
             .iter()
-            .find(|r| r.client_alias == "haiku")
+            .find(|r| r.tier == Tier::Fast)
             .unwrap()
             .upstream_model,
         "MiniMax-M3.1-Flash"
@@ -296,21 +287,14 @@ fn resolve_template_prevents_cross_tier_downgrade_except_cost_saver() {
         .into_iter()
         .find(|t| t.id == "agy-gemini")
         .unwrap();
-    let flash_rule = agy
-        .rules
-        .iter()
-        .find(|r| r.client_alias == "gemini-2.5-flash")
-        .unwrap();
+    let flash_rule = agy.rules.iter().find(|r| r.tier == Tier::Fast).unwrap();
     assert_eq!(flash_rule.tier, Tier::Fast);
 
-    // Catalog only contains a Fast model (`gemini-3.8-flash`): Flagship (`gemini-2.5-pro`)
-    // must NOT downgrade to `gemini-3.8-flash`, falling back to vendor or Unmatched instead.
+    // Catalog only contains a Fast model (`gemini-3.8-flash`): Flagship
+    // must NOT downgrade to `gemini-3.8-flash`, falling back to Unmatched instead.
     let catalog = vec!["gemini-3.8-flash".to_string()];
     let resolved = resolve_template_for_provider(&agy, "custom-gw", None, &catalog);
-    let pro_rule = resolved
-        .iter()
-        .find(|r| r.client_alias == "gemini-2.5-pro")
-        .unwrap();
+    let pro_rule = resolved.iter().find(|r| r.tier == Tier::Flagship).unwrap();
     assert_ne!(pro_rule.upstream_model, "gemini-3.8-flash");
     assert_eq!(pro_rule.match_source, MatchSource::Unmatched);
 
@@ -322,7 +306,7 @@ fn resolve_template_prevents_cross_tier_downgrade_except_cost_saver() {
     let saver_resolved = resolve_template_for_provider(&saver, "custom-gw", None, &catalog);
     let saver_opus = saver_resolved
         .iter()
-        .find(|r| r.client_alias == "opus")
+        .find(|r| r.tier == Tier::Flagship)
         .unwrap();
     assert_eq!(saver_opus.upstream_model, "gemini-3.8-flash");
 }
@@ -369,7 +353,7 @@ fn codex_standard_resolves_openai_models() {
     assert_eq!(
         resolved
             .iter()
-            .find(|r| r.client_alias == "o3")
+            .find(|r| r.tier == Tier::Flagship)
             .unwrap()
             .upstream_model,
         "gpt-6.2-astra"
@@ -377,7 +361,7 @@ fn codex_standard_resolves_openai_models() {
     assert_eq!(
         resolved
             .iter()
-            .find(|r| r.client_alias == "gpt-5")
+            .find(|r| r.tier == Tier::Balanced)
             .unwrap()
             .upstream_model,
         "gpt-6.2-sol"
@@ -385,7 +369,7 @@ fn codex_standard_resolves_openai_models() {
     assert_eq!(
         resolved
             .iter()
-            .find(|r| r.client_alias == "gpt-5-mini")
+            .find(|r| r.tier == Tier::Fast)
             .unwrap()
             .upstream_model,
         "gpt-6-luna"
@@ -542,4 +526,131 @@ fn resolve_template_auto_mix_routes_fast_to_local_and_flagship_to_active_cloud()
     assert_eq!(opus.upstream_model, "claude-opus-5-5");
     assert_eq!(haiku.provider_id, "local-proxy");
     assert_eq!(haiku.upstream_model, "claude-haiku-5-5");
+}
+
+#[test]
+fn best_practice_templates_handle_real_gateway_catalog_and_unprobed_preset() {
+    // 1. Codex template matches gpt-6-astra cleanly (ProbeExact) and prefers canonical gpt-6.2-sol over -azure
+    let codex = find_builtin_template("codex-standard").unwrap();
+    let catalog = vec![
+        "gpt-6-astra".to_string(),
+        "gpt-6.2-sol-azure".to_string(),
+        "gpt-6.2-sol".to_string(),
+        "gpt-6-luna".to_string(),
+    ];
+    let resolved = resolve_template_for_provider(&codex, "imported", None, &catalog);
+    assert_eq!(resolved.len(), 4);
+    assert_eq!(
+        resolved
+            .iter()
+            .find(|r| r.tier == Tier::Flagship)
+            .unwrap()
+            .upstream_model,
+        "gpt-6-astra"
+    );
+    assert_eq!(
+        resolved
+            .iter()
+            .find(|r| r.tier == Tier::Flagship)
+            .unwrap()
+            .match_source,
+        MatchSource::ProbeExact
+    );
+    assert_eq!(
+        resolved
+            .iter()
+            .find(|r| r.tier == Tier::Balanced)
+            .unwrap()
+            .upstream_model,
+        "gpt-6.2-sol"
+    );
+
+    // 2. Gemini template covers all 4 tiers cleanly without falling back to gemini-2.5-*
+    let agy = find_builtin_template("agy-gemini").unwrap();
+    let gem_catalog = vec![
+        "gemini-3.1-pro-preview".to_string(),
+        "gemini-4-hydrogen".to_string(),
+        "gemini-3.8-flash".to_string(),
+        "gemini-2.5-pro".to_string(),
+    ];
+    let gem_resolved = resolve_template_for_provider(&agy, "imported", None, &gem_catalog);
+    assert_eq!(
+        gem_resolved
+            .iter()
+            .find(|r| r.tier == Tier::Flagship)
+            .unwrap()
+            .upstream_model,
+        "gemini-3.1-pro-preview"
+    );
+    assert_eq!(
+        gem_resolved
+            .iter()
+            .find(|r| r.tier == Tier::Balanced)
+            .unwrap()
+            .upstream_model,
+        "gemini-4-hydrogen"
+    );
+    assert_eq!(
+        gem_resolved
+            .iter()
+            .find(|r| r.tier == Tier::Fast)
+            .unwrap()
+            .upstream_model,
+        "gemini-4-hydrogen"
+    );
+    assert_eq!(
+        gem_resolved
+            .iter()
+            .find(|r| r.tier == Tier::Aux)
+            .unwrap()
+            .upstream_model,
+        "gemini-3.8-flash"
+    );
+
+    // 3. Unprobed custom gateway shows best-practice preset recommendations instead of blank Unmatched
+    let unprobed = resolve_template_for_provider(&codex, "imported", None, &[]);
+    assert_eq!(unprobed.len(), 4);
+    assert!(unprobed
+        .iter()
+        .all(|r| r.match_source == MatchSource::Fallback && !r.upstream_model.is_empty()));
+
+    // 4. Cost-saver covers all 4 tiers distinctly
+    let saver = find_builtin_template("cost-saver").unwrap();
+    let tiers: std::collections::HashSet<Tier> = saver.rules.iter().map(|r| r.tier).collect();
+    assert_eq!(tiers.len(), 4);
+
+    // 5. Hybrid best-practice template exists and routes flagship to cloud & aux to local
+    let hybrid = find_builtin_template("hybrid-flagship-aux").unwrap();
+    let mut cloud = Provider::new(
+        "cloud",
+        ToolKind::ClaudeCode,
+        Some("https://api.example.com".into()),
+    );
+    cloud.is_active = true;
+    let local = Provider::new(
+        "ollama",
+        ToolKind::ClaudeCode,
+        Some("http://127.0.0.1:11434".into()),
+    );
+    let mut cats = std::collections::HashMap::new();
+    cats.insert(
+        "cloud".to_string(),
+        vec!["claude-opus-5-5".into(), "claude-sonnet-5-5".into()],
+    );
+    cats.insert("ollama".to_string(), vec!["glm-5.3-flash".into()]);
+    let mix = resolve_template_auto_mix(&hybrid, &[cloud, local], &cats);
+    assert_eq!(
+        mix.iter()
+            .find(|r| r.tier == Tier::Flagship)
+            .unwrap()
+            .provider_id,
+        "cloud"
+    );
+    assert_eq!(
+        mix.iter()
+            .find(|r| r.tier == Tier::Aux)
+            .unwrap()
+            .provider_id,
+        "ollama"
+    );
 }

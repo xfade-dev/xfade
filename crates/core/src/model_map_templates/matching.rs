@@ -78,6 +78,25 @@ pub(super) fn extract_version_key(model_id: &str) -> (Vec<u32>, u32) {
     (semver, date_tag)
 }
 
+fn is_channel_wrapper(model_id: &str) -> bool {
+    let lower = model_id.to_ascii_lowercase();
+    lower.contains("-azure")
+        || lower.contains("-bedrock")
+        || lower.contains("-vertex")
+        || lower.contains(":free")
+        || lower.contains(":beta")
+        || lower.contains(":extended")
+}
+
+fn is_prerelease_variant(model_id: &str) -> bool {
+    let lower = model_id.to_ascii_lowercase();
+    lower.contains("-preview")
+        || lower.contains("-exp")
+        || lower.contains("-alpha")
+        || lower.contains("-beta")
+        || lower.ends_with("-latest")
+}
+
 fn is_better_candidate(
     new_primary: usize,
     new_cand: &str,
@@ -86,6 +105,11 @@ fn is_better_candidate(
 ) -> bool {
     if new_primary != cur_primary {
         return new_primary < cur_primary;
+    }
+    let new_wrap = is_channel_wrapper(new_cand);
+    let cur_wrap = is_channel_wrapper(cur_cand);
+    if new_wrap != cur_wrap {
+        return !new_wrap;
     }
     let (new_ver, new_date) = extract_version_key(new_cand);
     let (cur_ver, cur_date) = extract_version_key(cur_cand);
@@ -98,6 +122,11 @@ fn is_better_candidate(
         std::cmp::Ordering::Greater => return true,
         std::cmp::Ordering::Less => return false,
         std::cmp::Ordering::Equal => {}
+    }
+    let new_pre = is_prerelease_variant(new_cand);
+    let cur_pre = is_prerelease_variant(cur_cand);
+    if new_pre != cur_pre {
+        return !new_pre;
     }
     new_cand.len() < cur_cand.len()
 }
@@ -140,7 +169,7 @@ pub(super) fn template_primary_vendor(template_id: &str) -> Option<&'static str>
     match template_id {
         "codex-standard" => Some("openai"),
         "agy-gemini" => Some("gemini"),
-        "cost-saver" => None,
+        "cost-saver" | "hybrid-flagship-aux" => None,
         _ => Some("anthropic"),
     }
 }
@@ -231,6 +260,7 @@ pub(super) fn match_tier_in_catalog(
             "astra",
             "neon",
             "v4-pro",
+            "qwen4-max",
             "qwen3.8-max",
             "qwen3.7-max",
             "qwen-max",
@@ -247,12 +277,14 @@ pub(super) fn match_tier_in_catalog(
             "sol",
             "terra",
             "hydrogen",
+            "qwen3.8-plus",
             "qwen-plus",
             "qwen3.7-plus",
             "minimax-m2.7",
             "chat",
             "v3",
             "plus",
+            "k2.7",
             "k2.5",
             "k2",
             "gpt-6",
@@ -309,11 +341,38 @@ pub(super) fn match_tier_in_catalog(
             }
         }
     }
-    best.map(|(_, s)| s.to_string())
+    if let Some((_, m)) = best {
+        return Some(m.to_string());
+    }
+    if allow_downgrade {
+        match tier {
+            Tier::Flagship => {
+                return match_tier_in_catalog(Tier::Balanced, catalog, true, expected_vendor)
+                    .or_else(|| match_tier_in_catalog(Tier::Fast, catalog, true, expected_vendor));
+            }
+            Tier::Balanced => {
+                return match_tier_in_catalog(Tier::Fast, catalog, true, expected_vendor);
+            }
+            Tier::Fast | Tier::Aux => {}
+        }
+    }
+    None
+}
+
+fn can_use_recommended_preset(
+    provider_vendor: Option<&str>,
+    expected_vendor: Option<&str>,
+) -> bool {
+    match (provider_vendor, expected_vendor) {
+        (None, _) => true,
+        (Some("openrouter"), _) => true,
+        (Some(pv), Some(ev)) => pv == ev,
+        (Some(_), None) => true,
+    }
 }
 
 /// Resolve every rule in `template` for `provider_id` using discovered upstream models
-/// first, then vendor fallbacks.
+/// first, then vendor/best-practice fallbacks when unprobed.
 pub fn resolve_template_for_provider(
     template: &ModelMapTemplate,
     provider_id: &str,
@@ -323,6 +382,7 @@ pub fn resolve_template_for_provider(
     let vendor = infer_vendor_key(provider_id, provider_base_url);
     let allow_downgrade = template.id == "cost-saver";
     let expected_vendor = template_primary_vendor(&template.id);
+    let catalog_empty = discovered_models.is_empty();
     template
         .rules
         .iter()
@@ -340,6 +400,7 @@ pub fn resolve_template_for_provider(
                     upstream_model: m,
                     tier: r.tier,
                     match_source: MatchSource::ProbeExact,
+                    role_hint: r.role_hint.clone(),
                 }
             } else if let Some(m) =
                 match_tier_in_catalog(r.tier, discovered_models, allow_downgrade, expected_vendor)
@@ -350,6 +411,7 @@ pub fn resolve_template_for_provider(
                     upstream_model: m,
                     tier: r.tier,
                     match_source: MatchSource::ProbeTier,
+                    role_hint: r.role_hint.clone(),
                 }
             } else if let Some(m) = vendor
                 .and_then(|v| r.vendor_fallbacks.get(v))
@@ -361,6 +423,31 @@ pub fn resolve_template_for_provider(
                     upstream_model: m.clone(),
                     tier: r.tier,
                     match_source: MatchSource::Fallback,
+                    role_hint: r.role_hint.clone(),
+                }
+            } else if catalog_empty && can_use_recommended_preset(vendor, expected_vendor) {
+                if let Some(m) = r
+                    .recommended_model
+                    .as_deref()
+                    .filter(|m| !m.trim().is_empty() && is_vendor_allowed(m, expected_vendor))
+                {
+                    ResolvedTemplateRule {
+                        client_alias: r.client_alias.clone(),
+                        provider_id: provider_id.to_string(),
+                        upstream_model: m.to_string(),
+                        tier: r.tier,
+                        match_source: MatchSource::Fallback,
+                        role_hint: r.role_hint.clone(),
+                    }
+                } else {
+                    ResolvedTemplateRule {
+                        client_alias: r.client_alias.clone(),
+                        provider_id: provider_id.to_string(),
+                        upstream_model: String::new(),
+                        tier: r.tier,
+                        match_source: MatchSource::Unmatched,
+                        role_hint: r.role_hint.clone(),
+                    }
                 }
             } else {
                 ResolvedTemplateRule {
@@ -369,6 +456,7 @@ pub fn resolve_template_for_provider(
                     upstream_model: String::new(),
                     tier: r.tier,
                     match_source: MatchSource::Unmatched,
+                    role_hint: r.role_hint.clone(),
                 }
             }
         })
@@ -465,11 +553,13 @@ pub fn candidate_models_for_rule(
     ranked.sort_by(|a, b| {
         a.0.cmp(&b.0)
             .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| is_channel_wrapper(&a.2).cmp(&is_channel_wrapper(&b.2)))
             .then_with(|| {
                 let (va, da) = extract_version_key(&a.2);
                 let (vb, db) = extract_version_key(&b.2);
                 vb.cmp(&va).then_with(|| db.cmp(&da))
             })
+            .then_with(|| is_prerelease_variant(&a.2).cmp(&is_prerelease_variant(&b.2)))
             .then_with(|| a.2.cmp(&b.2))
     });
     ranked.into_iter().map(|(_, _, m)| m).collect()
@@ -553,6 +643,7 @@ pub fn resolve_template_auto_mix(
                     upstream_model: String::new(),
                     tier: rule.tier,
                     match_source: MatchSource::Unmatched,
+                    role_hint: rule.role_hint.clone(),
                 })
         })
         .collect()

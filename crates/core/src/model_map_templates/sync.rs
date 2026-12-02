@@ -239,6 +239,7 @@ pub fn derive_templates_from_openrouter_bytes(
                         .insert(vendor.to_string(), best.bare_id.clone());
                     if vendor == primary_vendor {
                         prepend_unique(&mut rule.preferred_patterns, &best.bare_id);
+                        rule.recommended_model = Some(best.bare_id.clone());
                     }
                 }
             }

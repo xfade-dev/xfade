@@ -733,7 +733,7 @@ fn model_map_view_renders_rules_and_merge_toggle() {
     terminal.draw(|f| draw(f, &app, &[])).unwrap();
     let tpl_text = buffer_text(&terminal);
     assert!(tpl_text.contains("Model Map · Apply Template"));
-    assert!(tpl_text.contains("Claude Code Standard"));
+    assert!(tpl_text.contains("Claude Code Best Practice"));
 }
 
 #[test]
@@ -851,7 +851,7 @@ fn model_map_template_long_alias_recommended_and_diff_fit_in_90x24() {
         "missing probe/tier source badge:\n{text}"
     );
 
-    // Cycle to 7-rule cost-saver template and focus the last row -> scroll window + Diff stay visible
+    // Cycle to 4-rule cost-saver template and focus the last row in short height -> scroll + Diff stay visible
     let cs_idx = app
         .model_map
         .as_ref()
@@ -876,15 +876,17 @@ fn model_map_template_long_alias_recommended_and_diff_fit_in_90x24() {
     app.model_map_template_refresh_preview();
     app.model_map_template_refresh_plan(&core);
     app.model_map_template_toggle_focus();
-    for _ in 0..6 {
+    for _ in 0..3 {
         app.model_map_template_row_step(true);
     }
 
-    terminal.draw(|f| draw(f, &app, &[])).unwrap();
-    let cs_text = buffer_text(&terminal);
+    let short_backend = TestBackend::new(90, 17);
+    let mut short_terminal = Terminal::new(short_backend).unwrap();
+    short_terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let cs_text = buffer_text(&short_terminal);
     assert!(
         cs_text.contains("Diff (v2):"),
-        "Diff must remain visible on 90x24 with 7 rules:\n{cs_text}"
+        "Diff must remain visible on short terminal:\n{cs_text}"
     );
     assert!(
         cs_text.contains("▸"),

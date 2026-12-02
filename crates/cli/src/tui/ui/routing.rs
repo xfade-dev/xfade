@@ -147,9 +147,9 @@ pub(super) fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
         }
 
         let focus_hint = if tp.selected_row.is_some() {
-            "  [Row Edit] ←/→ model  v/[] provider  x clear  Tab header"
+            "  [Row Edit] ←/→ model  v/[] provider  x clear  p probe  Tab header"
         } else {
-            "  Tip: press [Tab] to customize individual rows"
+            "  Tip: [p] probe & replace from catalog  [Tab] customize  [Enter] apply"
         };
 
         let compact = inner_h < 15;
@@ -208,6 +208,12 @@ pub(super) fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
                 ),
                 Span::styled(format!("-{removed} del"), Style::default().fg(Color::Red)),
             ];
+            if plan_prev.override_diffs_count > 0 {
+                diff_spans.push(Span::styled(
+                    format!("  +{} ovr", plan_prev.override_diffs_count),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
             if kept_manual > 0 {
                 diff_spans.push(Span::styled(
                     format!("  [{kept_manual} manual kept — press f to force]"),
@@ -263,10 +269,26 @@ pub(super) fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
             (start, start + avail_rows)
         };
 
+        let format_rule_label =
+            |r: &xfade_core::model_map_templates::ResolvedTemplateRule| -> String {
+                if narrow_hdr {
+                    return r.client_alias.clone();
+                }
+                match r.role_hint.as_deref() {
+                    Some(hint) if !hint.is_empty() => {
+                        if r.client_alias.eq_ignore_ascii_case(r.tier.as_str()) {
+                            format!("{} ({})", r.tier.as_str(), hint)
+                        } else {
+                            format!("{} [{}]", r.client_alias, r.tier.as_str())
+                        }
+                    }
+                    _ => r.client_alias.clone(),
+                }
+            };
         let max_alias = tp
             .preview
             .iter()
-            .map(|r| r.client_alias.chars().count())
+            .map(|r| format_rule_label(r).chars().count())
             .max()
             .unwrap_or(12);
         let badge_w = 12usize;
@@ -306,7 +328,11 @@ pub(super) fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
                     }
                 }
                 xfade_core::model_map_templates::MatchSource::Fallback => {
-                    ("fallback", Color::DarkGray)
+                    if row_probing {
+                        ("probing…", Color::Yellow)
+                    } else {
+                        ("preset", Color::Magenta)
+                    }
                 }
                 xfade_core::model_map_templates::MatchSource::Unmatched => {
                     if row_probing {
@@ -325,7 +351,7 @@ pub(super) fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
                 } else if r.provider_id != "*" && !row_probed && !row_history {
                     "(not probed — press p)".to_string()
                 } else {
-                    "(unmatched)".to_string()
+                    "(unmatched — Tab+←/→ pick)".to_string()
                 }
             } else if prov == "*" || r.provider_id != prov {
                 format!("{}/{}", r.provider_id, r.upstream_model)
@@ -333,7 +359,8 @@ pub(super) fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
                 r.upstream_model.clone()
             };
 
-            let alias_disp = truncate_ellipsis(&r.client_alias, alias_w);
+            let alias_label = format_rule_label(r);
+            let alias_disp = truncate_ellipsis(&alias_label, alias_w);
             let upstream_disp = truncate_ellipsis(&upstream_raw, upstream_w);
             let is_selected = tp.selected_row == Some(idx);
             let prefix = if is_selected { "▸ " } else { "  " };
