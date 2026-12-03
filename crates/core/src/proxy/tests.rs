@@ -3125,3 +3125,293 @@ async fn test_request_logs_record_route_match_metadata() {
     assert_eq!(logs3[0].matched_tier.as_deref(), Some("balanced"));
     assert_eq!(logs3[0].match_layer.as_deref(), Some("tier"));
 }
+
+#[tokio::test]
+async fn test_proxy_strips_cache_control_for_non_anthropic_model_on_messages_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let up = MockUpstream::spawn().await;
+
+    let home = dir.path().join("home");
+    let data = dir.path().join("data");
+    let core = Core::with_paths(
+        &home,
+        &data,
+        std::sync::Arc::new(crate::store::secrets::MockStore::default()),
+    )
+    .unwrap();
+
+    let devops = crate::models::Provider::new(
+        "devops",
+        crate::models::ToolKind::ClaudeCode,
+        Some(up.url()),
+    )
+    .with_protocol(crate::models::ProviderProtocol::Messages);
+    core.add_provider(devops, Some("k1")).unwrap();
+    core.db()
+        .set_tool_routes("claude", &["devops".into()], None, "messages")
+        .unwrap();
+    core.db()
+        .upsert_tier_route(
+            "claude",
+            crate::model_alias::Tier::Balanced,
+            "devops",
+            "gemini-4-hydrogen",
+            None,
+            None,
+            crate::model_alias::RouteSource::Preset,
+        )
+        .unwrap();
+
+    let svc = ProxyService::new(core);
+    let claude_token = svc
+        .token_manager
+        .get_or_create(crate::models::ToolKind::ClaudeCode)
+        .unwrap();
+    let url = spawn_service(svc).await;
+
+    up.respond_with(
+        200,
+        r#"{"id":"msg-1","type":"message","role":"assistant","content":[{"type":"text","text":"pong"}]}"#,
+    );
+
+    // Client sends /v1/messages with client-supplied cache_control breakpoints + null tool extras
+    let req_body = serde_json::json!({
+        "model": "claude-sonnet-4-6",
+        "system": [
+            {"type": "text", "text": "System instructions", "cache_control": {"type": "ephemeral"}}
+        ],
+        "tools": [
+            {"name": "bash", "description": "run", "cache_control": {"type": "ephemeral"}}
+        ],
+        "messages": [
+            {
+                "role": "assistant",
+                "cache_control": {"type": "ephemeral"},
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_1",
+                        "name": "bash",
+                        "input": {"cmd": "echo ok"},
+                        "toolset_name": null,
+                        "caller": null,
+                        "cache_control": {"type": "ephemeral"}
+                    }
+                ]
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_1",
+                        "content": [
+                            {"type": "text", "text": "ok", "cache_control": {"type": "ephemeral"}}
+                        ],
+                        "extra_null_flag": null
+                    }
+                ]
+            }
+        ]
+    });
+
+    let (status, text) = http_post_json(
+        &url,
+        "/v1/messages",
+        &req_body.to_string(),
+        &format!("Bearer {claude_token}"),
+    )
+    .await;
+
+    assert_eq!(status, 200, "unexpected proxy error: {text}");
+    assert!(text.contains("pong"));
+
+    let upstream_req = up.last_request().await;
+    assert!(
+        !upstream_req.body.contains("cache_control"),
+        "non-anthropic upstream model must have all cache_control stripped, got: {}",
+        upstream_req.body
+    );
+
+    let forwarded: serde_json::Value = serde_json::from_str(&upstream_req.body).unwrap();
+    assert_eq!(forwarded["model"], "gemini-4-hydrogen");
+    // Null extra fields on tool_use / tool_result must still be stripped
+    let tool_use = &forwarded["messages"][0]["content"][0];
+    assert!(tool_use.get("toolset_name").is_none());
+    assert!(tool_use.get("caller").is_none());
+    assert_eq!(tool_use["name"], "bash");
+    let tool_result = &forwarded["messages"][1]["content"][0];
+    assert!(tool_result.get("extra_null_flag").is_none());
+}
+
+#[tokio::test]
+async fn test_proxy_keeps_and_injects_cache_control_for_anthropic_models_incl_bedrock_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let up = MockUpstream::spawn().await;
+
+    let home = dir.path().join("home");
+    let data = dir.path().join("data");
+    let core = Core::with_paths(
+        &home,
+        &data,
+        std::sync::Arc::new(crate::store::secrets::MockStore::default()),
+    )
+    .unwrap();
+
+    let devops = crate::models::Provider::new(
+        "devops",
+        crate::models::ToolKind::ClaudeCode,
+        Some(up.url()),
+    )
+    .with_protocol(crate::models::ProviderProtocol::Messages);
+    core.add_provider(devops, Some("k1")).unwrap();
+    core.db()
+        .set_tool_routes("claude", &["devops".into()], None, "messages")
+        .unwrap();
+    core.db()
+        .upsert_tier_route(
+            "claude",
+            crate::model_alias::Tier::Balanced,
+            "devops",
+            "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            None,
+            None,
+            crate::model_alias::RouteSource::Preset,
+        )
+        .unwrap();
+
+    let svc = ProxyService::new(core);
+    let claude_token = svc
+        .token_manager
+        .get_or_create(crate::models::ToolKind::ClaudeCode)
+        .unwrap();
+    let url = spawn_service(svc).await;
+
+    up.respond_with(
+        200,
+        r#"{"id":"msg-2","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}]}"#,
+    );
+
+    let req_body = serde_json::json!({
+        "model": "claude-sonnet-4-6",
+        "system": [
+            {"type": "text", "text": "Existing cached system", "cache_control": {"type": "ephemeral"}}
+        ],
+        "tools": [
+            {"name": "bash", "description": "run"}
+        ],
+        "messages": [
+            {"role": "user", "content": "turn 1"},
+            {"role": "assistant", "content": "ack"},
+            {"role": "user", "content": "turn 2"}
+        ]
+    });
+
+    let (status, _) = http_post_json(
+        &url,
+        "/v1/messages",
+        &req_body.to_string(),
+        &format!("Bearer {claude_token}"),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    let upstream_req = up.last_request().await;
+    let forwarded: serde_json::Value = serde_json::from_str(&upstream_req.body).unwrap();
+    assert_eq!(
+        forwarded["model"],
+        "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+    );
+    // Existing system breakpoint + injected tools + messages_latest + messages_penultimate = 4 total
+    assert_eq!(forwarded["system"][0]["cache_control"]["type"], "ephemeral");
+    assert_eq!(forwarded["tools"][0]["cache_control"]["type"], "ephemeral");
+    assert_eq!(
+        forwarded["messages"][0]["content"][0]["cache_control"]["type"],
+        "ephemeral"
+    );
+    assert_eq!(
+        forwarded["messages"][2]["content"][0]["cache_control"]["type"],
+        "ephemeral"
+    );
+}
+
+#[tokio::test]
+async fn test_pi_glm_model_hits_matrix_authoritative_tier_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let up = MockUpstream::spawn().await;
+
+    let home = dir.path().join("home");
+    let data = dir.path().join("data");
+    let core = Core::with_paths(
+        &home,
+        &data,
+        std::sync::Arc::new(crate::store::secrets::MockStore::default()),
+    )
+    .unwrap();
+
+    let devops =
+        crate::models::Provider::new("devops", crate::models::ToolKind::Pi, Some(up.url()));
+    core.add_provider(devops, Some("k1")).unwrap();
+    core.db()
+        .set_tool_routes("pi", &["devops".into()], None, "chat")
+        .unwrap();
+
+    let plan = core
+        .build_preset_plan("cost-saver", "pi", true, false, Some("devops"))
+        .unwrap();
+    core.commit_route_plan(
+        &plan,
+        &crate::router::plan::ApplyOptions {
+            force_overwrite_manual: true,
+            dry_run_days: 7,
+        },
+    )
+    .unwrap();
+
+    let explained = core.explain_route("pi", "glm-5.3", None).unwrap();
+    assert_eq!(
+        explained.mode,
+        crate::router::execution::ExecMode::MatrixAuthoritative
+    );
+    let resolved = explained.resolved.as_ref().expect("resolved route");
+    assert_eq!(
+        resolved.normalized.inferred_tier,
+        Some(crate::model_alias::Tier::Balanced)
+    );
+    assert_eq!(resolved.matched_layer.label(), "tier");
+    let expected_upstream_model = explained
+        .entries
+        .first()
+        .and_then(|e| e.model_override.clone())
+        .expect("balanced upstream model from cost-saver template");
+
+    let svc = ProxyService::new(core.clone());
+    let pi_token = svc
+        .token_manager
+        .get_or_create(crate::models::ToolKind::Pi)
+        .unwrap();
+    let url = spawn_service(svc).await;
+
+    up.respond_with(
+        200,
+        r#"{"id":"pi-1","choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#,
+    );
+
+    let (status, _) = http_post_json(
+        &url,
+        "/v1/chat/completions",
+        r#"{"model":"glm-5.3","messages":[{"role":"user","content":"hi"}]}"#,
+        &format!("Bearer {pi_token}"),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    let upstream_req = up.last_request().await;
+    let forwarded: serde_json::Value = serde_json::from_str(&upstream_req.body).unwrap();
+    assert_eq!(forwarded["model"], expected_upstream_model);
+
+    let logs = core.db().recent_request_logs(1).unwrap();
+    assert_eq!(logs[0].route_match_status.as_deref(), Some("matched"));
+    assert_eq!(logs[0].matched_tier.as_deref(), Some("balanced"));
+    assert_eq!(logs[0].match_layer.as_deref(), Some("tier"));
+}
