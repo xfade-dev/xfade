@@ -2,6 +2,13 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## v0.18.3 — 2026-12-03
+
+### Vendor-Gated Prompt Caching & GLM Tier Inference
+- **fix(core,proxy)**: Gate Anthropic `cache_control` injection (`needs_cache_injection`) by resolved upstream model vendor (`model_vendor`) instead of protocol/endpoint alone, and add `strip_cache_control` (covering top-level, `tools`, `system`, `messages`, `content` blocks, and nested `tool_result.content`) so non-Anthropic models routed through `Messages`-protocol aggregators (e.g. Gemini on LiteLLM) never fail with 400 explicit-caching errors while retaining `strip_null_extras`.
+- **fix(core,model-alias)**: Move and unify `model_vendor` in `model_alias.rs` with slash-first then Bedrock/region prefix stripping (`bedrock/`, `anthropic.`, `us.anthropic.`, `eu.anthropic.`, `global.anthropic.`) so Bedrock-prefixed Anthropic models continue receiving prompt caching.
+- **feat(core,routing)**: Add `infer_glm_tier` (`glm-5.3` / `glm-4.6` / `glm-4-plus` → `Balanced`, `glm-*-flash` / `glm-*-air` → `Fast`, `glm-*-flash-lite` → `Aux`, `glm-*-max` / `glm-*-ultra` → `Flagship`) to the default and `agy` branches of `infer_tier_for_tool` so `pi` and generic tools hit `MatrixAuthoritative` tier routing for GLM models without affecting `claude` or `codex`.
+
 ## v0.18.2 — 2026-12-02
 
 ### Tier-First Model Map Template Blueprints
