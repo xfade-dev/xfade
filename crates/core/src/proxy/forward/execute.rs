@@ -582,7 +582,8 @@ pub(super) async fn failover_loop(ctx: ForwardCtx<'_>) -> Response {
         };
 
         // When target endpoint is Anthropic (/v1/messages) or target protocol is Anthropic,
-        // run cache_injector::inject_cache_control on the payload before sending if it's JSON.
+        // sanitize null tool_use/tool_result extra fields, then gate prompt caching by
+        // resolved upstream model vendor (inject only for Anthropic; strip otherwise).
         let is_anthropic_target = upstream_endpoint == "messages"
             || upstream_endpoint == "/v1/messages"
             || provider.protocol == ProviderProtocol::Messages;
@@ -598,8 +599,20 @@ pub(super) async fn failover_loop(ctx: ForwardCtx<'_>) -> Response {
                         "[xfade-proxy] sanitized {stripped} null extra field(s) for tool_use"
                     );
                 }
-                let report = crate::proxy::cache_injector::inject_cache_control(&mut json_val, 4);
-                if report.injected_breakpoints > 0 || stripped > 0 {
+                let effective_model = entry
+                    .model_override
+                    .as_deref()
+                    .or(model.as_deref())
+                    .or_else(|| json_val.get("model").and_then(|v| v.as_str()));
+                let vendor = effective_model.and_then(crate::model_alias::model_vendor);
+                let cache_changed = if crate::proxy::cache_injector::needs_cache_injection(vendor) {
+                    let report =
+                        crate::proxy::cache_injector::inject_cache_control(&mut json_val, 4);
+                    report.injected_breakpoints > 0
+                } else {
+                    crate::proxy::cache_injector::strip_cache_control(&mut json_val) > 0
+                };
+                if cache_changed || stripped > 0 {
                     if let Ok(bytes) = serde_json::to_vec(&json_val) {
                         injected_body_vec = Some(bytes);
                     }

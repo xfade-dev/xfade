@@ -12,9 +12,84 @@ pub struct CacheInjectionReport {
     pub locations: Vec<&'static str>,
 }
 
+/// Returns `true` only when the resolved upstream model vendor is Anthropic.
+///
+/// Unknown (`None`) and non-Anthropic vendors return `false`: better to forfeit
+/// prompt-cache optimization than trigger a 400 on gateways that reject explicit
+/// `cache_control` breakpoints.
+pub fn needs_cache_injection(vendor: Option<&str>) -> bool {
+    vendor == Some("anthropic")
+}
+
 /// Checks whether a JSON value has a non-null `cache_control` field.
 fn has_cache_control(val: &Value) -> bool {
     val.get("cache_control").is_some_and(|cc| !cc.is_null())
+}
+
+fn remove_cache_control(val: &mut Value) -> usize {
+    match val.as_object_mut() {
+        Some(obj) => usize::from(obj.remove("cache_control").is_some()),
+        None => 0,
+    }
+}
+
+fn strip_content_cache_control(content: &mut Value) -> usize {
+    let mut removed = 0;
+    match content {
+        Value::Array(blocks) => {
+            for block in blocks {
+                removed += remove_cache_control(block);
+                if let Some(nested) = block.get_mut("content") {
+                    if nested.is_array() || nested.is_object() {
+                        removed += strip_content_cache_control(nested);
+                    }
+                }
+            }
+        }
+        Value::Object(_) => {
+            removed += remove_cache_control(content);
+        }
+        _ => {}
+    }
+    removed
+}
+
+/// Removes all `cache_control` fields (including `null` values) from top-level
+/// body, `tools[*]`, `system` (object or array), `messages[*]` and their `content`
+/// blocks (including nested `tool_result.content`), returning the count removed.
+pub fn strip_cache_control(body: &mut Value) -> usize {
+    let mut removed = remove_cache_control(body);
+
+    if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
+        for tool in tools {
+            removed += remove_cache_control(tool);
+        }
+    }
+
+    if let Some(system) = body.get_mut("system") {
+        match system {
+            Value::Array(blocks) => {
+                for block in blocks {
+                    removed += remove_cache_control(block);
+                }
+            }
+            Value::Object(_) => {
+                removed += remove_cache_control(system);
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+        for msg in messages {
+            removed += remove_cache_control(msg);
+            if let Some(content) = msg.get_mut("content") {
+                removed += strip_content_cache_control(content);
+            }
+        }
+    }
+
+    removed
 }
 
 /// Counts existing `cache_control` breakpoints in `tools`, `system`, and `messages`.
@@ -530,5 +605,85 @@ mod tests {
         assert_eq!(report.existing_breakpoints, 0);
         assert_eq!(report.injected_breakpoints, 0);
         assert!(report.locations.is_empty());
+    }
+
+    #[test]
+    fn test_needs_cache_injection_truth_table() {
+        assert!(needs_cache_injection(Some("anthropic")));
+        assert!(!needs_cache_injection(Some("gemini")));
+        assert!(!needs_cache_injection(Some("openai")));
+        assert!(!needs_cache_injection(Some("glm")));
+        assert!(!needs_cache_injection(Some("deepseek")));
+        assert!(!needs_cache_injection(None));
+    }
+
+    #[test]
+    fn test_strip_cache_control_removes_all_locations_and_preserves_other_fields() {
+        // Case 1: system as array, tools, message top-level, content array, nested tool_result
+        let mut body = json!({
+            "model": "gemini-4-hydrogen",
+            "cache_control": {"type": "ephemeral"},
+            "tools": [
+                {"name": "bash", "description": "run", "cache_control": {"type": "ephemeral"}},
+                {"name": "read", "description": "read"}
+            ],
+            "system": [
+                {"type": "text", "text": "sys1", "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "sys2", "cache_control": null}
+            ],
+            "messages": [
+                {
+                    "role": "user",
+                    "cache_control": {"type": "ephemeral"},
+                    "content": [
+                        {"type": "text", "text": "hello", "cache_control": {"type": "ephemeral"}},
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "t1",
+                            "content": [
+                                {"type": "text", "text": "nested", "cache_control": {"type": "ephemeral"}}
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "role": "assistant",
+                    "content": {"type": "text", "text": "obj", "cache_control": {"type": "ephemeral"}}
+                }
+            ]
+        });
+
+        let removed = strip_cache_control(&mut body);
+        assert_eq!(removed, 8);
+        assert!(body.get("cache_control").is_none());
+        assert_eq!(body["model"], "gemini-4-hydrogen");
+        assert!(body["tools"][0].get("cache_control").is_none());
+        assert_eq!(body["tools"][0]["name"], "bash");
+        assert!(body["system"][0].get("cache_control").is_none());
+        assert!(body["system"][1].get("cache_control").is_none());
+        assert_eq!(body["system"][0]["text"], "sys1");
+        assert!(body["messages"][0].get("cache_control").is_none());
+        assert!(body["messages"][0]["content"][0]
+            .get("cache_control")
+            .is_none());
+        assert!(body["messages"][0]["content"][1]["content"][0]
+            .get("cache_control")
+            .is_none());
+        assert!(body["messages"][1]["content"]
+            .get("cache_control")
+            .is_none());
+        assert_eq!(body["messages"][1]["content"]["text"], "obj");
+
+        // Idempotent second call
+        assert_eq!(strip_cache_control(&mut body), 0);
+
+        // Case 2: system as object
+        let mut obj_sys = json!({
+            "system": {"type": "text", "text": "sys", "cache_control": {"type": "ephemeral"}},
+            "messages": [{"role": "user", "content": "plain"}]
+        });
+        assert_eq!(strip_cache_control(&mut obj_sys), 1);
+        assert!(obj_sys["system"].get("cache_control").is_none());
+        assert_eq!(obj_sys["system"]["text"], "sys");
     }
 }

@@ -131,39 +131,7 @@ fn is_better_candidate(
     new_cand.len() < cur_cand.len()
 }
 
-fn model_vendor(model: &str) -> Option<&'static str> {
-    let bare = model
-        .trim()
-        .rsplit('/')
-        .next()
-        .unwrap_or(model)
-        .to_ascii_lowercase();
-    if bare.starts_with("claude") {
-        Some("anthropic")
-    } else if bare.starts_with("gpt")
-        || bare.starts_with("o1")
-        || bare.starts_with("o3")
-        || bare.starts_with("o4")
-        || bare.starts_with("chatgpt")
-        || bare.starts_with("codex")
-    {
-        Some("openai")
-    } else if bare.starts_with("gemini") {
-        Some("gemini")
-    } else if bare.starts_with("deepseek") {
-        Some("deepseek")
-    } else if bare.starts_with("glm") {
-        Some("glm")
-    } else if bare.starts_with("kimi") {
-        Some("kimi")
-    } else if bare.starts_with("qwen") {
-        Some("qwen")
-    } else if bare.starts_with("minimax") {
-        Some("minimax")
-    } else {
-        None
-    }
-}
+use crate::model_alias::model_vendor;
 
 pub(super) fn template_primary_vendor(template_id: &str) -> Option<&'static str> {
     match template_id {

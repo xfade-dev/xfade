@@ -126,22 +126,58 @@ fn dots_between_digits_to_hyphens(s: &str) -> String {
     out
 }
 
-fn strip_vendor_prefixes_for_tier(s: &str) -> &str {
-    let mut cur = s;
-    for prefix in [
-        "us.anthropic.",
-        "eu.anthropic.",
-        "global.anthropic.",
-        "anthropic.",
-    ] {
-        if let Some(rest) = cur.strip_prefix(prefix) {
-            cur = rest;
-        }
-    }
+pub(crate) fn strip_vendor_prefixes_for_tier(s: &str) -> &str {
+    let mut cur = s.trim();
     if let Some((_, tail)) = cur.rsplit_once('/') {
         cur = tail;
     }
+    if let Some(rest) = cur.strip_prefix("anthropic.") {
+        cur = rest;
+    } else if let Some((region, rest)) = cur.split_once(".anthropic.") {
+        if !region.is_empty()
+            && region
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            cur = rest;
+        }
+    }
     cur
+}
+
+/// Infer the canonical upstream model vendor from a raw or prefixed model identifier.
+///
+/// Strips slash namespaces (e.g. `anthropic/`, `bedrock/`, `google/`) and Bedrock
+/// vendor/region prefixes (e.g. `anthropic.`, `us.anthropic.`, `eu.anthropic.`,
+/// `global.anthropic.`) before classifying.
+pub fn model_vendor(model: &str) -> Option<&'static str> {
+    let lower = model.trim().to_ascii_lowercase();
+    let bare = strip_vendor_prefixes_for_tier(&lower);
+    if bare.starts_with("claude") {
+        Some("anthropic")
+    } else if bare.starts_with("gpt")
+        || bare.starts_with("o1")
+        || bare.starts_with("o3")
+        || bare.starts_with("o4")
+        || bare.starts_with("chatgpt")
+        || bare.starts_with("codex")
+    {
+        Some("openai")
+    } else if bare.starts_with("gemini") {
+        Some("gemini")
+    } else if bare.starts_with("deepseek") {
+        Some("deepseek")
+    } else if bare.starts_with("glm") {
+        Some("glm")
+    } else if bare.starts_with("kimi") {
+        Some("kimi")
+    } else if bare.starts_with("qwen") {
+        Some("qwen")
+    } else if bare.starts_with("minimax") {
+        Some("minimax")
+    } else {
+        None
+    }
 }
 
 fn infer_claude_tier(s: &str) -> Option<Tier> {
@@ -239,6 +275,23 @@ fn infer_gemini_tier(s: &str) -> Option<Tier> {
     }
 }
 
+fn infer_glm_tier(s: &str) -> Option<Tier> {
+    if !s.contains("glm") {
+        return None;
+    }
+    if s.contains("flash-lite") {
+        Some(Tier::Aux)
+    } else if s.contains("flash") || s.contains("-air") {
+        Some(Tier::Fast)
+    } else if s.contains("max") || s.contains("ultra") {
+        Some(Tier::Flagship)
+    } else if s.contains("plus") || s.contains("glm-5") || s.contains("glm-4") {
+        Some(Tier::Balanced)
+    } else {
+        None
+    }
+}
+
 fn infer_tier_for_tool(tool: &str, canonical: &str) -> Option<Tier> {
     let bare = strip_vendor_prefixes_for_tier(canonical);
     if let Some(t) = Tier::parse(bare) {
@@ -252,12 +305,14 @@ fn infer_tier_for_tool(tool: &str, canonical: &str) -> Option<Tier> {
             .or_else(|| infer_claude_tier(bare))
             .or_else(|| infer_openai_tier(bare))
             .or_else(|| infer_deepseek_tier(bare))
-            .or_else(|| infer_qwen_tier(bare)),
+            .or_else(|| infer_qwen_tier(bare))
+            .or_else(|| infer_glm_tier(bare)),
         _ => infer_claude_tier(bare)
             .or_else(|| infer_openai_tier(bare))
             .or_else(|| infer_qwen_tier(bare))
             .or_else(|| infer_deepseek_tier(bare))
-            .or_else(|| infer_gemini_tier(bare)),
+            .or_else(|| infer_gemini_tier(bare))
+            .or_else(|| infer_glm_tier(bare)),
     }
 }
 
@@ -566,5 +621,132 @@ mod tests {
 
         // 4. Non-Claude model does not hit Claude family fallback
         assert!(resolve_client_mappings(&db, "gpt-6.2").is_none());
+    }
+
+    #[test]
+    fn model_vendor_normalizes_slash_and_bedrock_prefixes() {
+        assert_eq!(model_vendor("claude-sonnet-5-5"), Some("anthropic"));
+        assert_eq!(
+            model_vendor("anthropic.claude-3-5-sonnet"),
+            Some("anthropic")
+        );
+        assert_eq!(
+            model_vendor("us.anthropic.claude-sonnet-4"),
+            Some("anthropic")
+        );
+        assert_eq!(
+            model_vendor("eu.anthropic.claude-3-7-sonnet-20250219-v1:0"),
+            Some("anthropic")
+        );
+        assert_eq!(
+            model_vendor("global.anthropic.claude-opus-4-1"),
+            Some("anthropic")
+        );
+        assert_eq!(
+            model_vendor("bedrock/us.anthropic.claude-sonnet-4-5-v1:0"),
+            Some("anthropic")
+        );
+        assert_eq!(
+            model_vendor("anthropic/claude-sonnet-4-6"),
+            Some("anthropic")
+        );
+        assert_eq!(
+            model_vendor("  US.Anthropic.Claude-Haiku-4-5 "),
+            Some("anthropic")
+        );
+
+        assert_eq!(model_vendor("gemini-4-hydrogen"), Some("gemini"));
+        assert_eq!(model_vendor("google/gemini-2.5-pro"), Some("gemini"));
+        assert_eq!(model_vendor("glm-5.3"), Some("glm"));
+        assert_eq!(model_vendor("z-ai/glm-5.3"), Some("glm"));
+        assert_eq!(model_vendor("deepseek-v4-pro"), Some("deepseek"));
+        assert_eq!(model_vendor("gpt-5"), Some("openai"));
+        assert_eq!(model_vendor("kimi-k2"), Some("kimi"));
+        assert_eq!(model_vendor("qwen3-coder"), Some("qwen"));
+        assert_eq!(model_vendor("minimax-m2"), Some("minimax"));
+
+        assert_eq!(model_vendor("mystery-custom-model"), None);
+        assert_eq!(model_vendor(""), None);
+    }
+
+    #[test]
+    fn infer_glm_tier_works_for_default_and_agy_without_polluting_claude_or_codex() {
+        let balanced = normalize_model("pi", "glm-5.3");
+        assert_eq!(balanced.canonical, "glm-5-3");
+        assert_eq!(balanced.inferred_tier, Some(Tier::Balanced));
+
+        assert_eq!(
+            normalize_model("pi", "glm-5.3-flash").inferred_tier,
+            Some(Tier::Fast)
+        );
+        assert_eq!(
+            normalize_model("pi", "glm-4.5-air").inferred_tier,
+            Some(Tier::Fast)
+        );
+        assert_eq!(
+            normalize_model("pi", "glm-4.5-flash").inferred_tier,
+            Some(Tier::Fast)
+        );
+        assert_eq!(
+            normalize_model("pi", "glm-4.5-flash-lite").inferred_tier,
+            Some(Tier::Aux)
+        );
+        assert_eq!(
+            normalize_model("pi", "glm-4.6").inferred_tier,
+            Some(Tier::Balanced)
+        );
+        assert_eq!(
+            normalize_model("pi", "glm-4.5").inferred_tier,
+            Some(Tier::Balanced)
+        );
+        assert_eq!(
+            normalize_model("pi", "glm-4-plus").inferred_tier,
+            Some(Tier::Balanced)
+        );
+        assert_eq!(
+            normalize_model("pi", "z-ai/glm-5.3").inferred_tier,
+            Some(Tier::Balanced)
+        );
+        assert_eq!(
+            normalize_model("pi", "glm-5-max").inferred_tier,
+            Some(Tier::Flagship)
+        );
+        assert_eq!(
+            normalize_model("pi", "glm-4-ultra").inferred_tier,
+            Some(Tier::Flagship)
+        );
+        assert_eq!(normalize_model("pi", "glm-unknown").inferred_tier, None);
+
+        // Fallback works across other generic tools and agy
+        assert_eq!(
+            normalize_model("opencode", "glm-5.3").inferred_tier,
+            Some(Tier::Balanced)
+        );
+        assert_eq!(
+            normalize_model("agy", "glm-5.3-flash").inferred_tier,
+            Some(Tier::Fast)
+        );
+
+        // Dedicated claude / codex tools must NOT classify GLM models
+        assert_eq!(normalize_model("claude", "glm-5.3").inferred_tier, None);
+        assert_eq!(
+            normalize_model("claude-code", "glm-5.3").inferred_tier,
+            None
+        );
+        assert_eq!(normalize_model("codex", "glm-5.3").inferred_tier, None);
+
+        // Existing non-GLM inferences remain unaffected
+        assert_eq!(
+            normalize_model("pi", "deepseek-v4-pro").inferred_tier,
+            Some(Tier::Flagship)
+        );
+        assert_eq!(
+            normalize_model("pi", "qwen3.8-max").inferred_tier,
+            Some(Tier::Flagship)
+        );
+        assert_eq!(
+            normalize_model("agy", "gemini-4-hydrogen").inferred_tier,
+            Some(Tier::Balanced)
+        );
     }
 }
