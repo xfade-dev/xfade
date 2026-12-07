@@ -65,7 +65,7 @@ cargo build --release -p xfade   # output in target/release/xfade
 Every release includes a keyless Sigstore signature and GitHub build provenance. Verify before running:
 
 ```bash
-scripts/verify-release.sh v0.12.0
+scripts/verify-release.sh v0.18.0
 ```
 
 > [!TIP]
@@ -124,15 +124,19 @@ xfade doctor --security --fix
 - **Rate Limit Resilience**: Automatically respects upstream `Retry-After` headers (up to 2s) for instant intra-upstream retry before escalating.
 - **Post-Commit Safety**: Once the first semantic chunk is emitted to the client, xfade **never replays** upstream data (preventing duplicated billing and duplicate tool executions). Interrupted streams cleanly emit a protocol-native `xfade_stream_interrupted` event.
 
-### 2. Explicit Client-to-Upstream Model Mapping (F5)
-Map general client model names to provider-specific model identifiers:
+### 2. Tier Routing v2 & Explicit Model Mapping (F5)
+Route models using a per-tool **Tier × Provider** matrix (`flagship`, `balanced`, `fast`, `aux`), catalog-aware presets, and explicit per-model overrides, with unified `ExecutionPlan` ordering and cross-request `ContextHold` session stickiness:
 
 ```bash
-# Map client alias 'sonnet' to OpenRouter's full catalog name for the openrouter route
-xfade model-map set openrouter sonnet anthropic/claude-3.7-sonnet
+# Refresh upstream model catalogs & apply a preset to a tool
+xfade catalog refresh
+xfade route apply claude-code-standard --tool claude
 
-# List active model mappings
-xfade model-map ls
+# Inspect matrix, explain resolution, enable v2 execution, or roll back
+xfade route list --tool claude
+xfade route explain claude-sonnet-5-5 --tool claude
+xfade proxy routing-v2 on
+xfade route undo --tool claude
 ```
 
 ### 3. Three-Tier Dynamic Model Pricing (F8 & F8-Ext)
@@ -181,14 +185,17 @@ xfade doctor --security [--fix]           # audit token isolation and file permi
 xfade audit [export]                      # view structured query audit trajectories
 xfade status                              # print proxy daemon, routes, circuits, and trust state
 
-# Model Mapping & Pricing
-xfade model-map [set|ls|rm|clear]         # configure client-to-upstream model mappings
+# Tier Routing v2, Model Mapping & Pricing
+xfade catalog refresh                     # probe upstream /v1/models into local catalog
+xfade route [list|explain|apply|suggest|remove|undo|exec-diff]
+xfade model-map [set|ls|rm|clear]         # legacy / explicit per-model mappings
 xfade pricing [list|sync|set|rm|reset]    # manage three-tier cost estimation catalog
 
 # Proxy & Daemon Control
 xfade serve [--port 24860] [--host 127.0.0.1]
 xfade proxy use <p1> <p2> [--model M]     # setup failover cascade
 xfade proxy smart on|off                  # Smart Fader intent routing
+xfade proxy routing-v2 on|off|status      # toggle unified ExecutionPlan hot path
 xfade stats [--by provider|model|session] # token and USD cost statistics
 xfade serve install|uninstall             # launchd / systemd background service
 xfade serve restart                        # restart the daemon (pick up a new build)
