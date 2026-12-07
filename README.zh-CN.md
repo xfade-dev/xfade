@@ -66,7 +66,7 @@ cargo build --release -p xfade   # 产物 target/release/xfade
 每个 Release 均包含 Sigstore 无长期私钥签名与 GitHub 构建来源证明（Build Provenance）。可在运行前独立校验：
 
 ```bash
-scripts/verify-release.sh v0.12.0
+scripts/verify-release.sh v0.18.0
 ```
 
 > [!TIP]
@@ -125,15 +125,19 @@ xfade doctor --security --fix
 - **429 智能退避**：自动解析上游返回的 `Retry-After` 头（≤2s 时原地单次重试），避免盲目换路打垮备用节点。
 - **首字节后坚决不重放**：一旦向客户端发出首个有效语义事件，**绝不重放请求**（防止重复扣费与重复执行工具），流中断直接合成标准 `xfade_stream_interrupted` 事件并优雅关闭流。
 
-### 2. 显式模型映射 (F5)
-支持客户端逻辑模型名到各上游真实模型 ID 的精准改写：
+### 2. Tier Routing v2 与显式模型映射 (F5)
+基于 per-tool **Tier × Provider** 矩阵（`flagship` / `balanced` / `fast` / `aux`）、目录感知预设与显式模型覆盖进行路由，热路径与 `explain` 共享统一的 `ExecutionPlan` 与跨请求 `ContextHold` 会话粘性：
 
 ```bash
-# 将客户端别名 sonnet 映射为 openrouter 节点的真实全称
-xfade model-map set openrouter sonnet anthropic/claude-3.7-sonnet
+# 刷新上游模型目录并应用预设模板
+xfade catalog refresh
+xfade route apply claude-code-standard --tool claude
 
-# 查看生效的模型映射表
-xfade model-map ls
+# 查看路由矩阵、解释解析链路、开启 v2 执行引擎或一键回滚
+xfade route list --tool claude
+xfade route explain claude-sonnet-5-5 --tool claude
+xfade proxy routing-v2 on
+xfade route undo --tool claude
 ```
 
 ### 3. 三层动态模型定价与成本核算 (F8 & F8-Ext)
@@ -182,14 +186,17 @@ xfade doctor --security [--fix]           # 检查 Token 隔离与文件权限�
 xfade audit [export]                      # 查看与导出结构化请求审计轨迹
 xfade status                              # 查看网关常驻状态、当前路由、熔断器与信任灯
 
-# 模型映射与动态定价
-xfade model-map [set|ls|rm|clear]         # 配置客户端模型到上游真实模型的映射关系
+# Tier Routing v2、模型映射与动态定价
+xfade catalog refresh                     # 探测上游 /v1/models 并缓存到本地目录
+xfade route [list|explain|apply|suggest|remove|undo|exec-diff]
+xfade model-map [set|ls|rm|clear]         # 兼容显式模型映射表
 xfade pricing [list|sync|set|rm|reset]    # 查询与管理三层动态定价库
 
 # 代理与系统服务
 xfade serve [--port 24860] [--host 127.0.0.1]
 xfade proxy use <p1> <p2> [--model M]     # 设置多上游故障转移级联链
 xfade proxy smart on|off                  # Smart Fader 任务意图自适应路由
+xfade proxy routing-v2 on|off|status      # 开关统一 ExecutionPlan 热路径
 xfade stats [--by provider|model|session] # 查看 Token 统计与美元支出
 xfade serve install|uninstall             # 安装/卸载 launchd 或 systemd 开机守护进程
 xfade serve restart                        # 重启守护进程（升级后让新二进制生效）
