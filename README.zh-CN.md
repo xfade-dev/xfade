@@ -66,7 +66,7 @@ cargo build --release -p xfade   # 产物 target/release/xfade
 每个 Release 均包含 Sigstore 无长期私钥签名与 GitHub 构建来源证明（Build Provenance）。可在运行前独立校验：
 
 ```bash
-scripts/verify-release.sh v0.18.0
+scripts/verify-release.sh v0.18.3
 ```
 
 > [!TIP]
