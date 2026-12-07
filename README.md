@@ -65,7 +65,7 @@ cargo build --release -p xfade   # output in target/release/xfade
 Every release includes a keyless Sigstore signature and GitHub build provenance. Verify before running:
 
 ```bash
-scripts/verify-release.sh v0.18.0
+scripts/verify-release.sh v0.18.3
 ```
 
 > [!TIP]
