@@ -1,4 +1,4 @@
-use crate::error::Result;
+use crate::error::{CoreError, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::str::FromStr;
@@ -102,20 +102,29 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Load config from `<dir>/config.json`; a missing or invalid file yields defaults.
-    pub fn load(dir: &Path) -> Config {
+    /// Load config from `<dir>/config.json`, returning `Ok(Config::default())`
+    /// only when the file does not exist and propagating IO/JSON errors.
+    pub fn try_load(dir: &Path) -> Result<Config> {
         let path = dir.join("config.json");
-        std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        match std::fs::read_to_string(&path) {
+            Ok(s) => serde_json::from_str(&s).map_err(|e| CoreError::ConfigParse {
+                path: path.display().to_string(),
+                msg: e.to_string(),
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(e) => Err(CoreError::Io(e)),
+        }
     }
 
-    /// Persist config to `<dir>/config.json` (pretty-printed).
+    /// Load config from `<dir>/config.json`; a missing or invalid file yields defaults.
+    pub fn load(dir: &Path) -> Config {
+        Self::try_load(dir).unwrap_or_default()
+    }
+
+    /// Persist config to `<dir>/config.json` atomically with private permissions.
     pub fn save(&self, dir: &Path) -> Result<()> {
-        std::fs::create_dir_all(dir)?;
         let s = serde_json::to_string_pretty(self)?;
-        std::fs::write(dir.join("config.json"), s)?;
+        crate::fsutil::write_private(&dir.join("config.json"), s.as_bytes())?;
         Ok(())
     }
 }
@@ -164,6 +173,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("config.json"), r#"{"secrets":"file"}"#).unwrap();
         assert!(!Config::load(dir.path()).require_client_token);
+    }
+
+    #[test]
+    fn try_load_errors_on_corrupt_json_instead_of_silently_defaulting() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), "{not-json").unwrap();
+        assert!(Config::try_load(dir.path()).is_err());
     }
 
     #[test]

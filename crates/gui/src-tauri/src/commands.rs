@@ -588,16 +588,20 @@ pub async fn set_models_merge(state: State<'_, AppState>, enabled: bool) -> CmdR
 
 #[tauri::command]
 pub async fn list_model_map_templates() -> CmdResult<Vec<ModelMapTemplateDto>> {
-    Ok(xfade_core::model_map_templates::all_templates()
-        .into_iter()
-        .map(|t| ModelMapTemplateDto {
-            id: t.id,
-            name: t.name,
-            description: t.description,
-            client_tool: t.client_tool,
-            rule_count: t.rules.len(),
-        })
-        .collect())
+    tauri::async_runtime::spawn_blocking(|| {
+        xfade_core::model_map_templates::all_templates()
+            .into_iter()
+            .map(|t| ModelMapTemplateDto {
+                id: t.id,
+                name: t.name,
+                description: t.description,
+                client_tool: t.client_tool,
+                rule_count: t.rules.len(),
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(err)
 }
 
 #[tauri::command]
@@ -627,14 +631,14 @@ pub async fn preview_model_map_template(
     provider_id: String,
     probe: Option<bool>,
 ) -> CmdResult<TemplatePreviewDto> {
-    let tpl = xfade_core::model_map_templates::find_template(&template_id)
-        .ok_or_else(|| format!("unknown template: {template_id}"))?;
     let provider_id = provider_id.trim().to_string();
     let should_probe = probe.unwrap_or(true) && provider_id != "*";
 
     let core = state.core.clone();
     let pid_lookup = provider_id.clone();
-    let (target_provider, probe_params) = tauri::async_runtime::spawn_blocking(move || {
+    let (tpl, target_provider, probe_params) = tauri::async_runtime::spawn_blocking(move || {
+        let tpl = xfade_core::model_map_templates::find_template(&template_id)
+            .ok_or_else(|| format!("unknown template: {template_id}"))?;
         let target = if pid_lookup == "*" {
             None
         } else {
@@ -647,7 +651,7 @@ pub async fn preview_model_map_template(
             (true, Some(p)) => Some(core.resolve_probe_params(p).map_err(|e| e.to_string())),
             _ => None,
         };
-        Ok::<_, String>((target, params))
+        Ok::<_, String>((tpl, target, params))
     })
     .await
     .map_err(err)??;

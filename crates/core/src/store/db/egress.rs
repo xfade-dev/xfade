@@ -66,11 +66,13 @@ impl Database {
             return Ok(true);
         }
         let norm = normalize_domain(domain);
-        if norm.is_empty()
-            || norm == "127.0.0.1"
-            || norm == "localhost"
-            || norm == "::1"
-            || norm.starts_with("127.")
+        if norm.is_empty() {
+            return Ok(false);
+        }
+        if norm == "localhost"
+            || norm
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
         {
             return Ok(true);
         }

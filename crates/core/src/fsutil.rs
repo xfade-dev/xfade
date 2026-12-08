@@ -2,18 +2,29 @@
 
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Atomically write `contents` to `path` with owner-only permissions (0600 on
-/// Unix). The temp file is *created* with the restrictive mode, so the secret
-/// is never visible with wider permissions, then renamed over the target.
-/// Parent directories are created as needed.
+/// Unix). The temp file is *created* with a unique name and restrictive mode,
+/// so concurrent writers do not collide and the secret is never visible with
+/// wider permissions, then renamed over the target. Parent directories are
+/// created as needed.
 pub fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("tmp-xfade");
-    // A stale temp file from a crashed run may have looser permissions.
-    let _ = std::fs::remove_file(&tmp);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("xfade");
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        ".{file_name}.{}.{seq}.tmp-xfade",
+        std::process::id()
+    ));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]

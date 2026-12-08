@@ -174,47 +174,7 @@ pub fn presets_for(tool: ToolKind) -> Vec<Preset> {
         ToolKind::Pi | ToolKind::OhMyPi | ToolKind::Aider | ToolKind::Cline => {
             v.extend(openai_presets());
         }
-        ToolKind::Hermes => {
-            v.extend([
-                p(
-                    "openrouter",
-                    "OpenRouter",
-                    Some("https://openrouter.ai/api/v1"),
-                    serde_json::json!({"model": "anthropic/claude-sonnet-4"}),
-                ),
-                p(
-                    "kimi",
-                    "Kimi (Moonshot)",
-                    Some("https://api.moonshot.cn/v1"),
-                    serde_json::json!({"model": "kimi-k2.5"}),
-                ),
-                p(
-                    "deepseek",
-                    "DeepSeek",
-                    Some("https://api.deepseek.com"),
-                    serde_json::json!({"model": "deepseek-chat"}),
-                ),
-                p(
-                    "glm-direct",
-                    "GLM (Zhipu direct)",
-                    Some("https://open.bigmodel.cn/api/paas/v4"),
-                    serde_json::json!({"model": "glm-5.3"}),
-                ),
-                p(
-                    "qwen",
-                    "Qwen (DashScope)",
-                    Some("https://dashscope.aliyuncs.com/compatible-mode/v1"),
-                    serde_json::json!({"model": "qwen3.8-max"}),
-                ),
-                p(
-                    "minimax",
-                    "MiniMax",
-                    Some("https://api.minimax.chat/v1"),
-                    serde_json::json!({"model": "MiniMax-M3.1-Flash"}),
-                ),
-            ]);
-        }
-        ToolKind::OpenClaw => {
+        ToolKind::Hermes | ToolKind::OpenClaw => {
             v.extend([
                 p(
                     "openrouter",

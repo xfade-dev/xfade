@@ -57,6 +57,25 @@ const SSE_HEAD_CAP: usize = 8 * 1024;
 /// can take several seconds to answer; 5s silently dropped whole routes.
 const MODELS_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// Encode a JSON failover trajectory into an ASCII-safe HTTP header value.
+/// Non-ASCII characters are `\uXXXX`-escaped (valid JSON + valid HTTP header)
+/// so localized upstream error strings never panic `HeaderValue::from_str`.
+pub(super) fn failover_header_value(path_json: &str) -> Option<axum::http::HeaderValue> {
+    let mut ascii = String::with_capacity(path_json.len());
+    for ch in path_json.chars() {
+        if ch.is_ascii() && !ch.is_ascii_control() {
+            ascii.push(ch);
+        } else {
+            let mut buf = [0u16; 2];
+            for unit in ch.encode_utf16(&mut buf) {
+                use std::fmt::Write as _;
+                let _ = write!(ascii, "\\u{:04x}", unit);
+            }
+        }
+    }
+    axum::http::HeaderValue::from_str(&ascii).ok()
+}
+
 mod convert_glue;
 mod execute;
 mod log;
@@ -258,10 +277,8 @@ async fn aggregate_models(
         let Some(base_url) = provider.base_url.clone() else {
             continue;
         };
-        if let Ok(allowed) = svc.core.is_domain_allowed(&base_url) {
-            if !allowed {
-                continue;
-            }
+        if !matches!(svc.core.is_domain_allowed(&base_url), Ok(true)) {
+            continue;
         }
         let auth_key = if provider.is_official() {
             None
@@ -413,9 +430,9 @@ pub async fn handle_get(
     headers: HeaderMap,
 ) -> Response {
     let client_tool = identity.map(|axum::extract::Extension(ClientIdentity(t))| t);
-    // Read per request so `xfade proxy models-merge on/off` reaches a running
-    // daemon immediately. Off keeps the exact pre-feature first-success path.
-    if svc.core.db().models_merge_enabled().unwrap_or(false) {
+    // Read from cached RoutingState so `xfade proxy models-merge on/off` takes
+    // effect without an extra SQLite lock on every `/v1/models` poll.
+    if svc.routing_state().models_merge {
         return aggregate_models(&svc, &headers, client_tool).await;
     }
     forward_with_failover(

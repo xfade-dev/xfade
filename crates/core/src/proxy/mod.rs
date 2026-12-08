@@ -170,12 +170,15 @@ impl ProxyService {
             self.core.db().routing_gen(),
         );
         if !bypass {
-            let guard = self.routing_cache.read().unwrap();
+            let guard = self.routing_cache.read().unwrap_or_else(|e| e.into_inner());
             if guard.generation == cur_key {
                 return Arc::clone(&guard);
             }
         }
-        let mut guard = self.routing_cache.write().unwrap();
+        let mut guard = self
+            .routing_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         let recheck_key = (
             self.core.db().data_version().unwrap_or(0),
             self.core.db().routing_gen(),
@@ -201,15 +204,13 @@ impl ProxyService {
     /// Provider health for within-bucket ordering. Served from a 30s TTL
     /// snapshot so per-request cost is a map lookup, not a GROUP BY.
     fn health_signal(&self, id: &str) -> Option<crate::router::HealthSignal> {
-        {
-            let snap = self.health_cache.lock().unwrap();
-            if snap.is_fresh() {
-                return snap.get(id);
-            }
+        let mut snap = self.health_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if snap.is_fresh() {
+            return snap.get(id);
         }
-        // Expired (or first call): refresh from request_logs. Best-effort —
-        // on stats failure keep the stale snapshot rather than failing the
-        // request path.
+        // Expired (or first call): refresh once under the lock to prevent a
+        // stampede of concurrent GROUP BY queries. Best-effort — on stats
+        // failure keep the stale snapshot rather than failing the request path.
         let since = OffsetDateTime::now_utc()
             .checked_sub(time::Duration::seconds(HEALTH_WINDOW_SECS))
             .and_then(|t| {
@@ -222,7 +223,6 @@ impl ProxyService {
                 .db()
                 .stats_since(&since, crate::store::db::StatsGroupBy::Provider, None)
         {
-            let mut snap = self.health_cache.lock().unwrap();
             snap.signals = rows
                 .into_iter()
                 .filter(|r| r.requests > 0)
@@ -238,7 +238,7 @@ impl ProxyService {
                 .collect();
             snap.refreshed_at = Some(std::time::Instant::now());
         }
-        self.health_cache.lock().unwrap().get(id)
+        snap.get(id)
     }
 
     pub fn with_host_port(mut self, host: impl Into<String>, port: u16) -> Self {

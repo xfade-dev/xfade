@@ -288,6 +288,7 @@ impl Database {
             params![trimmed],
         )?;
         tx.commit()?;
+        self.bump_routing_gen();
         Ok(count)
     }
 

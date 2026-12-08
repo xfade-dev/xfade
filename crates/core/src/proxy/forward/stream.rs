@@ -289,14 +289,13 @@ where
 
     let mut resp_builder = Response::builder().status(status);
     if let Some(hv) = resp_builder.headers_mut() {
-        hv.insert(
-            axum::http::header::CONTENT_TYPE,
-            axum::http::HeaderValue::from_str(&content_type).unwrap(),
-        );
-        if let Some(path_json) = failover_path {
+        let ct_val = axum::http::HeaderValue::from_str(&content_type)
+            .unwrap_or_else(|_| axum::http::HeaderValue::from_static("text/event-stream"));
+        hv.insert(axum::http::header::CONTENT_TYPE, ct_val);
+        if let Some(header_val) = failover_path.and_then(super::failover_header_value) {
             hv.insert(
                 axum::http::header::HeaderName::from_static("x-xfade-failover-path"),
-                axum::http::HeaderValue::from_str(path_json).unwrap(),
+                header_val,
             );
         }
     }

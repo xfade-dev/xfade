@@ -34,6 +34,7 @@ export interface CircuitDto {
   provider_id: string;
   fails: number;
   cooldown_remaining_secs: number | null;
+  state?: "Closed" | "Open" | "HalfOpen";
 }
 
 export interface ProxyStatus {
@@ -331,6 +332,8 @@ export interface StatsRow {
   requests: number;
   prompt_tokens: number;
   completion_tokens: number;
+  cached_prompt_tokens?: number;
+  cache_write_tokens?: number;
   cost_usd_micros?: number;
   errors: number;
   avg_duration_ms: number;
@@ -345,9 +348,15 @@ export interface RequestLog {
   status: number;
   prompt_tokens: number;
   completion_tokens: number;
+  cached_prompt_tokens?: number;
+  cache_write_tokens?: number;
   duration_ms: number;
   error: string | null;
+  session_id?: string | null;
   cost_usd_micros?: number;
+  route_match_status?: string;
+  matched_tier?: string;
+  match_layer?: string;
 }
 
 export interface AddProviderInput {
@@ -370,7 +379,7 @@ export interface UpdateProviderInput {
   extra?: unknown;
 }
 
-export type StatsGroupBy = "Provider" | "Model";
+export type StatsGroupBy = "Provider" | "Model" | "Session";
 
 export interface ConfigDto {
   secrets: string;

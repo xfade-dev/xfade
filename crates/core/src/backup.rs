@@ -4,14 +4,21 @@ use std::path::{Path, PathBuf};
 
 const KEEP: usize = 10;
 
+fn split_backup_name(p: &Path) -> Option<(&str, u128)> {
+    if !p.is_file() {
+        return None;
+    }
+    let name = p.file_name()?.to_str()?;
+    let (prefix, suffix) = name.rsplit_once('.')?;
+    if prefix.is_empty() || suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let ts: u128 = suffix.parse().ok()?;
+    Some((prefix, ts))
+}
+
 fn is_backup_file(p: &Path) -> bool {
-    p.is_file()
-        && p.file_name()
-            .and_then(|n| n.to_str())
-            .and_then(|n| n.rsplit_once('.'))
-            .is_some_and(|(_, suffix)| {
-                !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit())
-            })
+    split_backup_name(p).is_some()
 }
 
 /// Back up `path` to `backup_dir/<filename>.<nanos>`; returns Ok(None) if the source is absent.
@@ -22,7 +29,7 @@ pub fn backup_file(path: &Path, backup_dir: &Path) -> Result<Option<PathBuf>> {
     fs::create_dir_all(backup_dir)?;
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
+        .unwrap_or_default()
         .as_nanos();
     let name = path.file_name().ok_or_else(|| CoreError::ConfigParse {
         path: path.display().to_string(),
@@ -37,16 +44,24 @@ pub fn backup_file(path: &Path, backup_dir: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(dest))
 }
 
-/// Sort by filename (timestamp suffix) and delete the oldest until `keep` remain.
+/// Group backup files by original filename and delete oldest per file until `keep` remain.
 fn rotate(dir: &Path, keep: usize) -> Result<()> {
-    let mut entries: Vec<PathBuf> = fs::read_dir(dir)?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| is_backup_file(p))
-        .collect();
-    entries.sort();
-    while entries.len() > keep {
-        fs::remove_file(entries.remove(0))?;
+    let mut groups: std::collections::HashMap<String, Vec<(u128, PathBuf)>> =
+        std::collections::HashMap::new();
+    for entry in fs::read_dir(dir)?.flatten() {
+        let p = entry.path();
+        if let Some((prefix, ts)) = split_backup_name(&p) {
+            groups.entry(prefix.to_string()).or_default().push((ts, p));
+        }
+    }
+    for (_, mut list) in groups {
+        list.sort_by_key(|(ts, _)| *ts);
+        if list.len() > keep {
+            let excess = list.len() - keep;
+            for (_, path) in list.into_iter().take(excess) {
+                fs::remove_file(path)?;
+            }
+        }
     }
     Ok(())
 }
@@ -106,5 +121,38 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         assert_eq!(std::fs::read_dir(&bak_dir).unwrap().count(), 10);
+    }
+
+    #[test]
+    fn rotate_keeps_latest_n_per_config_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let bak_dir = dir.path().join("b");
+        let auth = dir.path().join("auth.json");
+        let cfg = dir.path().join("config.toml");
+        for i in 0..12 {
+            std::fs::write(&auth, format!("a{i}")).unwrap();
+            std::fs::write(&cfg, format!("c{i}")).unwrap();
+            backup_file(&auth, &bak_dir).unwrap();
+            backup_file(&cfg, &bak_dir).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let entries: Vec<String> = std::fs::read_dir(&bak_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|n| n.starts_with("auth.json."))
+                .count(),
+            10
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|n| n.starts_with("config.toml."))
+                .count(),
+            10
+        );
     }
 }

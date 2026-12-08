@@ -13,28 +13,41 @@ impl Core {
             None => all,
         };
         let targets = Self::unique_probe_targets(&filtered);
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .map_err(|e| CoreError::Proxy(format!("http client: {e}")))?;
+
         let mut outcomes: std::collections::BTreeMap<String, Vec<std::result::Result<(), String>>> =
             std::collections::BTreeMap::new();
+        let mut probes = Vec::new();
         for p in targets {
-            let entry = outcomes.entry(p.id.clone()).or_default();
+            let pid = p.id.clone();
             match self.resolve_probe_params(p) {
                 Ok((base_url, proto, key)) => {
-                    match probe_models_http(
-                        &base_url,
-                        proto,
-                        key.as_deref(),
-                        std::time::Duration::from_secs(5),
-                    )
-                    .await
-                    {
-                        Ok(models) => {
-                            self.db.upsert_provider_catalog_batch(&p.id, &models)?;
-                            entry.push(Ok(()));
-                        }
-                        Err(e) => entry.push(Err(e.to_string())),
-                    }
+                    let client = client.clone();
+                    probes.push(async move {
+                        let res = probe_models_http_with_client(
+                            &client,
+                            &base_url,
+                            proto,
+                            key.as_deref(),
+                        )
+                        .await;
+                        (pid, res)
+                    });
                 }
-                Err(e) => entry.push(Err(e.to_string())),
+                Err(e) => outcomes.entry(pid).or_default().push(Err(e.to_string())),
+            }
+        }
+        for (pid, res) in futures::future::join_all(probes).await {
+            let entry = outcomes.entry(pid.clone()).or_default();
+            match res {
+                Ok(models) => {
+                    self.db.upsert_provider_catalog_batch(&pid, &models)?;
+                    entry.push(Ok(()));
+                }
+                Err(e) => entry.push(Err(e)),
             }
         }
         let mut per_provider = std::collections::BTreeMap::new();
@@ -115,7 +128,7 @@ impl Core {
             .base_url
             .clone()
             .ok_or(ProbeParamError::OfficialProvider)?;
-        if let Ok(false) = self.is_domain_allowed(&base_url) {
+        if !matches!(self.is_domain_allowed(&base_url), Ok(true)) {
             return Err(ProbeParamError::EgressBlocked);
         }
         // Only fall back to the global key when the provider's own key is
@@ -153,13 +166,21 @@ pub async fn probe_models_http(
     auth_key: Option<&str>,
     timeout: std::time::Duration,
 ) -> std::result::Result<Vec<String>, String> {
-    let base = crate::adapters::with_v1_if_bare_host(base_url);
-    let url = format!("{base}/models");
-
     let client = reqwest::Client::builder()
         .timeout(timeout)
         .build()
         .map_err(|e| format!("http client: {e}"))?;
+    probe_models_http_with_client(&client, base_url, protocol, auth_key).await
+}
+
+async fn probe_models_http_with_client(
+    client: &reqwest::Client,
+    base_url: &str,
+    protocol: ProviderProtocol,
+    auth_key: Option<&str>,
+) -> std::result::Result<Vec<String>, String> {
+    let base = crate::adapters::with_v1_if_bare_host(base_url);
+    let url = format!("{base}/models");
 
     let mut req = client.get(&url);
     if let Some(key) = auth_key {

@@ -1,10 +1,47 @@
 use crate::dto::ProxyStatus;
 use reqwest::Client;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use tauri::AppHandle;
 use tauri_plugin_shell::ShellExt;
 use xfade_core::daemon::{self, DaemonConfig};
 use xfade_core::proxy::status::StatusDto;
+
+static STATUS_CLIENT: OnceLock<Client> = OnceLock::new();
+
+fn status_client() -> Option<&'static Client> {
+    if let Some(c) = STATUS_CLIENT.get() {
+        return Some(c);
+    }
+    let built = Client::builder()
+        .timeout(std::time::Duration::from_millis(500))
+        .build()
+        .ok()?;
+    let _ = STATUS_CLIENT.set(built);
+    STATUS_CLIENT.get()
+}
+
+fn probe_host(host: &str) -> String {
+    let trimmed = host.trim();
+    if trimmed == "0.0.0.0" {
+        return "127.0.0.1".to_string();
+    }
+    if trimmed == "::" {
+        return "[::1]".to_string();
+    }
+    if trimmed.contains(':') && !trimmed.starts_with('[') {
+        return format!("[{trimmed}]");
+    }
+    trimmed.to_string()
+}
+
+fn resolve_data_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("XFADE_DATA_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    let home = std::env::var("HOME").ok()?;
+    Some(daemon::data_dir(Path::new(&home)))
+}
 
 fn stopped() -> ProxyStatus {
     ProxyStatus {
@@ -33,10 +70,18 @@ pub fn unmanaged_status(
     }
 }
 
-/// Read the daemon.json config; returns None if not installed.
+/// Read the daemon.json config (and fall back to the `auth_token` file when
+/// `cfg.auth_token` is absent); returns None if not installed.
 pub fn config() -> Option<DaemonConfig> {
-    let home = std::env::var("HOME").ok()?;
-    daemon::read(&daemon::data_dir(Path::new(&home)))
+    let dd = resolve_data_dir()?;
+    let mut cfg = daemon::read(&dd)?;
+    if cfg.auth_token.as_deref().is_none_or(|t| t.is_empty()) {
+        cfg.auth_token = std::fs::read_to_string(daemon::token_file_path(&dd))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+    Some(cfg)
 }
 
 /// Query /__xfade/status. Returns stopped on connection/auth failure.
@@ -50,13 +95,9 @@ async fn status_with_managed(
     auth_token: Option<&str>,
     managed: bool,
 ) -> ProxyStatus {
-    let url = format!("http://{host}:{port}/__xfade/status");
-    let client = match Client::builder()
-        .timeout(std::time::Duration::from_millis(500))
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return stopped(),
+    let url = format!("http://{}:{port}/__xfade/status", probe_host(host));
+    let Some(client) = status_client() else {
+        return stopped();
     };
     let mut req = client.get(&url);
     if let Some(t) = auth_token {
@@ -81,7 +122,8 @@ async fn status_with_managed(
 /// Query status per the daemon.json config; falls back to probing 127.0.0.1:24860
 /// (reported as `managed: false`) when `daemon.json` is absent.
 pub async fn status_from_config() -> ProxyStatus {
-    match config() {
+    let cfg = tokio::task::spawn_blocking(config).await.ok().flatten();
+    match cfg {
         Some(cfg) => {
             status_with_managed(&cfg.host, cfg.port, cfg.auth_token.as_deref(), true).await
         }
@@ -162,7 +204,7 @@ pub async fn stop() -> Result<(), String> {
 /// Restart the managed daemon with the current `daemon.json` config (or defaults).
 pub async fn restart(app: &AppHandle) -> Result<(), String> {
     let _ = stop().await;
-    let cfg = config();
+    let cfg = tokio::task::spawn_blocking(config).await.ok().flatten();
     let (host, port, auth_token) = cfg
         .map(|c| (c.host, c.port, c.auth_token))
         .unwrap_or_else(|| ("127.0.0.1".into(), 24860, None));

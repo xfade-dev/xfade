@@ -4,13 +4,7 @@ use super::*;
 
 impl Core {
     pub(super) fn canonical_tool_str(tool: &str) -> &str {
-        match tool.trim() {
-            "claude-code" => "claude",
-            "open-code" => "opencode",
-            "oh-my-pi" => "omp",
-            "open-claw" => "openclaw",
-            other => other,
-        }
+        ToolKind::canonical_str(tool)
     }
 
     pub(super) fn tool_provider_order(&self, tool: &str) -> Result<Vec<String>> {

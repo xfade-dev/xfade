@@ -1,5 +1,28 @@
 use super::*;
 
+fn table_columns(conn: &Connection, table: &str) -> Result<std::collections::HashSet<String>> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    let mut cols = std::collections::HashSet::new();
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        cols.insert(name);
+    }
+    Ok(cols)
+}
+
+fn ensure_column(
+    conn: &Connection,
+    cols: &std::collections::HashSet<String>,
+    col: &str,
+    alter_sql: &str,
+) -> Result<()> {
+    if !cols.contains(col) {
+        conn.execute(alter_sql, [])?;
+    }
+    Ok(())
+}
+
 impl Database {
     pub(super) fn migrate(&self) -> Result<()> {
         let conn = self.conn();
@@ -132,156 +155,111 @@ impl Database {
         )?;
         // Idempotent column migration for pre-v0.3 databases where proxy_state
         // existed without model_override / target_protocol.
-        let existing_cols: std::collections::HashSet<String> = {
-            let mut stmt = conn.prepare("PRAGMA table_info(proxy_state)")?;
-            let mut rows = stmt.query([])?;
-            let mut cols = std::collections::HashSet::new();
-            while let Some(row) = rows.next()? {
-                let name: String = row.get(1)?;
-                cols.insert(name);
-            }
-            cols
-        };
-        if !existing_cols.contains("model_override") {
-            conn.execute("ALTER TABLE proxy_state ADD COLUMN model_override TEXT", [])?;
-        }
-        if !existing_cols.contains("target_protocol") {
-            conn.execute(
+        let existing_cols = table_columns(&conn, "proxy_state")?;
+        for (col, sql) in [
+            (
+                "model_override",
+                "ALTER TABLE proxy_state ADD COLUMN model_override TEXT",
+            ),
+            (
+                "target_protocol",
                 "ALTER TABLE proxy_state ADD COLUMN target_protocol TEXT NOT NULL DEFAULT 'chat'",
-                [],
-            )?;
-        }
-        if !existing_cols.contains("smart_enabled") {
-            conn.execute(
+            ),
+            (
+                "smart_enabled",
                 "ALTER TABLE proxy_state ADD COLUMN smart_enabled INTEGER NOT NULL DEFAULT 0",
-                [],
-            )?;
-        }
-        if !existing_cols.contains("route_models") {
-            conn.execute("ALTER TABLE proxy_state ADD COLUMN route_models TEXT", [])?;
-        }
-        if !existing_cols.contains("failover_4xx") {
-            conn.execute(
+            ),
+            (
+                "route_models",
+                "ALTER TABLE proxy_state ADD COLUMN route_models TEXT",
+            ),
+            (
+                "failover_4xx",
                 "ALTER TABLE proxy_state ADD COLUMN failover_4xx INTEGER NOT NULL DEFAULT 0",
-                [],
-            )?;
-        }
-        if !existing_cols.contains("models_merge") {
-            conn.execute(
+            ),
+            (
+                "models_merge",
                 "ALTER TABLE proxy_state ADD COLUMN models_merge INTEGER NOT NULL DEFAULT 0",
-                [],
-            )?;
-        }
-        if !existing_cols.contains("model_routes") {
-            conn.execute("ALTER TABLE proxy_state ADD COLUMN model_routes TEXT", [])?;
-        }
-        if !existing_cols.contains("handover_auto_inject") {
-            conn.execute(
+            ),
+            (
+                "model_routes",
+                "ALTER TABLE proxy_state ADD COLUMN model_routes TEXT",
+            ),
+            (
+                "handover_auto_inject",
                 "ALTER TABLE proxy_state ADD COLUMN handover_auto_inject INTEGER NOT NULL DEFAULT 0",
-                [],
-            )?;
-        }
-        if !existing_cols.contains("routing_v2_exec") {
-            conn.execute(
+            ),
+            (
+                "routing_v2_exec",
                 "ALTER TABLE proxy_state ADD COLUMN routing_v2_exec INTEGER NOT NULL DEFAULT 1",
-                [],
-            )?;
+            ),
+        ] {
+            ensure_column(&conn, &existing_cols, col, sql)?;
         }
+
         // Same pattern for request_logs: pre-tool-column databases get a
         // default of '' (those rows only show up in unfiltered stats views).
-        let mut stmt = conn.prepare("PRAGMA table_info(request_logs)")?;
-        let mut rows = stmt.query([])?;
-        let mut log_cols = std::collections::HashSet::new();
-        while let Some(row) = rows.next()? {
-            let name: String = row.get(1)?;
-            log_cols.insert(name);
-        }
-        drop(rows);
-        drop(stmt);
-        if !log_cols.contains("tool") {
-            conn.execute(
+        let log_cols = table_columns(&conn, "request_logs")?;
+        for (col, sql) in [
+            (
+                "tool",
                 "ALTER TABLE request_logs ADD COLUMN tool TEXT NOT NULL DEFAULT ''",
-                [],
-            )?;
-        }
-        if !log_cols.contains("session_id") {
-            conn.execute("ALTER TABLE request_logs ADD COLUMN session_id TEXT", [])?;
-        }
-        if !log_cols.contains("cost_usd_micros") {
-            conn.execute(
+            ),
+            (
+                "session_id",
+                "ALTER TABLE request_logs ADD COLUMN session_id TEXT",
+            ),
+            (
+                "cost_usd_micros",
                 "ALTER TABLE request_logs ADD COLUMN cost_usd_micros INTEGER NOT NULL DEFAULT 0",
-                [],
-            )?;
-        }
-        if !log_cols.contains("cached_prompt_tokens") {
-            conn.execute(
+            ),
+            (
+                "cached_prompt_tokens",
                 "ALTER TABLE request_logs ADD COLUMN cached_prompt_tokens INTEGER NOT NULL DEFAULT 0",
-                [],
-            )?;
-        }
-        if !log_cols.contains("cache_write_tokens") {
-            conn.execute(
+            ),
+            (
+                "cache_write_tokens",
                 "ALTER TABLE request_logs ADD COLUMN cache_write_tokens INTEGER NOT NULL DEFAULT 0",
-                [],
-            )?;
-        }
-        if !log_cols.contains("route_match_status") {
-            conn.execute(
+            ),
+            (
+                "route_match_status",
                 "ALTER TABLE request_logs ADD COLUMN route_match_status TEXT DEFAULT 'matched'",
-                [],
-            )?;
+            ),
+            (
+                "matched_tier",
+                "ALTER TABLE request_logs ADD COLUMN matched_tier TEXT",
+            ),
+            (
+                "match_layer",
+                "ALTER TABLE request_logs ADD COLUMN match_layer TEXT",
+            ),
+        ] {
+            ensure_column(&conn, &log_cols, col, sql)?;
         }
-        if !log_cols.contains("matched_tier") {
-            conn.execute("ALTER TABLE request_logs ADD COLUMN matched_tier TEXT", [])?;
-        }
-        if !log_cols.contains("match_layer") {
-            conn.execute("ALTER TABLE request_logs ADD COLUMN match_layer TEXT", [])?;
-        }
-        let session_cols: std::collections::HashSet<String> = {
-            let mut stmt = conn.prepare("PRAGMA table_info(sessions)")?;
-            let mut rows = stmt.query([])?;
-            let mut cols = std::collections::HashSet::new();
-            while let Some(row) = rows.next()? {
-                let name: String = row.get(1)?;
-                cols.insert(name);
-            }
-            cols
-        };
-        if !session_cols.contains("cost_usd_micros") {
-            conn.execute(
-                "ALTER TABLE sessions ADD COLUMN cost_usd_micros INTEGER NOT NULL DEFAULT 0",
-                [],
-            )?;
-        }
-        let existing_handover_cols: std::collections::HashSet<String> = {
-            let mut stmt = conn.prepare("PRAGMA table_info(handovers)")?;
-            let mut rows = stmt.query([])?;
-            let mut cols = std::collections::HashSet::new();
-            while let Some(row) = rows.next()? {
-                let name: String = row.get(1)?;
-                cols.insert(name);
-            }
-            cols
-        };
-        if !existing_handover_cols.contains("injected") {
-            conn.execute(
-                "ALTER TABLE handovers ADD COLUMN injected INTEGER NOT NULL DEFAULT 0",
-                [],
-            )?;
-        }
-        if !existing_handover_cols.contains("injected_at") {
-            conn.execute("ALTER TABLE handovers ADD COLUMN injected_at TEXT", [])?;
-        }
-        let provider_cols: std::collections::HashSet<String> = {
-            let mut stmt = conn.prepare("PRAGMA table_info(providers)")?;
-            let mut rows = stmt.query([])?;
-            let mut cols = std::collections::HashSet::new();
-            while let Some(row) = rows.next()? {
-                let name: String = row.get(1)?;
-                cols.insert(name);
-            }
-            cols
-        };
+
+        let session_cols = table_columns(&conn, "sessions")?;
+        ensure_column(
+            &conn,
+            &session_cols,
+            "cost_usd_micros",
+            "ALTER TABLE sessions ADD COLUMN cost_usd_micros INTEGER NOT NULL DEFAULT 0",
+        )?;
+
+        let existing_handover_cols = table_columns(&conn, "handovers")?;
+        ensure_column(
+            &conn,
+            &existing_handover_cols,
+            "injected",
+            "ALTER TABLE handovers ADD COLUMN injected INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(
+            &conn,
+            &existing_handover_cols,
+            "injected_at",
+            "ALTER TABLE handovers ADD COLUMN injected_at TEXT",
+        )?;
+
+        let provider_cols = table_columns(&conn, "providers")?;
         if !provider_cols.contains("protocol") {
             conn.execute(
                 "ALTER TABLE providers ADD COLUMN protocol TEXT NOT NULL DEFAULT 'chat'",

@@ -61,6 +61,19 @@ impl ToolKind {
             ToolKind::Agy => "Antigravity",
         }
     }
+
+    /// Normalize tool aliases (e.g. `claude-code` -> `claude`, `antigravity` -> `agy`)
+    /// while preserving unknown strings such as `"*"`.
+    pub fn canonical_str(raw: &str) -> &str {
+        let trimmed = raw.trim();
+        match trimmed.parse::<Self>() {
+            Ok(kind) => kind.as_str(),
+            Err(_) => match trimmed {
+                "open-claw" => "openclaw",
+                _ => trimmed,
+            },
+        }
+    }
 }
 
 impl fmt::Display for ToolKind {

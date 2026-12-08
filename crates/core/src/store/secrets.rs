@@ -321,11 +321,15 @@ pub struct MockStore {
 /// `XFADE_SECRETS=file`). Secrets are stored as JSON with owner-only permissions.
 pub struct FileStore {
     path: std::path::PathBuf,
+    lock: Mutex<()>,
 }
 
 impl FileStore {
     pub fn new(path: std::path::PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            lock: Mutex::new(()),
+        }
     }
 
     /// A missing (or empty) file is an empty store. An unreadable or corrupt
@@ -367,12 +371,14 @@ impl FileStore {
 
 impl SecretStore for FileStore {
     fn set(&self, key_ref: &str, secret: &str) -> Result<()> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut map = self.read_map()?;
         map.insert(key_ref.to_string(), secret.to_string());
         self.write_map(&map)
     }
 
     fn get(&self, key_ref: &str) -> Result<String> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         self.read_map()?
             .get(key_ref)
             .cloned()
@@ -380,6 +386,7 @@ impl SecretStore for FileStore {
     }
 
     fn delete(&self, key_ref: &str) -> Result<()> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut map = self.read_map()?;
         map.remove(key_ref);
         self.write_map(&map)
@@ -390,7 +397,7 @@ impl SecretStore for MockStore {
     fn set(&self, key_ref: &str, secret: &str) -> Result<()> {
         self.map
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(key_ref.to_string(), secret.to_string());
         Ok(())
     }
@@ -398,14 +405,17 @@ impl SecretStore for MockStore {
     fn get(&self, key_ref: &str) -> Result<String> {
         self.map
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(key_ref)
             .cloned()
             .ok_or_else(|| CoreError::SecretNotFound(key_ref.to_string()))
     }
 
     fn delete(&self, key_ref: &str) -> Result<()> {
-        self.map.lock().unwrap().remove(key_ref);
+        self.map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key_ref);
         Ok(())
     }
 }
@@ -464,11 +474,14 @@ fn decode_master_key(hex_str: &str) -> Result<[u8; 32]> {
 /// (`0600` permissions). Existing per-provider keyring entries are lazily
 /// migrated into `vault.enc` on first read so upgrades never trigger N keychain
 /// prompts for new keys.
+type VaultFileStamp = (Option<std::time::SystemTime>, u64);
+
 pub struct VaultStore {
     vault_path: std::path::PathBuf,
     master_keyring: std::sync::Arc<dyn SecretStore>,
     write_lock: Mutex<()>,
     cached_master_key: RwLock<Option<[u8; 32]>>,
+    cached_map: RwLock<Option<(VaultFileStamp, HashMap<String, String>)>>,
 }
 
 impl VaultStore {
@@ -481,7 +494,37 @@ impl VaultStore {
             master_keyring,
             write_lock: Mutex::new(()),
             cached_master_key: RwLock::new(None),
+            cached_map: RwLock::new(None),
         }
+    }
+
+    fn file_stamp(&self) -> Option<VaultFileStamp> {
+        let meta = std::fs::metadata(&self.vault_path).ok()?;
+        let mtime = meta.modified().ok()?;
+        Some((Some(mtime), meta.len()))
+    }
+
+    fn get_cached_secret(&self, key_ref: &str) -> Result<Option<String>> {
+        let Some(stamp) = self.file_stamp() else {
+            return Ok(None);
+        };
+        if let Some((cached_stamp, map)) = self
+            .cached_map
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            if *cached_stamp == stamp {
+                return Ok(map.get(key_ref).cloned());
+            }
+        }
+        let key = self.get_master_key()?;
+        let map = self.read_vault(&key)?;
+        let found = map.get(key_ref).cloned();
+        if let Some(fresh_stamp) = self.file_stamp() {
+            *self.cached_map.write().unwrap_or_else(|e| e.into_inner()) = Some((fresh_stamp, map));
+        }
+        Ok(found)
     }
 
     fn get_master_key(&self) -> Result<[u8; 32]> {
@@ -603,6 +646,8 @@ impl SecretStore for VaultStore {
         };
         map.insert(key_ref.to_string(), secret.to_string());
         self.write_vault(&key, &map)?;
+        let stamp = self.file_stamp();
+        *self.cached_map.write().unwrap_or_else(|e| e.into_inner()) = stamp.map(|s| (s, map));
         if key_ref != MASTER_KEY_REF {
             let _ = self.master_keyring.delete(key_ref);
         }
@@ -611,10 +656,8 @@ impl SecretStore for VaultStore {
 
     fn get(&self, key_ref: &str) -> Result<String> {
         if self.vault_path.exists() {
-            let key = self.get_master_key()?;
-            let map = self.read_vault(&key)?;
-            if let Some(secret) = map.get(key_ref) {
-                return Ok(secret.clone());
+            if let Some(secret) = self.get_cached_secret(key_ref)? {
+                return Ok(secret);
             }
         }
         if key_ref == MASTER_KEY_REF {
@@ -633,6 +676,9 @@ impl SecretStore for VaultStore {
             let mut map = self.read_vault(&key)?;
             if map.remove(key_ref).is_some() {
                 self.write_vault(&key, &map)?;
+                let stamp = self.file_stamp();
+                *self.cached_map.write().unwrap_or_else(|e| e.into_inner()) =
+                    stamp.map(|s| (s, map));
             }
         }
         if key_ref != MASTER_KEY_REF {

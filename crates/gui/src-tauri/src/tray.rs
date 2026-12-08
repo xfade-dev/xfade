@@ -14,11 +14,13 @@ const POLL_INTERVAL_SECS: u64 = 5;
 
 /// Build the system tray icon and start the status-refresh loop.
 pub fn build(app: &AppHandle) -> tauri::Result<()> {
-    TrayIconBuilder::with_id("main")
+    let mut builder = TrayIconBuilder::with_id("main")
         .tooltip("Xfade")
-        .icon(app.default_window_icon().unwrap().clone())
-        .on_menu_event(on_menu_event)
-        .build(app)?;
+        .on_menu_event(on_menu_event);
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    builder.build(app)?;
 
     // Rebuild the menu immediately, then poll every 5s (refresh run state + autostart).
     let app = app.clone();
@@ -31,11 +33,31 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Query the daemon status and autostart state, then rebuild the tray menu in place.
+type ToolProviderMenuData = (ToolKind, Vec<xfade_core::models::Provider>, Option<String>);
+
+/// Query the daemon status, autostart state, and provider list off the async
+/// executor, then rebuild the tray menu in place.
 async fn refresh_menu(app: &AppHandle) {
     let status = daemon_ctl::status_from_config().await;
-    let autostart = app.autolaunch().is_enabled().unwrap_or(false);
-    let Ok(menu) = build_menu(app, &status, autostart) else {
+    let core = app.state::<AppState>().core.clone();
+    let app_for_auto = app.clone();
+    let Ok((autostart, tool_data)) = tauri::async_runtime::spawn_blocking(move || {
+        let autostart = app_for_auto.autolaunch().is_enabled().unwrap_or(false);
+        let data: Vec<ToolProviderMenuData> = ToolKind::ALL
+            .iter()
+            .map(|&tool| {
+                let providers = core.list(Some(tool)).unwrap_or_default();
+                let current_id = core.current(tool).ok().flatten().map(|p| p.id);
+                (tool, providers, current_id)
+            })
+            .collect();
+        (autostart, data)
+    })
+    .await
+    else {
+        return;
+    };
+    let Ok(menu) = build_menu(app, &status, autostart, &tool_data) else {
         return;
     };
     if let Some(tray) = app.tray_by_id("main") {
@@ -43,7 +65,12 @@ async fn refresh_menu(app: &AppHandle) {
     }
 }
 
-fn build_menu(app: &AppHandle, status: &ProxyStatus, autostart: bool) -> tauri::Result<Menu<Wry>> {
+fn build_menu(
+    app: &AppHandle,
+    status: &ProxyStatus,
+    autostart: bool,
+    tool_data: &[ToolProviderMenuData],
+) -> tauri::Result<Menu<Wry>> {
     let status_text = if status.running {
         let ext = if !status.managed { " (external)" } else { "" };
         match (&status.host, status.port) {
@@ -77,9 +104,11 @@ fn build_menu(app: &AppHandle, status: &ProxyStatus, autostart: bool) -> tauri::
     let sep2 = PredefinedMenuItem::separator(app)?;
     let show = MenuItem::with_id(app, "show", "Show window", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit GUI", true, None::<&str>)?;
-    let provider_submenus: Vec<Submenu<Wry>> = ToolKind::ALL
+    let provider_submenus: Vec<Submenu<Wry>> = tool_data
         .iter()
-        .map(|&t| provider_submenu(app, t.label(), t))
+        .map(|(tool, providers, current_id)| {
+            provider_submenu(app, tool.label(), *tool, providers, current_id.as_deref())
+        })
         .collect::<tauri::Result<_>>()?;
     let provider_refs: Vec<&dyn IsMenuItem<Wry>> = provider_submenus
         .iter()
@@ -94,14 +123,17 @@ fn build_menu(app: &AppHandle, status: &ProxyStatus, autostart: bool) -> tauri::
     Menu::with_items(app, &items)
 }
 
-fn provider_submenu(app: &AppHandle, label: &str, tool: ToolKind) -> tauri::Result<Submenu<Wry>> {
-    let state = app.state::<AppState>();
-    let providers = state.core.list(Some(tool)).unwrap_or_default();
-    let current = state.core.current(tool).unwrap_or(None);
+fn provider_submenu(
+    app: &AppHandle,
+    label: &str,
+    tool: ToolKind,
+    providers: &[xfade_core::models::Provider],
+    current_id: Option<&str>,
+) -> tauri::Result<Submenu<Wry>> {
     let items: Vec<MenuItem<Wry>> = providers
         .iter()
         .map(|p| {
-            let mark = if current.as_ref().is_some_and(|c| c.id == p.id) {
+            let mark = if current_id == Some(p.id.as_str()) {
                 "✓ "
             } else {
                 ""
@@ -113,9 +145,8 @@ fn provider_submenu(app: &AppHandle, label: &str, tool: ToolKind) -> tauri::Resu
                 true,
                 None::<&str>,
             )
-            .unwrap()
         })
-        .collect();
+        .collect::<tauri::Result<_>>()?;
     if items.is_empty() {
         let empty = MenuItem::with_id(
             app,
@@ -144,7 +175,10 @@ fn on_menu_event(app: &AppHandle, e: MenuEvent) {
         "start" => {
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
-                let cfg = daemon_ctl::config();
+                let cfg = tauri::async_runtime::spawn_blocking(daemon_ctl::config)
+                    .await
+                    .ok()
+                    .flatten();
                 let (h, p, t) = cfg.map(|c| (c.host, c.port, c.auth_token)).unwrap_or((
                     "127.0.0.1".into(),
                     24860,

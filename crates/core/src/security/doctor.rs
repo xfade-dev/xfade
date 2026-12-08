@@ -483,17 +483,19 @@ impl<'a> SecurityDoctor<'a> {
 }
 
 /// Helper function to detect raw API keys in text.
-/// Matches `sk-...` patterns or bearer tokens that are not internal xfade tokens.
+/// Matches common API key token patterns (`sk-...`, `gsk_...`, `xai-...`, `AIza...`)
+/// on token boundaries while ignoring internal `xfade-local-` tokens.
 fn contains_raw_key(text: &str) -> bool {
     for line in text.lines() {
-        if let Some(idx) = line.find("sk-") {
-            let tail = &line[idx..];
-            let token_end = tail
-                .find(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
-                .unwrap_or(tail.len());
-            let candidate = &tail[..token_end];
-            // Typical API keys (OpenAI, Anthropic, Moonshot, etc.) are at least 15 chars
-            if candidate.len() >= 15 && !candidate.starts_with("xfade-local-") {
+        for token in line.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_') {
+            if token.is_empty() || token.starts_with("xfade-local-") {
+                continue;
+            }
+            let looks_like_key = (token.starts_with("sk-") && token.len() >= 15)
+                || (token.starts_with("gsk_") && token.len() >= 20)
+                || (token.starts_with("xai-") && token.len() >= 20)
+                || (token.starts_with("AIza") && token.len() >= 30);
+            if looks_like_key {
                 return true;
             }
         }
@@ -502,7 +504,20 @@ fn contains_raw_key(text: &str) -> bool {
 }
 
 fn is_loopback_url(url: &str) -> bool {
-    url.contains("127.0.0.1") || url.contains("localhost") || url.contains("[::1]")
+    let trimmed = url.trim();
+    let parsed =
+        reqwest::Url::parse(trimmed).or_else(|_| reqwest::Url::parse(&format!("http://{trimmed}")));
+    let Ok(parsed) = parsed else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    bare.eq_ignore_ascii_case("localhost")
+        || bare
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Refresh the single master key ACL (if any) and migrate/normalize each
@@ -585,10 +600,24 @@ mod tests {
             r#"{"env":{"ANTHROPIC_AUTH_TOKEN":"sk-ant-api03-abcdefghijklmn"}}"#
         ));
         assert!(contains_raw_key(r#"openai-api-key: sk-1234567890abcdef"#));
+        // Benign substring containing "sk-" must not trigger false positive, nor mask a later real key.
+        assert!(!contains_raw_key(r#"{"name":"disk-management-service"}"#));
+        assert!(contains_raw_key(
+            r#"{"name":"disk-management-service","token":"sk-ant-api03-abcdefghijklmn"}"#
+        ));
         assert!(!contains_raw_key(
             r#"{"env":{"ANTHROPIC_AUTH_TOKEN":"xfade-local-claude-abcdef"}}"#
         ));
         assert!(!contains_raw_key("random string without secret"));
+    }
+
+    #[test]
+    fn test_is_loopback_url_rejects_lookalike_hosts() {
+        assert!(is_loopback_url("http://127.0.0.1:24860"));
+        assert!(is_loopback_url("http://localhost:24860/v1"));
+        assert!(is_loopback_url("http://[::1]:24860"));
+        assert!(!is_loopback_url("https://127.0.0.1.evil.com"));
+        assert!(!is_loopback_url("https://evil.com/?next=localhost"));
     }
 
     #[test]

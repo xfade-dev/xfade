@@ -921,13 +921,7 @@ pub fn commit_route_plan(
     };
     let ts = OffsetDateTime::now_utc().unix_timestamp_nanos();
     let undo_snapshot_id = format!("pre-apply-{ts}");
-    db.save_route_snapshot(
-        &undo_snapshot_id,
-        "undo",
-        &plan.tool,
-        &undo_snapshot_id,
-        &serde_json::to_string(&undo_plan)?,
-    )?;
+    let undo_json = serde_json::to_string(&undo_plan)?;
 
     let source = match &plan.origin {
         PlanOrigin::Preset { .. } => RouteSource::Preset,
@@ -938,6 +932,7 @@ pub fn commit_route_plan(
 
     let mut applied_cells = 0usize;
     let mut skipped_manual_cells = 0usize;
+    let mut tier_ops = Vec::new();
 
     for diff in &preview.cell_diffs {
         match &diff.action {
@@ -947,19 +942,19 @@ pub fn commit_route_plan(
                 after_priority: priority,
                 ..
             } => {
-                db.upsert_tier_route(
-                    &plan.tool,
-                    diff.tier,
-                    &diff.provider_id,
-                    after,
-                    *priority,
-                    None,
-                    source,
-                )?;
+                tier_ops.push(crate::store::db::TxTierOp::Upsert {
+                    tier: diff.tier,
+                    provider_id: &diff.provider_id,
+                    upstream_model: after,
+                    priority: *priority,
+                });
                 applied_cells += 1;
             }
             CellDiffAction::Remove { .. } => {
-                db.delete_tier_route(&plan.tool, diff.tier, &diff.provider_id)?;
+                tier_ops.push(crate::store::db::TxTierOp::Delete {
+                    tier: diff.tier,
+                    provider_id: &diff.provider_id,
+                });
                 applied_cells += 1;
             }
             CellDiffAction::KeptManual { .. } => {
@@ -969,37 +964,40 @@ pub fn commit_route_plan(
         }
     }
 
-    if matches!(plan.origin, PlanOrigin::Undo) {
-        for cur in db.list_model_overrides(Some(&plan.tool))? {
-            db.delete_model_override(&plan.tool, &cur.client_model, &cur.provider_id)?;
-        }
-    }
-
-    for ov in &plan.override_ops {
-        match ov {
+    let override_ops: Vec<crate::store::db::TxOverrideOp<'_>> = plan
+        .override_ops
+        .iter()
+        .map(|ov| match ov {
             OverrideOp::Upsert {
                 client_model,
                 provider_id,
                 upstream_model,
                 priority,
-            } => {
-                db.upsert_model_override(
-                    &plan.tool,
-                    client_model,
-                    provider_id,
-                    upstream_model,
-                    *priority,
-                    source,
-                )?;
-            }
+            } => crate::store::db::TxOverrideOp::Upsert {
+                client_model,
+                provider_id,
+                upstream_model,
+                priority: *priority,
+            },
             OverrideOp::Remove {
                 client_model,
                 provider_id,
-            } => {
-                db.delete_model_override(&plan.tool, client_model, provider_id)?;
-            }
-        }
-    }
+            } => crate::store::db::TxOverrideOp::Delete {
+                client_model,
+                provider_id,
+            },
+        })
+        .collect();
+
+    db.commit_route_plan_tx(
+        &plan.tool,
+        &undo_snapshot_id,
+        &undo_json,
+        source,
+        &tier_ops,
+        matches!(plan.origin, PlanOrigin::Undo),
+        &override_ops,
+    )?;
 
     Ok(CommitReceipt {
         undo_snapshot_id,

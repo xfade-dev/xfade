@@ -146,21 +146,35 @@ impl ToolAdapter for OpenClawAdapter {
                 "models": [{ "id": model, "name": model }],
             });
 
-            let providers = doc
-                .as_object_mut()
-                .unwrap()
+            let path = self.config_path();
+            let root = doc.as_object_mut().ok_or_else(|| CoreError::ConfigParse {
+                path: path.display().to_string(),
+                msg: "openclaw.json root must be a JSON object".into(),
+            })?;
+            let models_obj = root
                 .entry("models".to_string())
                 .or_insert_with(|| json!({}))
                 .as_object_mut()
-                .unwrap()
+                .ok_or_else(|| CoreError::ConfigParse {
+                    path: path.display().to_string(),
+                    msg: "openclaw.json `models` must be a JSON object".into(),
+                })?;
+            let providers = models_obj
                 .entry("providers".to_string())
                 .or_insert_with(|| json!({}))
                 .as_object_mut()
-                .unwrap();
+                .ok_or_else(|| CoreError::ConfigParse {
+                    path: path.display().to_string(),
+                    msg: "openclaw.json `models.providers` must be a JSON object".into(),
+                })?;
             providers.insert(XFADE_PROVIDER_ID.to_string(), provider_meta);
 
             // Set the agent's primary model to the xfade provider.
-            *Self::primary_mut(&mut doc).unwrap() = json!(format!("xfade/{model}"));
+            let primary = Self::primary_mut(&mut doc).ok_or_else(|| CoreError::ConfigParse {
+                path: path.display().to_string(),
+                msg: "openclaw.json `agents.defaults.model` must be a JSON object".into(),
+            })?;
+            *primary = json!(format!("xfade/{model}"));
         }
 
         save_json_pretty(&self.config_path(), &doc)

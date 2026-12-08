@@ -190,6 +190,10 @@ pub fn normalize_domain(input: &str) -> String {
     if s.is_empty() {
         return String::new();
     }
+    let bare = s.trim_matches(|c| c == '[' || c == ']');
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return ip.to_string().to_lowercase();
+    }
     let url_candidate = if !s.starts_with("http://") && !s.starts_with("https://") {
         format!("http://{s}")
     } else {
@@ -354,6 +358,8 @@ mod snapshots;
 mod tier_routes;
 mod tokens;
 mod writer;
+
+pub use snapshots::{TxOverrideOp, TxTierOp};
 
 #[cfg(test)]
 mod tests;

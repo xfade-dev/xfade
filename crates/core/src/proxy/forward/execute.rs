@@ -19,8 +19,9 @@ pub(super) async fn handle_success_non_streaming(
     log_meta: &RouteLogMeta,
 ) -> Response {
     let duration_ms = start.elapsed().as_millis() as i64;
+    let usage = Usage::from_json(&bytes);
 
-    if inbound_proto != outbound_proto {
+    let out_bytes = if inbound_proto != outbound_proto {
         // Step 1: Outbound -> Canonical Chat IR
         let chat_res: crate::error::Result<Bytes> = match outbound_proto {
             ProviderProtocol::Chat => Ok(bytes),
@@ -53,28 +54,9 @@ pub(super) async fn handle_success_non_streaming(
         };
 
         match final_res {
-            Ok(converted_bytes) => {
-                let usage = Usage::from_json(&converted_bytes);
-                log_request(
-                    svc,
-                    session_id,
-                    endpoint,
-                    &model,
-                    route_id,
-                    tool,
-                    status.as_u16() as i64,
-                    usage,
-                    duration_ms,
-                    None,
-                );
-                return Response::builder()
-                    .status(status)
-                    .header(axum::http::header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(converted_bytes))
-                    .unwrap();
-            }
+            Ok(converted_bytes) => converted_bytes,
             Err(e) => {
-                log_request(
+                log_request_full(
                     svc,
                     session_id,
                     endpoint,
@@ -85,6 +67,9 @@ pub(super) async fn handle_success_non_streaming(
                     Usage::default(),
                     duration_ms,
                     Some(format!("convert response: {e}")),
+                    None,
+                    failover_path,
+                    Some(log_meta),
                 );
                 return Response::builder()
                     .status(StatusCode::BAD_GATEWAY)
@@ -92,9 +77,10 @@ pub(super) async fn handle_success_non_streaming(
                     .unwrap();
             }
         }
-    }
+    } else {
+        bytes
+    };
 
-    let usage = Usage::from_json(&bytes);
     log_request_full(
         svc,
         session_id,
@@ -113,13 +99,13 @@ pub(super) async fn handle_success_non_streaming(
     let mut builder = Response::builder()
         .status(status)
         .header(axum::http::header::CONTENT_TYPE, "application/json");
-    if let Some(path_json) = failover_path {
+    if let Some(hv) = failover_path.and_then(super::failover_header_value) {
         builder = builder.header(
             axum::http::header::HeaderName::from_static("x-xfade-failover-path"),
-            axum::http::HeaderValue::from_str(path_json).unwrap(),
+            hv,
         );
     }
-    builder.body(Body::from(bytes)).unwrap()
+    builder.body(Body::from(out_bytes)).unwrap()
 }
 
 /// Whether a 4xx response is a *transient* upstream problem worth failing
@@ -433,6 +419,7 @@ pub(super) struct ForwardCtx<'a> {
     pub(super) model: Option<String>,
     pub(super) headers: &'a HeaderMap,
     pub(super) original_body: &'a [u8],
+    pub(super) is_stream: bool,
     pub(super) req_model: &'a str,
     pub(super) start: Instant,
     pub(super) failover_4xx: bool,
@@ -457,6 +444,7 @@ pub(super) async fn failover_loop(ctx: ForwardCtx<'_>) -> Response {
         model,
         headers,
         original_body,
+        is_stream,
         req_model,
         start,
         failover_4xx,
@@ -520,42 +508,38 @@ pub(super) async fn failover_loop(ctx: ForwardCtx<'_>) -> Response {
             None => continue,
         };
 
-        if let Ok(allowed) = svc.core.is_domain_allowed(&base_url) {
-            if !allowed {
-                let duration_ms = start.elapsed().as_millis() as i64;
-                let target_domain = extract_domain(&base_url);
-                let err_msg = format!("outbound domain '{target_domain}' blocked by egress policy");
-                failover_trajectory.push(serde_json::json!({
-                    "provider": route_id,
-                    "status": 403,
-                    "error": "xfade_egress_blocked"
-                }));
-                log_request_full(
-                    svc,
-                    session_id,
-                    endpoint,
-                    &model,
-                    route_id,
-                    provider.tool.as_str(),
-                    403,
-                    Usage::default(),
-                    duration_ms,
-                    Some(err_msg.clone()),
-                    Some(&target_domain),
-                    None,
-                    Some(log_meta),
-                );
-                probe_guard.disarm();
-                svc.record_failure(&cb_key);
-                last_err = Some((
-                    StatusCode::FORBIDDEN,
-                    format!(
-                        "{{\"error\":\"xfade_egress_blocked\",\"domain\":\"{target_domain}\"}}"
-                    ),
-                    None,
-                ));
-                continue;
-            }
+        if !matches!(svc.core.is_domain_allowed(&base_url), Ok(true)) {
+            let duration_ms = start.elapsed().as_millis() as i64;
+            let target_domain = extract_domain(&base_url);
+            let err_msg = format!("outbound domain '{target_domain}' blocked by egress policy");
+            failover_trajectory.push(serde_json::json!({
+                "provider": route_id,
+                "status": 403,
+                "error": "xfade_egress_blocked"
+            }));
+            log_request_full(
+                svc,
+                session_id,
+                endpoint,
+                &model,
+                route_id,
+                provider.tool.as_str(),
+                403,
+                Usage::default(),
+                duration_ms,
+                Some(err_msg.clone()),
+                Some(&target_domain),
+                None,
+                Some(log_meta),
+            );
+            probe_guard.disarm();
+            svc.record_failure(&cb_key);
+            last_err = Some((
+                StatusCode::FORBIDDEN,
+                format!("{{\"error\":\"xfade_egress_blocked\",\"domain\":\"{target_domain}\"}}"),
+                None,
+            ));
+            continue;
         }
 
         let auth_key = if provider.is_official() {
@@ -627,11 +611,6 @@ pub(super) async fn failover_loop(ctx: ForwardCtx<'_>) -> Response {
         }
         let sending_body: &[u8] = injected_body_vec.as_deref().unwrap_or(sending_body_ref);
 
-        let is_stream = endpoint == "gemini_stream"
-            || serde_json::from_slice::<serde_json::Value>(original_body)
-                .ok()
-                .and_then(|v| v.get("stream").and_then(|s| s.as_bool()))
-                .unwrap_or(false);
         let gemini_ep;
         let forward_endpoint = if upstream_endpoint == "gemini" {
             let target_model = entry
@@ -785,22 +764,27 @@ pub(super) async fn failover_loop(ctx: ForwardCtx<'_>) -> Response {
                 }
 
                 if let Some(new_body) = rectified_bytes {
-                    // Immediately retry on current provider!
-                    match try_forward(
-                        &svc.client,
-                        method,
-                        &base_url,
-                        forward_endpoint,
-                        headers,
-                        &new_body,
-                        auth_key.as_deref(),
+                    // Immediately retry on current provider (bounded by remaining TTFT deadline).
+                    let remaining =
+                        ttft_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    match tokio::time::timeout(
+                        remaining,
+                        try_forward(
+                            &svc.client,
+                            method,
+                            &base_url,
+                            forward_endpoint,
+                            headers,
+                            &new_body,
+                            auth_key.as_deref(),
+                        ),
                     )
                     .await
                     {
-                        Ok(retry_resp) => {
+                        Ok(Ok(retry_resp)) => {
                             resp = retry_resp;
                         }
-                        Err(e) => {
+                        Ok(Err(e)) => {
                             let duration_ms = start.elapsed().as_millis() as i64;
                             failover_trajectory.push(serde_json::json!({
                                 "provider": route_id,
@@ -822,6 +806,34 @@ pub(super) async fn failover_loop(ctx: ForwardCtx<'_>) -> Response {
                             probe_guard.disarm();
                             svc.record_failure(&cb_key);
                             last_err = Some((StatusCode::BAD_GATEWAY, e, None));
+                            continue 'routes;
+                        }
+                        Err(_timeout) => {
+                            let duration_ms = start.elapsed().as_millis() as i64;
+                            failover_trajectory.push(serde_json::json!({
+                                "provider": route_id,
+                                "status": 504,
+                                "error": "ttft_timeout"
+                            }));
+                            log_request(
+                                svc,
+                                session_id,
+                                endpoint,
+                                &model,
+                                route_id,
+                                provider.tool.as_str(),
+                                0,
+                                Usage::default(),
+                                duration_ms,
+                                Some("ttft_timeout".to_string()),
+                            );
+                            probe_guard.disarm();
+                            svc.record_failure(&cb_key);
+                            last_err = Some((
+                                StatusCode::GATEWAY_TIMEOUT,
+                                "ttft_timeout".to_string(),
+                                None,
+                            ));
                             continue 'routes;
                         }
                     }
@@ -1366,6 +1378,10 @@ pub(super) async fn forward_with_failover(
     }
 
     let req_model = model.clone().unwrap_or_default();
+    let is_stream = endpoint == "gemini_stream"
+        || parsed
+            .and_then(|v| v.get("stream").and_then(|s| s.as_bool()))
+            .unwrap_or(false);
 
     // Stage 3: execute failover loop across the planned entries.
     failover_loop(ForwardCtx {
@@ -1379,6 +1395,7 @@ pub(super) async fn forward_with_failover(
         model,
         headers,
         original_body: body,
+        is_stream,
         req_model: &req_model,
         start,
         failover_4xx,

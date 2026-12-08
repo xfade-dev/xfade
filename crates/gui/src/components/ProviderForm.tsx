@@ -221,6 +221,7 @@ export default function ProviderForm({
                 <option value="chat">chat (OpenAI)</option>
                 <option value="messages">messages (Anthropic)</option>
                 <option value="responses">responses (Codex)</option>
+                <option value="gemini">gemini (Google)</option>
               </select>
             </div>
             <div>
