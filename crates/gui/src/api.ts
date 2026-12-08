@@ -165,7 +165,7 @@ export const listModelMapTemplates = () =>
 export const syncModelMapTemplates = (url?: string, dryRun = false) =>
   invoke<TemplateSyncDto>("sync_model_map_templates", {
     url: url ?? null,
-    dry_run: dryRun,
+    dryRun,
   });
 
 export const previewModelMapTemplate = (

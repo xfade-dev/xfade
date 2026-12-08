@@ -655,3 +655,28 @@ fn test_request_chat_to_anthropic_tool_calls_and_results() {
     assert_eq!(tools[0]["name"], "get_weather");
     assert_eq!(tools[0]["input_schema"]["type"], "object");
 }
+
+#[tokio::test]
+async fn stream_anthropic_to_chat_routes_tool_deltas_by_block_index() {
+    let payload = concat!(
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t0\",\"name\":\"a\"}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"b\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"x\\\":1}\"}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    );
+    let stream = futures::stream::iter(vec![Ok::<_, std::io::Error>(Bytes::from(payload))]);
+    let out = String::from_utf8(collect_stream(stream_anthropic_to_chat(stream, "m".into())).await)
+        .unwrap();
+    let tool_delta = out
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter_map(|d| serde_json::from_str::<serde_json::Value>(d).ok())
+        .map(|v| v["choices"][0]["delta"]["tool_calls"][0].clone())
+        .find(|tc| tc["function"]["arguments"] == "{\"x\":1}")
+        .expect("tool argument delta");
+    assert_eq!(tool_delta["index"], 0);
+}

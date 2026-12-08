@@ -688,7 +688,7 @@ fn start_model_probes_for(
         .filter(|p| {
             p.base_url
                 .as_deref()
-                .is_some_and(|url| !matches!(core.is_domain_allowed(url), Ok(false)))
+                .is_some_and(|url| matches!(core.is_domain_allowed(url), Ok(true)))
         })
         .cloned()
         .collect();

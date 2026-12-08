@@ -131,14 +131,20 @@ export default function RoutesEditor() {
   };
 
   const clear = async () => {
-    if (!window.confirm("Clear all routes?")) return;
+    const scopeLabel =
+      selectedTool === "__global__" ? "global routes" : `routes for ${selectedTool}`;
+    if (!window.confirm(`Clear ${scopeLabel}?`)) return;
     try {
-      await clearRoutes();
+      if (selectedTool === "__global__") {
+        await clearRoutes();
+      } else {
+        await setToolRoutesApi(selectedTool, [], null, "chat");
+      }
       setRoutes([]);
       setRouteModels({});
       setModelOverride("");
       setTargetProtocol("chat");
-      setToast({ message: "Routes cleared", kind: "success" });
+      setToast({ message: `Cleared ${scopeLabel}`, kind: "success" });
     } catch (e) {
       setToast({ message: String(e), kind: "error" });
     }
@@ -258,9 +264,16 @@ export default function RoutesEditor() {
                     <input
                       className="w-full border rounded px-2 py-1 text-xs font-mono disabled:bg-gray-50 disabled:text-gray-400"
                       value={routeModels[id] ?? ""}
-                      disabled={!enabled}
+                      disabled={!enabled || selectedTool !== "__global__"}
+                      title={
+                        selectedTool === "__global__"
+                          ? undefined
+                          : "Per-route upstream model is configured under Global (fallback)"
+                      }
                       onChange={(e) => setUpstreamModel(id, e.target.value)}
-                      placeholder="(default)"
+                      placeholder={
+                        selectedTool === "__global__" ? "(default)" : "(global only)"
+                      }
                     />
                   </td>
                   <td className="py-1.5 text-right space-x-1 whitespace-nowrap">

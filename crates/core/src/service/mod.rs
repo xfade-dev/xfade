@@ -442,7 +442,7 @@ impl Core {
         model: Option<&str>,
         api: Option<&str>,
     ) -> Result<Config> {
-        let mut cfg = self.config();
+        let mut cfg = Config::try_load(&self.data_dir)?;
         if let Some(s) = secrets {
             cfg.secrets = s.parse().map_err(|e: String| CoreError::ConfigParse {
                 path: "secrets".into(),
@@ -477,7 +477,7 @@ impl Core {
     /// Enable or disable the macOS "allow all applications" ACL for newly written
     /// Keychain entries.
     pub fn set_keychain_allow_all(&self, allow_all: bool) -> Result<Config> {
-        let mut cfg = self.config();
+        let mut cfg = Config::try_load(&self.data_dir)?;
         cfg.keychain_allow_all = allow_all;
         cfg.save(&self.data_dir)?;
         self.secrets.set_allow_all_acl(allow_all);
@@ -487,7 +487,7 @@ impl Core {
     /// Require (or stop requiring) a valid client token on proxy requests.
     /// Takes effect the next time the proxy/daemon starts.
     pub fn set_require_client_token(&self, required: bool) -> Result<Config> {
-        let mut cfg = self.config();
+        let mut cfg = Config::try_load(&self.data_dir)?;
         cfg.require_client_token = required;
         cfg.save(&self.data_dir)?;
         Ok(cfg)
@@ -502,7 +502,7 @@ impl Core {
                 msg: "must be >= 1 second (or 'default' / empty to reset)".into(),
             });
         }
-        let mut cfg = self.config();
+        let mut cfg = Config::try_load(&self.data_dir)?;
         cfg.ttft_timeout_secs = secs;
         cfg.save(&self.data_dir)?;
         Ok(cfg)
@@ -517,7 +517,7 @@ impl Core {
                 msg: "must be >= 1 second (or 'default' / empty to reset)".into(),
             });
         }
-        let mut cfg = self.config();
+        let mut cfg = Config::try_load(&self.data_dir)?;
         cfg.idle_timeout_secs = secs;
         cfg.save(&self.data_dir)?;
         Ok(cfg)
@@ -727,19 +727,16 @@ impl Core {
         if self.db.get(tool, "imported")?.is_some() {
             return Ok(());
         }
-        if let Some((p, key)) = self.adapter(tool).read_current()? {
-            if let Some(k) = key.as_deref() {
-                self.secrets.set(&p.key_ref, k)?;
-            }
-            self.db.upsert(&p)?;
-        }
+        let _ = self.import(tool)?;
         Ok(())
     }
 
     /// Manual import: overwrite-update the `imported` snapshot.
     pub fn import(&self, tool: ToolKind) -> Result<Option<Provider>> {
         match self.adapter(tool).read_current()? {
-            Some((p, key)) => {
+            Some((mut p, key)) => {
+                p.id = "imported".to_string();
+                p.key_ref = format!("xfade/{}/imported", tool.as_str());
                 if let Some(k) = key.as_deref() {
                     self.secrets.set(&p.key_ref, k)?;
                 }

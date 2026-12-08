@@ -4,6 +4,7 @@ vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn((cmd: string, _args?: unknown) => Promise.resolve(cmd)),
 }));
 
+import { invoke } from "@tauri-apps/api/core";
 import {
   listProviders,
   addProvider,
@@ -91,6 +92,13 @@ describe("api", () => {
     expect(await setModelsMerge(true)).toBe("set_models_merge");
     expect(await listModelMapTemplates()).toBe("list_model_map_templates");
     expect(await syncModelMapTemplates()).toBe("sync_model_map_templates");
+    expect(await syncModelMapTemplates("https://example.com/t.json", true)).toBe(
+      "sync_model_map_templates"
+    );
+    expect(invoke).toHaveBeenLastCalledWith("sync_model_map_templates", {
+      url: "https://example.com/t.json",
+      dryRun: true,
+    });
     expect(await previewModelMapTemplate("claude-code-standard", "ds", true)).toBe(
       "preview_model_map_template"
     );

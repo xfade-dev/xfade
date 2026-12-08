@@ -1219,6 +1219,8 @@ struct AnthropicToChatStreamState {
     resp_id: String,
     model: String,
     tool_indices: std::collections::HashMap<String, usize>,
+    /// Anthropic content-block index → Chat tool-call index.
+    block_tool_indices: std::collections::HashMap<u64, usize>,
     next_tool_index: usize,
     finished: bool,
 }
@@ -1327,6 +1329,9 @@ fn process_anthropic_sse_event(
                     let idx = st.next_tool_index;
                     st.next_tool_index += 1;
                     st.tool_indices.insert(id.clone(), idx);
+                    if let Some(block_idx) = data.get("index").and_then(|v| v.as_u64()) {
+                        st.block_tool_indices.insert(block_idx, idx);
+                    }
                     pending.push_back(Ok(sse_chat_delta(
                         &st.resp_id,
                         &st.model,
@@ -1357,7 +1362,11 @@ fn process_anthropic_sse_event(
                     }
                 } else if d_type == "input_json_delta" {
                     if let Some(p) = delta.get("partial_json").and_then(|s| s.as_str()) {
-                        let idx = st.next_tool_index.saturating_sub(1);
+                        let idx = data
+                            .get("index")
+                            .and_then(|v| v.as_u64())
+                            .and_then(|b| st.block_tool_indices.get(&b).copied())
+                            .unwrap_or_else(|| st.next_tool_index.saturating_sub(1));
                         pending.push_back(Ok(sse_chat_delta(
                             &st.resp_id,
                             &st.model,

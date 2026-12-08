@@ -62,10 +62,8 @@ fn sync_token_file(data_dir: &Path, cfg: &DaemonConfig) -> Result<Option<PathBuf
 
 pub fn write(data_dir: &Path, cfg: &DaemonConfig) -> Result<()> {
     // daemon.json can hold the proxy auth token: owner-only.
-    crate::fsutil::write_private(
-        &daemon_json_path(data_dir),
-        serde_json::to_string(cfg).unwrap().as_bytes(),
-    )?;
+    let json = serde_json::to_string(cfg)?;
+    crate::fsutil::write_private(&daemon_json_path(data_dir), json.as_bytes())?;
     Ok(())
 }
 
@@ -91,13 +89,51 @@ pub fn data_dir(home: &Path) -> PathBuf {
     home.join(".config/xfade")
 }
 
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn systemd_quote_arg(s: &str) -> String {
+    let needs_quote = s.is_empty()
+        || s.chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '$' | '%'));
+    if !needs_quote {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '$' => out.push_str("$$"),
+            '%' => out.push_str("%%"),
+            '\n' | '\r' => out.push(' '),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// Write the macOS launchd plist (ProgramArguments points at exe) + daemon.json.
 /// Returns the written plist path for use by load/unload.
 pub fn write_plist(exe: &str, cfg: &DaemonConfig, home: &Path) -> Result<PathBuf> {
     let dd = data_dir(home);
     std::fs::create_dir_all(launch_agents_dir(home))?;
     std::fs::create_dir_all(&dd)?;
-    let log = dd.join("serve.log").display().to_string();
+    let log = xml_escape(&dd.join("serve.log").display().to_string());
     let mut plist = format!(
         "<plist version=\"1.0\"><dict>\
          <key>Label</key><string>{LABEL}</string>\
@@ -105,13 +141,14 @@ pub fn write_plist(exe: &str, cfg: &DaemonConfig, home: &Path) -> Result<PathBuf
          <string>{exe}</string><string>serve</string>\
          <string>--host</string><string>{h}</string>\
          <string>--port</string><string>{p}</string>",
-        h = cfg.host,
+        exe = xml_escape(exe),
+        h = xml_escape(&cfg.host),
         p = cfg.port
     );
     if let Some(tf) = sync_token_file(&dd, cfg)? {
         plist.push_str(&format!(
             "<string>--auth-token-file</string><string>{}</string>",
-            tf.display()
+            xml_escape(&tf.display().to_string())
         ));
     }
     plist.push_str(&format!(
@@ -139,10 +176,24 @@ pub fn write_systemd_unit(exe: &str, cfg: &DaemonConfig) -> Result<PathBuf> {
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("/tmp"));
     std::fs::create_dir_all(&unit_dir)?;
-    let mut exec = format!("{} serve --host {} --port {}", exe, cfg.host, cfg.port);
+    let mut exec = format!(
+        "{} serve --host {} --port {}",
+        systemd_quote_arg(exe),
+        systemd_quote_arg(&cfg.host),
+        cfg.port
+    );
     if let Some(tf) = sync_token_file(&dd, cfg)? {
-        exec.push_str(&format!(" --auth-token-file {}", tf.display()));
+        exec.push_str(&format!(
+            " --auth-token-file {}",
+            systemd_quote_arg(&tf.display().to_string())
+        ));
     }
+    let log = dd
+        .join("serve.log")
+        .display()
+        .to_string()
+        .replace(['\n', '\r'], " ")
+        .replace('%', "%%");
     let unit = format!(
         "[Unit]\n\
          Description=Xfade AI Provider Proxy\n\
@@ -154,8 +205,7 @@ pub fn write_systemd_unit(exe: &str, cfg: &DaemonConfig) -> Result<PathBuf> {
          StandardOutput=append:{log}\n\
          StandardError=append:{log}\n\n\
          [Install]\n\
-         WantedBy=default.target\n",
-        log = dd.join("serve.log").display()
+         WantedBy=default.target\n"
     );
     let up = systemd_unit_path();
     crate::fsutil::write_private(&up, unit.as_bytes())?;

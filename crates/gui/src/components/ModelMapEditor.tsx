@@ -29,7 +29,19 @@ import {
 } from "../api";
 import Toast from "./Toast";
 
-const TOOLS = ["claude", "codex", "opencode", "omp", "aider", "cline", "agy", "*"];
+const TOOLS = [
+  "claude",
+  "codex",
+  "opencode",
+  "pi",
+  "omp",
+  "aider",
+  "cline",
+  "hermes",
+  "openclaw",
+  "agy",
+  "*",
+];
 const TIERS: ModelTier[] = ["flagship", "balanced", "fast", "aux"];
 
 function tierDisplayLabel(tool: string, tier: ModelTier): string {
@@ -202,6 +214,28 @@ export default function ModelMapEditor() {
       const prev = await previewRoutePlan(plan, forceManual);
       setActivePlan(plan);
       setPlanPreview(prev);
+    } catch (e) {
+      setToast({ message: String(e), kind: "error" });
+    }
+  };
+
+  const updatePresetPreview = async (
+    nextPresetId: string,
+    nextProvider: string,
+    nextReplace: boolean,
+    nextReplaceAll: boolean,
+    nextForceManual: boolean
+  ) => {
+    try {
+      const plan = await buildPresetPlan(
+        nextPresetId,
+        tool,
+        nextProvider,
+        nextReplace,
+        nextReplaceAll
+      );
+      setActivePlan(plan);
+      setPlanPreview(await previewRoutePlan(plan, nextForceManual));
     } catch (e) {
       setToast({ message: String(e), kind: "error" });
     }
@@ -501,8 +535,13 @@ export default function ModelMapEditor() {
                   type="checkbox"
                   checked={modelsMerge}
                   onChange={async (e) => {
-                    await setModelsMerge(e.target.checked);
-                    setModelsMergeState(e.target.checked);
+                    const next = e.target.checked;
+                    try {
+                      await setModelsMerge(next);
+                      setModelsMergeState(next);
+                    } catch (err) {
+                      setToast({ message: String(err), kind: "error" });
+                    }
                   }}
                 />
                 <span>models-merge (aggregated /v1/models)</span>
@@ -540,25 +579,29 @@ export default function ModelMapEditor() {
                       <button
                         className="text-red-600 hover:underline"
                         onClick={async () => {
-                          await commitRoutePlan(
-                            {
-                              plan_version: 1,
-                              tool: ov.tool,
-                              scope: { kind: "partial_upsert" },
-                              origin: { kind: "manual" },
-                              cell_ops: [],
-                              override_ops: [
-                                {
-                                  op: "remove",
-                                  client_model: ov.client_model,
-                                  provider_id: ov.provider_id,
-                                },
-                              ],
-                              rationale: [],
-                            },
-                            true
-                          );
-                          load();
+                          try {
+                            await commitRoutePlan(
+                              {
+                                plan_version: 1,
+                                tool: ov.tool,
+                                scope: { kind: "partial_upsert" },
+                                origin: { kind: "manual" },
+                                cell_ops: [],
+                                override_ops: [
+                                  {
+                                    op: "remove",
+                                    client_model: ov.client_model,
+                                    provider_id: ov.provider_id,
+                                  },
+                                ],
+                                rationale: [],
+                              },
+                              true
+                            );
+                            load();
+                          } catch (err) {
+                            setToast({ message: String(err), kind: "error" });
+                          }
                         }}
                       >
                         Remove
@@ -586,8 +629,12 @@ export default function ModelMapEditor() {
                       <button
                         className="text-red-600 hover:underline"
                         onClick={async () => {
-                          await removeModelMapping(m.alias, m.provider_id);
-                          load();
+                          try {
+                            await removeModelMapping(m.alias, m.provider_id);
+                            load();
+                          } catch (err) {
+                            setToast({ message: String(err), kind: "error" });
+                          }
                         }}
                       >
                         Delete
@@ -677,18 +724,16 @@ export default function ModelMapEditor() {
                   <select
                     className="border rounded px-2 py-1.5 text-xs"
                     value={presetId}
-                    onChange={async (e) => {
+                    onChange={(e) => {
                       const next = e.target.value;
                       setPresetId(next);
-                      const plan = await buildPresetPlan(
+                      void updatePresetPreview(
                         next,
-                        tool,
                         presetProvider,
                         presetReplace,
-                        presetReplaceAll
+                        presetReplaceAll,
+                        forceManual
                       );
-                      setActivePlan(plan);
-                      setPlanPreview(await previewRoutePlan(plan, forceManual));
                     }}
                   >
                     {templates.map((t) => (
@@ -700,18 +745,16 @@ export default function ModelMapEditor() {
                   <select
                     className="border rounded px-2 py-1.5 text-xs font-mono"
                     value={presetProvider}
-                    onChange={async (e) => {
+                    onChange={(e) => {
                       const next = e.target.value;
                       setPresetProvider(next);
-                      const plan = await buildPresetPlan(
+                      void updatePresetPreview(
                         presetId,
-                        tool,
                         next,
                         presetReplace,
-                        presetReplaceAll
+                        presetReplaceAll,
+                        forceManual
                       );
-                      setActivePlan(plan);
-                      setPlanPreview(await previewRoutePlan(plan, forceManual));
                     }}
                   >
                     <option value="*">* (all providers)</option>
@@ -727,19 +770,17 @@ export default function ModelMapEditor() {
                     <input
                       type="checkbox"
                       checked={presetReplace}
-                      onChange={async (e) => {
+                      onChange={(e) => {
                         const checked = e.target.checked;
                         setPresetReplace(checked);
                         if (checked) setPresetReplaceAll(false);
-                        const plan = await buildPresetPlan(
+                        void updatePresetPreview(
                           presetId,
-                          tool,
                           presetProvider,
                           checked,
-                          false
+                          false,
+                          forceManual
                         );
-                        setActivePlan(plan);
-                        setPlanPreview(await previewRoutePlan(plan, forceManual));
                       }}
                     />
                     Replace matching tiers
@@ -748,19 +789,17 @@ export default function ModelMapEditor() {
                     <input
                       type="checkbox"
                       checked={presetReplaceAll}
-                      onChange={async (e) => {
+                      onChange={(e) => {
                         const checked = e.target.checked;
                         setPresetReplaceAll(checked);
                         if (checked) setPresetReplace(false);
-                        const plan = await buildPresetPlan(
+                        void updatePresetPreview(
                           presetId,
-                          tool,
                           presetProvider,
                           false,
-                          checked
+                          checked,
+                          forceManual
                         );
-                        setActivePlan(plan);
-                        setPlanPreview(await previewRoutePlan(plan, forceManual));
                       }}
                     />
                     Replace all tool routes
@@ -827,7 +866,11 @@ export default function ModelMapEditor() {
                     const next = e.target.checked;
                     setForceManual(next);
                     if (activePlan) {
-                      setPlanPreview(await previewRoutePlan(activePlan, next));
+                      try {
+                        setPlanPreview(await previewRoutePlan(activePlan, next));
+                      } catch (err) {
+                        setToast({ message: String(err), kind: "error" });
+                      }
                     }
                   }}
                 />

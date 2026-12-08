@@ -1190,13 +1190,19 @@ fn test_egress_whitelist_and_policy() {
     // 1. Default policy is Registered
     assert_eq!(db.get_egress_policy().unwrap(), EgressPolicy::Registered);
 
-    // 2. Localhost is always allowed
+    // 2. Localhost and loopback IPs are always allowed (but lookalike domains are not)
     assert!(db.is_domain_allowed("localhost").unwrap());
     assert!(db.is_domain_allowed("127.0.0.1").unwrap());
+    assert!(db.is_domain_allowed("127.0.0.2").unwrap());
     assert!(db.is_domain_allowed("127.0.0.1:8080").unwrap());
     assert!(db.is_domain_allowed("http://[::1]:8080/v1").unwrap());
     assert!(db.is_domain_allowed("[::1]").unwrap());
     assert!(db.is_domain_allowed("::1").unwrap());
+    assert!(!db.is_domain_allowed("127.attacker.com").unwrap());
+    assert!(!db
+        .is_domain_allowed("https://127.0.0.1.evil.com/v1")
+        .unwrap());
+    assert!(!db.is_domain_allowed("").unwrap());
 
     // 3. Unregistered domain is blocked in Registered mode
     assert!(!db.is_domain_allowed("api.openai.com").unwrap());
