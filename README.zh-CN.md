@@ -16,7 +16,7 @@
 
 | 核心维度 | 传统 CLI 配置方式 | 常见桌面切换器 / 中转代理 | xfade 本地可信网关 |
 | :--- | :--- | :--- | :--- |
-| **磁盘密钥安全** | 明文落盘在 `settings.json` / `config.toml` | 明文落盘或未加密 SQLite | **零裸 Key 落盘**（客户端仅持虚拟凭证 `xf-tok-*`，真实密钥安全锁定在系统钥匙串） |
+| **磁盘密钥安全** | 明文落盘在 `settings.json` / `config.toml` | 明文落盘或未加密 SQLite | **零裸 Key 落盘**（客户端仅持虚拟凭证 `xfade-local-<tool>-*`，真实密钥安全锁定在系统钥匙串） |
 | **Failover 粒度** | 报错中断退出会话 | 任意 4xx 盲目重试打遍所有上游 | **首字节前精细换路**（TTFT 超时、200 假成功错误体兜底、429 退避，首字节后绝不重放） |
 | **上游协议** | 强绑定客户端自身协议 | 全局单一转译规则 | **每个上游独立协议**（Chat、Messages、Responses 独立配置与双向流式转译） |
 | **额外转发延迟 (F10)**| 0 ms | 5 ms – 50 ms（Node/Python 运行时） | **~0.32 ms**（Rust Axum 极速内核，实测往返仅 0.35 ms） |
@@ -92,7 +92,7 @@ xfade add kimi --tool claude --protocol chat \
 
 ### 2. 默认网关切换（凭据隔离）
 
-执行 `xfade use` 会自动签发本地虚拟 Token（`xf-tok-*`），并将目标客户端配置指向本地网关：
+执行 `xfade use` 会自动签发本地虚拟 Token（`xfade-local-<tool>-*`），并将目标客户端配置指向本地网关：
 
 ```bash
 xfade use kimi --tool claude

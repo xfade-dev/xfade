@@ -17,6 +17,27 @@ Thanks for your interest in contributing to xfade!
 4. Ensure `cargo test --workspace` and `cargo clippy --all-targets --workspace -- -D warnings` pass.
 5. Open a pull request describing the change and linking the issue.
 
+## Changes to the request path
+
+The proxy forwarding path (`crates/core/src/proxy/`, `crates/core/src/router/`)
+is where regressions hurt users most. For changes there:
+
+- Add a regression test that fails without your change. Streaming converters
+  must be tested with the input split at every byte offset (see
+  `proxy/sse_frame.rs`), and routing changes with a golden test.
+- Never run synchronous SQLite work on the async request path. Best-effort
+  bookkeeping (logs, audit rows, session stats) goes through
+  `Database::write_behind`; reads that need a result use `spawn_blocking`.
+- `scripts/e2e-test.sh` must stay green (CI runs it).
+
+## Release cadence
+
+- `patch` releases contain fixes only; features land in a `minor` release.
+- Aim for at most one `minor` release every two weeks, so regressions have time
+  to surface before the next one ships.
+- A feature that touches routing or protocol conversion should be preceded by
+  a short design note in `docs/`.
+
 ## Code style
 
 - Follow `cargo fmt` (rustfmt) and clippy with `-D warnings`.
