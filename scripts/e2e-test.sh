@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # e2e-test.sh — xfade 离线确定性 E2E 矩阵（本地 mock sink，零外部依赖）
 #
-# 覆盖（对应 docs/e2e-test-plan-2026-11-23.md）：
+# 覆盖（对应 ../xfade-internal/plan/plan-2026-11-23-e2e-test-plan.md）：
 #   T3  serve 端点矩阵（health/status/chat 流式·非流式/messages/responses）
 #   T4  协议转换双向（messages→chat、chat→messages target、responses→chat）
 #   T5  路由/故障转移（静态序、429/500 failover、failover-4xx 开关、route-model 覆写、单路由 429 透传）
