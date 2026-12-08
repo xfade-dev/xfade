@@ -80,6 +80,7 @@ impl App {
                 .idle_timeout_secs
                 .map(|s| s.to_string())
                 .unwrap_or_default(),
+            require_client_token: config.require_client_token,
             api_key: String::new(),
             api_key_is_set,
         });

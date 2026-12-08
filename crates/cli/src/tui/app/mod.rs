@@ -137,6 +137,7 @@ pub enum ConfigField {
     Api,
     TtftTimeout,
     IdleTimeout,
+    RequireClientToken,
     ApiKey,
 }
 
@@ -152,6 +153,7 @@ pub struct ConfigState {
     pub api: String,
     pub ttft_timeout_secs: String,
     pub idle_timeout_secs: String,
+    pub require_client_token: bool,
     pub api_key: String,
     pub api_key_is_set: bool,
 }

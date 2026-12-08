@@ -388,6 +388,7 @@ export interface ConfigDto {
   api: string | null;
   api_key: string | null;
   keychain_allow_all: boolean;
+  require_client_token: boolean;
 }
 
 export interface ConfigInput {
@@ -397,4 +398,5 @@ export interface ConfigInput {
   api?: string | null;
   api_key?: string | null;
   keychain_allow_all?: boolean | null;
+  require_client_token?: boolean | null;
 }

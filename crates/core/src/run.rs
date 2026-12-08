@@ -346,6 +346,10 @@ mod tests {
         assert_eq!(tool_command(ToolKind::Cline), "cline");
         assert_eq!(tool_command(ToolKind::Hermes), "hermes");
         assert_eq!(tool_command(ToolKind::OpenClaw), "openclaw");
+        assert_eq!(tool_command(ToolKind::Agy), "agy");
+        for t in ToolKind::ALL {
+            assert!(!tool_command(t).is_empty());
+        }
     }
 
     // --- resolve_command ---------------------------------------------------

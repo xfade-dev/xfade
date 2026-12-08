@@ -13,6 +13,7 @@ const EMPTY: ConfigDto = {
   api: null,
   api_key: null,
   keychain_allow_all: true,
+  require_client_token: false,
 };
 
 const API_CHOICES = ["openai-completions", "anthropic-messages"];
@@ -77,6 +78,7 @@ export default function SettingsPage({
         api: cfg.api ?? "",
         api_key: apiKey.trim() || null,
         keychain_allow_all: cfg.keychain_allow_all,
+        require_client_token: cfg.require_client_token,
       });
       setCfg(updated);
       setApiKey("");
@@ -164,6 +166,26 @@ export default function SettingsPage({
               </div>
             </label>
           )}
+
+          <label className="flex items-start gap-2.5 text-sm text-gray-700 bg-gray-50 border rounded p-3">
+            <input
+              type="checkbox"
+              className="mt-0.5"
+              checked={cfg.require_client_token}
+              onChange={(e) =>
+                setCfg({ ...cfg, require_client_token: e.target.checked })
+              }
+            />
+            <div>
+              <div className="font-medium">
+                Require local client token for loopback proxy requests
+              </div>
+              <div className="text-xs text-gray-500 mt-0.5">
+                Rejects unauthenticated localhost requests without a valid{" "}
+                <code>xfade-local-*</code> token (restart proxy to apply).
+              </div>
+            </div>
+          </label>
 
           <Field
             label="Base URL"

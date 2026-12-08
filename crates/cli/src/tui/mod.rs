@@ -387,7 +387,7 @@ fn event_loop(
                             probe_template_target(core, &mut app, &model_probe_tx);
                         }
                         KeyCode::Char('s') => {
-                            app.model_map_template_sync();
+                            app.model_map_template_sync(core);
                             app.model_map_template_refresh_plan(core);
                         }
                         KeyCode::Enter => app.model_map_template_apply(core),

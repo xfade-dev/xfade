@@ -27,10 +27,11 @@ pub fn install(
     }
     #[cfg(target_os = "linux")]
     {
-        daemon::write_systemd_unit(&exe, &cfg)?;
+        daemon::write_systemd_unit(&exe, &cfg, home)?;
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
+        let _ = (home, &exe, &cfg);
         return Err(CoreError::Proxy(
             "daemon not supported on this platform; use `xfade serve` (foreground) instead".into(),
         ));
@@ -49,7 +50,7 @@ pub fn uninstall(home: &Path, do_unload: bool) -> Result<()> {
         daemon::unload(home)?;
     }
     let _ = std::fs::remove_file(daemon::plist_path(home));
-    let _ = std::fs::remove_file(daemon::systemd_unit_path());
+    let _ = std::fs::remove_file(daemon::systemd_unit_path(home));
     let _ = std::fs::remove_file(daemon::daemon_json_path(&daemon::data_dir(home)));
     let _ = std::fs::remove_file(daemon::token_file_path(&daemon::data_dir(home)));
     Ok(())
@@ -92,6 +93,23 @@ mod tests {
         assert_eq!(cfg_v["host"], "127.0.0.1");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn install_writes_systemd_unit_and_daemon_json() {
+        let dir = setup_home();
+        let home = dir.path();
+        let unit = daemon::systemd_unit_path(home);
+        let cfg = daemon::daemon_json_path(&daemon::data_dir(home));
+        assert!(!unit.exists());
+        install(home, "127.0.0.1", 24860, Some("s3cr3t-tok".into()), false).unwrap();
+        assert!(unit.exists());
+        assert!(cfg.exists());
+        let unit_txt = std::fs::read_to_string(&unit).unwrap();
+        assert!(!unit_txt.contains("s3cr3t-tok"));
+        assert!(unit_txt.contains("--auth-token-file"));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn uninstall_removes_files() {
         let dir = setup_home();
@@ -99,7 +117,17 @@ mod tests {
         install(home, "127.0.0.1", 24860, None, false).unwrap();
         uninstall(home, false).unwrap();
         assert!(!daemon::plist_path(home).exists());
+        assert!(!daemon::systemd_unit_path(home).exists());
         assert!(!daemon::daemon_json_path(&daemon::data_dir(home)).exists());
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[test]
+    fn install_errors_cleanly_on_unsupported_platform() {
+        let dir = setup_home();
+        let home = dir.path();
+        let err = install(home, "127.0.0.1", 24860, None, false).unwrap_err();
+        assert!(err.to_string().contains("not supported"));
     }
 
     #[test]

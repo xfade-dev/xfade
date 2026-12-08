@@ -501,11 +501,11 @@ pub fn build(input: ExecutionInput<'_>) -> ExecutionPlan {
         .map(|(sess, scope)| (tool_str.to_string(), sess.to_string(), scope));
 
     if let (Some(ref hk), Some(hold_mtx)) = (&hold_key, input.context_hold) {
-        if let Some((held_pid, held_model)) = hold_mtx.lock().unwrap().get_if_valid(
-            hk,
-            input.state.generation,
-            input.context_hold_window,
-        ) {
+        if let Some((held_pid, held_model)) = hold_mtx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_if_valid(hk, input.state.generation, input.context_hold_window)
+        {
             if let Some(pos) = matrix_entries.iter().position(|e| {
                 e.route_id == held_pid && e.model_override.as_deref() == Some(held_model.as_str())
             }) {

@@ -75,13 +75,31 @@ pub fn plist_path(home: &Path) -> PathBuf {
     launch_agents_dir(home).join(format!("{LABEL}.plist"))
 }
 
-/// Linux systemd user unit path.
-pub fn systemd_unit_path() -> PathBuf {
-    let dir = std::env::var("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config")
-        });
+fn same_canonical_path(a: &Path, b: &Path) -> bool {
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    canon(a) == canon(b)
+}
+
+/// Linux systemd user unit path rooted under `home` (honoring `XDG_CONFIG_HOME`
+/// only when `home` matches the active user's home directory, so isolated tests
+/// never touch the host's `~/.config/systemd/user`).
+pub fn systemd_unit_path(home: &Path) -> PathBuf {
+    systemd_unit_path_with(home, dirs::home_dir().as_deref(), |k| std::env::var_os(k))
+}
+
+fn systemd_unit_path_with<F>(home: &Path, real_home: Option<&Path>, mut get_env: F) -> PathBuf
+where
+    F: FnMut(&str) -> Option<std::ffi::OsString>,
+{
+    let use_xdg = real_home.is_some_and(|rh| same_canonical_path(home, rh));
+    let dir = if use_xdg {
+        get_env("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"))
+    } else {
+        home.join(".config")
+    };
     dir.join("systemd/user").join(format!("{LABEL}.service"))
 }
 
@@ -165,13 +183,12 @@ pub fn write_plist(exe: &str, cfg: &DaemonConfig, home: &Path) -> Result<PathBuf
     Ok(pp)
 }
 
-/// Write the Linux systemd user unit + daemon.json.
-pub fn write_systemd_unit(exe: &str, cfg: &DaemonConfig) -> Result<PathBuf> {
-    let dd = data_dir(
-        &dirs::home_dir().ok_or_else(|| CoreError::Keyring("cannot locate home dir".into()))?,
-    );
+/// Write the Linux systemd user unit + daemon.json under `home`.
+pub fn write_systemd_unit(exe: &str, cfg: &DaemonConfig, home: &Path) -> Result<PathBuf> {
+    let dd = data_dir(home);
     std::fs::create_dir_all(&dd)?;
-    let unit_dir = systemd_unit_path()
+    let up = systemd_unit_path(home);
+    let unit_dir = up
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("/tmp"));
@@ -207,7 +224,6 @@ pub fn write_systemd_unit(exe: &str, cfg: &DaemonConfig) -> Result<PathBuf> {
          [Install]\n\
          WantedBy=default.target\n"
     );
-    let up = systemd_unit_path();
     crate::fsutil::write_private(&up, unit.as_bytes())?;
     write(&dd, cfg)?;
     Ok(up)
@@ -218,17 +234,27 @@ pub fn write_systemd_unit(exe: &str, cfg: &DaemonConfig) -> Result<PathBuf> {
 /// Prevents tests using a temporary `HOME` from unloading, stopping, or
 /// loading the real user's global `ai.xfade.serve` launchd/systemd unit.
 fn should_invoke_service_manager(home: &Path) -> bool {
-    if std::env::var_os("XFADE_TEST_SKIP_LAUNCHCTL").is_some_and(|v| !v.is_empty()) {
+    should_invoke_service_manager_with(home, dirs::home_dir().as_deref(), |k| std::env::var_os(k))
+}
+
+fn should_invoke_service_manager_with<F>(
+    home: &Path,
+    real_home: Option<&Path>,
+    mut get_env: F,
+) -> bool
+where
+    F: FnMut(&str) -> Option<std::ffi::OsString>,
+{
+    if get_env("XFADE_TEST_SKIP_LAUNCHCTL").is_some_and(|v| !v.is_empty()) {
         return false;
     }
-    if std::env::var_os("XFADE_DATA_DIR").is_some_and(|v| !v.is_empty()) {
+    if get_env("XFADE_DATA_DIR").is_some_and(|v| !v.is_empty()) {
         return false;
     }
-    let Some(real_home) = dirs::home_dir() else {
+    let Some(real_home) = real_home else {
         return false;
     };
-    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    canon(home) == canon(&real_home)
+    same_canonical_path(home, real_home)
 }
 
 /// macOS: `launchctl load` the existing plist. Errors if the plist is missing (hinting to run `xfade serve install` first).
@@ -253,7 +279,7 @@ pub fn load(home: &Path) -> Result<()> {
     }
     #[cfg(target_os = "linux")]
     {
-        let p = systemd_unit_path();
+        let p = systemd_unit_path(home);
         if !p.exists() {
             return Err(CoreError::Proxy(
                 "daemon not installed; run `xfade serve install` first".into(),
@@ -314,24 +340,34 @@ pub fn unload_job(home: &Path) -> Result<()> {
 /// Verify that `restart()` is targeting a daemon owned by the active default
 /// user config rather than an isolated test `HOME` / `XFADE_DATA_DIR`.
 fn ensure_restart_ownership() -> Result<()> {
-    if std::env::var_os("XFADE_DATA_DIR").is_some_and(|v| !v.is_empty()) {
+    ensure_restart_ownership_with(dirs::home_dir().as_deref(), |k| std::env::var_os(k))
+}
+
+fn ensure_restart_ownership_with<F>(real_home: Option<&Path>, mut get_env: F) -> Result<()>
+where
+    F: FnMut(&str) -> Option<std::ffi::OsString>,
+{
+    if get_env("XFADE_DATA_DIR").is_some_and(|v| !v.is_empty()) {
         return Err(CoreError::Proxy(
             "refusing to restart global daemon while XFADE_DATA_DIR is overridden".into(),
         ));
     }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = real_home;
     #[cfg(target_os = "macos")]
     {
-        let home = dirs::home_dir().unwrap_or_default();
-        if !plist_path(&home).exists() {
+        let home = real_home.unwrap_or_else(|| Path::new(""));
+        if !plist_path(home).exists() {
             return Err(CoreError::Proxy(format!(
                 "refusing to restart global daemon: {} does not exist under active HOME",
-                plist_path(&home).display()
+                plist_path(home).display()
             )));
         }
     }
     #[cfg(target_os = "linux")]
     {
-        let unit = systemd_unit_path();
+        let home = real_home.unwrap_or_else(|| Path::new(""));
+        let unit = systemd_unit_path_with(home, real_home, &mut get_env);
         if !unit.exists() {
             return Err(CoreError::Proxy(format!(
                 "refusing to restart global daemon: {} does not exist under active XDG/HOME",
@@ -409,7 +445,9 @@ pub fn unload(home: &Path) -> Result<()> {
             let _ = std::process::Command::new("systemctl")
                 .args(["--user", "disable", LABEL])
                 .status();
-            let _ = std::fs::remove_file(systemd_unit_path());
+        }
+        let _ = std::fs::remove_file(systemd_unit_path(home));
+        if should_invoke_service_manager(home) {
             let _ = std::process::Command::new("systemctl")
                 .args(["--user", "daemon-reload"])
                 .status();
@@ -448,6 +486,44 @@ mod tests {
     }
 
     #[test]
+    fn systemd_unit_stays_inside_isolated_home_even_when_xdg_set() {
+        let home = tempfile::tempdir().unwrap();
+        let real_home = tempfile::tempdir().unwrap();
+        let xdg = tempfile::tempdir().unwrap();
+        let isolated = systemd_unit_path_with(home.path(), Some(real_home.path()), |k| {
+            (k == "XDG_CONFIG_HOME").then(|| xdg.path().as_os_str().to_os_string())
+        });
+        assert!(
+            isolated.starts_with(home.path()),
+            "isolated home must ignore outer XDG_CONFIG_HOME, got {}",
+            isolated.display()
+        );
+
+        let active = systemd_unit_path_with(real_home.path(), Some(real_home.path()), |k| {
+            (k == "XDG_CONFIG_HOME").then(|| xdg.path().as_os_str().to_os_string())
+        });
+        assert!(
+            active.starts_with(xdg.path()),
+            "active real_home must honor XDG_CONFIG_HOME, got {}",
+            active.display()
+        );
+
+        let cfg = DaemonConfig {
+            host: "127.0.0.1".into(),
+            port: 24860,
+            auth_token: Some("s3cr3t-token".into()),
+        };
+        let up = write_systemd_unit("/usr/bin/xfade", &cfg, home.path()).unwrap();
+        assert!(up.starts_with(home.path()));
+        let unit = std::fs::read_to_string(&up).unwrap();
+        assert!(
+            !unit.contains("s3cr3t-token"),
+            "token leaked into systemd unit"
+        );
+        assert!(unit.contains("--auth-token-file"));
+    }
+
+    #[test]
     fn removing_token_removes_stale_token_file() {
         let home = tempfile::tempdir().unwrap();
         let mut cfg = DaemonConfig {
@@ -466,13 +542,12 @@ mod tests {
 
     #[test]
     fn restart_refuses_when_data_dir_overridden() {
-        let prev = std::env::var_os("XFADE_DATA_DIR");
-        std::env::set_var("XFADE_DATA_DIR", "/tmp/xfade-isolated-test-dir");
-        let err = restart().unwrap_err().to_string();
-        match prev {
-            Some(v) => std::env::set_var("XFADE_DATA_DIR", v),
-            None => std::env::remove_var("XFADE_DATA_DIR"),
-        }
+        let home = tempfile::tempdir().unwrap();
+        let err = ensure_restart_ownership_with(Some(home.path()), |k| {
+            (k == "XFADE_DATA_DIR").then(|| "/tmp/xfade-isolated-test-dir".into())
+        })
+        .unwrap_err()
+        .to_string();
         assert!(
             err.contains("XFADE_DATA_DIR"),
             "expected XFADE_DATA_DIR guard error, got: {err}"
@@ -482,22 +557,26 @@ mod tests {
     #[test]
     fn service_manager_skipped_for_temp_home_and_skip_env() {
         let temp_home = tempfile::tempdir().unwrap();
+        let real_home = tempfile::tempdir().unwrap();
         assert!(
-            !should_invoke_service_manager(temp_home.path()),
+            !should_invoke_service_manager_with(temp_home.path(), Some(real_home.path()), |_| None),
             "temp HOME must never invoke global launchctl/systemctl"
         );
 
-        let real_home = dirs::home_dir().unwrap();
-        let prev = std::env::var_os("XFADE_TEST_SKIP_LAUNCHCTL");
-        std::env::set_var("XFADE_TEST_SKIP_LAUNCHCTL", "1");
-        let allowed = should_invoke_service_manager(&real_home);
-        match prev {
-            Some(v) => std::env::set_var("XFADE_TEST_SKIP_LAUNCHCTL", v),
-            None => std::env::remove_var("XFADE_TEST_SKIP_LAUNCHCTL"),
-        }
+        let allowed =
+            should_invoke_service_manager_with(real_home.path(), Some(real_home.path()), |k| {
+                (k == "XFADE_TEST_SKIP_LAUNCHCTL").then(|| "1".into())
+            });
         assert!(
             !allowed,
             "XFADE_TEST_SKIP_LAUNCHCTL=1 must disable service manager invocation"
+        );
+
+        let allowed_clean =
+            should_invoke_service_manager_with(real_home.path(), Some(real_home.path()), |_| None);
+        assert!(
+            allowed_clean,
+            "matching real_home with no skip env should allow service manager"
         );
     }
 }

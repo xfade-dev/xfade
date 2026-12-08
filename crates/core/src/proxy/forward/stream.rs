@@ -399,7 +399,7 @@ where
 /// Append `chunk` to both head buffer (first ~8KB) and tail ring buffer (last ~8KB).
 pub(super) fn push_head_and_tail(head: &Mutex<Vec<u8>>, tail: &Mutex<Vec<u8>>, chunk: &[u8]) {
     {
-        let mut h = head.lock().unwrap();
+        let mut h = head.lock().unwrap_or_else(|e| e.into_inner());
         if h.len() < SSE_HEAD_CAP {
             let space = SSE_HEAD_CAP - h.len();
             let take = chunk.len().min(space);
@@ -407,7 +407,7 @@ pub(super) fn push_head_and_tail(head: &Mutex<Vec<u8>>, tail: &Mutex<Vec<u8>>, c
         }
     }
     {
-        let mut t = tail.lock().unwrap();
+        let mut t = tail.lock().unwrap_or_else(|e| e.into_inner());
         t.extend_from_slice(chunk);
         if t.len() > SSE_TAIL_CAP {
             let excess = t.len() - SSE_TAIL_CAP;
@@ -498,8 +498,8 @@ pub(super) struct TailLogStream {
 
 impl TailLogStream {
     fn log(&self, error: Option<String>) {
-        let head_bytes = self.head.lock().unwrap().clone();
-        let tail_bytes = self.tail.lock().unwrap().clone();
+        let head_bytes = self.head.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let tail_bytes = self.tail.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let usage = Usage::from_sse_buffers(&head_bytes, &tail_bytes);
         let duration_ms = self.start.elapsed().as_millis() as i64;
         let status_ok = error.is_none();

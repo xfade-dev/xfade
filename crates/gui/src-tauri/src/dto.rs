@@ -131,6 +131,7 @@ pub struct ConfigDto {
     /// Masked hint of the stored global API key (`Some("sk-…abcd")`) or `None` when unset.
     pub api_key: Option<String>,
     pub keychain_allow_all: bool,
+    pub require_client_token: bool,
 }
 
 /// Frontend → backend config update. `None` leaves a field unchanged; an empty
@@ -144,6 +145,7 @@ pub struct ConfigInput {
     pub api: Option<String>,
     pub api_key: Option<String>,
     pub keychain_allow_all: Option<bool>,
+    pub require_client_token: Option<bool>,
 }
 
 // Pass through core types that already derive Serialize: Provider / ToolKind / StatsRow / RequestLog / StatsGroupBy

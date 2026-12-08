@@ -701,14 +701,18 @@ impl App {
         }
     }
 
-    pub fn model_map_template_sync(&mut self) {
+    pub fn model_map_template_sync(&mut self, core: &Core) {
         let res = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
         {
-            Ok(rt) => rt.block_on(xfade_core::model_map_templates::sync_model_map_templates(
-                None, false,
-            )),
+            Ok(rt) => rt.block_on(
+                xfade_core::model_map_templates::sync_model_map_templates_with_db(
+                    Some(core.db()),
+                    None,
+                    false,
+                ),
+            ),
             Err(e) => {
                 self.message = Some(format!("Sync failed: {e}"));
                 return;

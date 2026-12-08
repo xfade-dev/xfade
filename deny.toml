@@ -25,11 +25,6 @@ ignore = [
     # GUI only (tauri / gtk3 bindings). Not part of the signed CLI release.
     { id = "RUSTSEC-2024-0370", reason = "proc-macro-error: build-time macro via gtk-rs 0.18 (GUI only)" },
     { id = "RUSTSEC-2024-0429", reason = "glib 0.18 VariantStrIter unsoundness: GUI only (tauri/gtk3); fixed only in glib >=0.20, blocked on tauri" },
-    { id = "RUSTSEC-2025-0081", reason = "unic-char-property: build-time via tauri-utils/urlpattern (GUI only)" },
-    { id = "RUSTSEC-2025-0075", reason = "unic-char-range: build-time via tauri-utils/urlpattern (GUI only)" },
-    { id = "RUSTSEC-2025-0080", reason = "unic-common: build-time via tauri-utils/urlpattern (GUI only)" },
-    { id = "RUSTSEC-2025-0100", reason = "unic-ucd-ident: build-time via tauri-utils/urlpattern (GUI only)" },
-    { id = "RUSTSEC-2025-0098", reason = "unic-ucd-version: build-time via tauri-utils/urlpattern (GUI only)" },
 ]
 
 [licenses]

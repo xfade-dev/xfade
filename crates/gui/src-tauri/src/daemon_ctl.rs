@@ -36,11 +36,9 @@ fn probe_host(host: &str) -> String {
 }
 
 fn resolve_data_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("XFADE_DATA_DIR").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(dir));
-    }
-    let home = std::env::var("HOME").ok()?;
-    Some(daemon::data_dir(Path::new(&home)))
+    xfade_core::paths::AppPaths::try_from_env()
+        .ok()
+        .map(|p| p.data_dir)
 }
 
 fn stopped() -> ProxyStatus {
@@ -70,18 +68,23 @@ pub fn unmanaged_status(
     }
 }
 
-/// Read the daemon.json config (and fall back to the `auth_token` file when
-/// `cfg.auth_token` is absent); returns None if not installed.
-pub fn config() -> Option<DaemonConfig> {
-    let dd = resolve_data_dir()?;
-    let mut cfg = daemon::read(&dd)?;
+/// Read the daemon.json config from `dd` (falling back to the `auth_token` file
+/// when `cfg.auth_token` is absent); returns None if not installed.
+pub fn config_in_dir(dd: &Path) -> Option<DaemonConfig> {
+    let mut cfg = daemon::read(dd)?;
     if cfg.auth_token.as_deref().is_none_or(|t| t.is_empty()) {
-        cfg.auth_token = std::fs::read_to_string(daemon::token_file_path(&dd))
+        cfg.auth_token = std::fs::read_to_string(daemon::token_file_path(dd))
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
     }
     Some(cfg)
+}
+
+/// Read the daemon.json config (and fall back to the `auth_token` file when
+/// `cfg.auth_token` is absent); returns None if not installed.
+pub fn config() -> Option<DaemonConfig> {
+    config_in_dir(&resolve_data_dir()?)
 }
 
 /// Query /__xfade/status. Returns stopped on connection/auth failure.
@@ -195,8 +198,10 @@ pub fn stop_in_home(home: &Path) -> Result<(), String> {
 
 /// Stop the daemon without uninstalling `daemon.json`.
 pub async fn stop() -> Result<(), String> {
-    let home = std::env::var("HOME").map_err(|e| e.to_string())?;
-    tokio::task::spawn_blocking(move || stop_in_home(Path::new(&home)))
+    let home = xfade_core::paths::AppPaths::try_from_env()
+        .map_err(|e| e.to_string())?
+        .home_dir;
+    tokio::task::spawn_blocking(move || stop_in_home(&home))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -252,7 +257,6 @@ mod tests {
     fn config_reads_daemon_json() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
-        std::env::set_var("HOME", &home);
         let dd = daemon::data_dir(&home);
         daemon::write(
             &dd,
@@ -263,10 +267,9 @@ mod tests {
             },
         )
         .unwrap();
-        let cfg = config().expect("config should read");
+        let cfg = config_in_dir(&dd).expect("config should read");
         assert_eq!(cfg.port, 24860);
         assert_eq!(cfg.auth_token.as_deref(), Some("t"));
-        std::env::remove_var("HOME");
     }
 
     #[test]

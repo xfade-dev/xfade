@@ -117,17 +117,18 @@ pub(crate) fn cmd_model_map(core: &Core, cmd: ModelMapCmd) -> Result<(), CoreErr
             url,
             dry_run,
             reset,
-        } => cmd_model_map_sync(url.as_deref(), dry_run, reset),
+        } => cmd_model_map_sync(core, url.as_deref(), dry_run, reset),
     }
 }
 
 pub(crate) fn cmd_model_map_sync(
+    core: &Core,
     url: Option<&str>,
     dry_run: bool,
     reset: bool,
 ) -> Result<(), CoreError> {
     use xfade_core::model_map_templates::{
-        reset_custom_templates, sync_model_map_templates, TemplateSyncSource,
+        reset_custom_templates, sync_model_map_templates_with_db, TemplateSyncSource,
     };
     if reset {
         let removed = reset_custom_templates()?;
@@ -142,7 +143,11 @@ pub(crate) fn cmd_model_map_sync(
     println!("Syncing model map templates from {target}...");
     let rt = tokio::runtime::Runtime::new()
         .map_err(|e| CoreError::Proxy(format!("failed to start tokio runtime: {e}")))?;
-    let res = rt.block_on(sync_model_map_templates(url, dry_run))?;
+    let res = rt.block_on(sync_model_map_templates_with_db(
+        Some(core.db()),
+        url,
+        dry_run,
+    ))?;
     let kind_str = match res.source_kind {
         TemplateSyncSource::OpenRouterCatalog => "OpenRouter catalog",
         TemplateSyncSource::RemoteManifest => "remote template manifest",

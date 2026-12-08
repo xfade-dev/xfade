@@ -221,18 +221,16 @@ impl Core {
     }
 
     /// Build a `Core` from environment variables, shared by CLI and GUI.
-    /// - `HOME`: tool config root (required).
-    /// - `XFADE_DATA_DIR`: self data dir, defaults to `$HOME/.config/xfade`.
+    /// - `XFADE_HOME` / `HOME` / platform home (`USERPROFILE` on Windows): tool config root.
+    /// - `XFADE_DATA_DIR`: self data dir, defaults to `<config_dir>/xfade` (`~/.config/xfade`).
     /// - Secret backend resolution (highest to lowest priority):
     ///   1. `XFADE_SECRETS` env (`file` | `keyring`),
     ///   2. `<data_dir>/config.json` `secrets` field (see `xfade config`),
     ///   3. default: system keyring (single master key + encrypted `vault.enc`).
     pub fn from_env() -> Result<Self> {
-        let home = std::env::var("HOME").map_err(|_| CoreError::Keyring("HOME not set".into()))?;
-        let home = Path::new(&home);
-        let data = std::env::var_os("XFADE_DATA_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".config").join("xfade"));
+        let paths = crate::paths::AppPaths::try_from_env()?;
+        let home = &paths.home_dir;
+        let data = paths.data_dir;
         let backend = resolve_secrets_backend(&data)?;
         let secrets: Arc<dyn SecretStore> = if backend == SecretsBackend::File {
             Arc::new(FileStore::new(data.join("secrets.json")))
