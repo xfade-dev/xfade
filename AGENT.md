@@ -18,7 +18,7 @@ crates/
   core/            # library: models, adapters, proxy, store, service, run
   cli/             # xfade binary: command dispatch + TUI
   gui/src-tauri/   # Tauri desktop app (auxiliary, not the core narrative)
-docs/              # architecture, getting-started, api, release-notes
+docs/              # public docs (README, architecture, getting-started, api, cursor, design-decisions, release-notes)
 scripts/install.sh # one-line installer (served via xfade.sh)
 homebrew/          # formula template (mirrored to the standalone tap repo)
 ```
@@ -49,12 +49,33 @@ GUI: `bash crates/gui/build-sidecar.sh` first, then `cd crates/gui && npx tauri 
 - **Headless shells** fail the keyring backend (`User interaction is not allowed`);
   test with `xfade config set secrets file` (or `XFADE_SECRETS=file`).
 - `cargo fmt` and clippy must be clean before a change is done.
+- **Release & Update sync**: Whenever bumping a version or publishing an update, always update `CHANGELOG.md` **and** `docs/release-notes/vX.Y.Z.md` in sync (see `RELEASE.md`).
 - **Git / Commit hygiene**:
   - Use `xfade team <core@xfade.dev>` as commit author and committer (`user.name` / `user.email`); do not commit with personal identities.
   - Do **not** add `Co-authored-by:` trailers (e.g. Cursor, Aider, Claude, or other bot/agent trailers) to commit messages.
   - Merge branches/PRs locally (`git merge --no-ff` + `git push`) rather than via the GitHub Web UI so merge commits keep `xfade team <core@xfade.dev>`.
 
-## Docs
+## Docs & Knowledge Base
 
-`docs/architecture.md`, `docs/getting-started.md`, `docs/api.md`, `CHANGELOG.md`,
-`RELEASE.md` (release + homebrew-tap flow).
+### Public repository (`docs/`, root docs)
+
+- **Scope**: Keep only public, evergreen user/contributor documentation and release records in the repo:
+  - Root: `README.md`, `README.zh-CN.md`, `CONTRIBUTING.md`, `SECURITY.md`, `CHANGELOG.md`, `RELEASE.md`.
+  - `docs/`: `README.md` (index), `getting-started.md`, `cursor.md`, `api.md`, `architecture.md`, `design-decisions.md`, `demo.gif`, and `release-notes/vX.Y.Z.md`.
+- **Release notes sync (mandatory on every update)**: Whenever releasing a new version or updating `CHANGELOG.md`, **always** create/update `docs/release-notes/vX.Y.Z.md` in the same change so every entry in `CHANGELOG.md` and every `v*` git tag has a matching `docs/release-notes/vX.Y.Z.md` file (see `RELEASE.md`).
+- **Prohibited in `docs/`**: Do **not** commit dated or environment-specific test plans, test execution reports, RCAs, handoff notes, or internal planning/backlog docs into `docs/`.
+
+### Internal repository (`../xfade-internal`)
+
+- **Location**: xfade-related repositories live as sibling directories under the same parent directory (`../xfade-internal` relative to the `xfade` repository root across environments).
+- **Single source of truth** for internal engineering docs (never committed to the public `xfade` repo):
+  - `diagnosis/` — incident root-cause analyses, troubleshooting notes, and environment test reports (`diagnosis-YYYY-MM-DD-<slug>.md`)
+  - `handoff/` — cross-session / cross-agent handoffs (`handoff-YYYY-MM-DD-<slug>.md`)
+  - `plan/` — test plans, design/rollout plans (`plan-YYYY-MM-DD-<slug>.md`)
+  - `backlog/` — deferred work items and trigger conditions (`backlog-YYYY-MM-DD-<slug>.md`)
+  - `inbox/` — unsorted drafts before classification
+  - `archive/` — resolved/superseded docs no longer actively referenced
+- **Conventions** (see `../xfade-internal/README.md` and `../xfade-internal/templates/`):
+  - Use YAML frontmatter (`type`, `date`, `status`: `open` | `resolved` | `superseded` | `unclassified`; plus `related_commit` / `related_tests` when resolved).
+  - When closing a `diagnosis` or `handoff`, record the conclusion, commit hash, and verification command/tests, update `status: resolved`, and keep `../xfade-internal/README.md` index tables in sync.
+  - Never record plaintext API keys, tokens, or secrets in any doc.
