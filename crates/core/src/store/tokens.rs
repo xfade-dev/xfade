@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fmt::Write;
 use std::str::FromStr;
 use std::sync::{Arc, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rand::Rng;
 use sha2::{Digest, Sha256};
@@ -45,24 +45,67 @@ fn now_secs() -> u64 {
         .as_secs()
 }
 
+/// `last_used` is informational; persisting it at most this often per tool
+/// keeps token validation off the database in the steady state.
+const LAST_USED_WRITE_INTERVAL_SECS: u64 = 30;
+
+/// How long the in-memory token table is trusted before it is re-read from
+/// SQLite. Tokens are rotated/created by other processes (the CLI), so this
+/// bounds how long a rotated-away token keeps working in a running daemon.
+const CACHE_TTL: Duration = Duration::from_secs(5);
+
+/// A credential that matches nothing triggers at most one table reload per
+/// this interval, so a flood of bad tokens cannot hammer SQLite.
+const MISS_RELOAD_MIN_INTERVAL: Duration = Duration::from_millis(250);
+
+#[derive(Default)]
+struct TokenCache {
+    map: HashMap<String, ToolKind>,
+    /// When `map` was last loaded from the database (`None`: never).
+    loaded_at: Option<Instant>,
+}
+
+impl TokenCache {
+    /// Constant-time lookup (compares against every entry).
+    fn find(&self, presented: &str) -> Option<ToolKind> {
+        let mut found = None;
+        for (token, tool) in &self.map {
+            if token_matches(token, presented) {
+                found = Some(*tool);
+            }
+        }
+        found
+    }
+}
+
 pub struct TokenManager {
     db: Arc<Db>,
-    cache: Arc<RwLock<HashMap<String, ToolKind>>>,
+    cache: RwLock<TokenCache>,
+    cache_ttl: Duration,
+    last_touch: std::sync::Mutex<HashMap<ToolKind, u64>>,
 }
 
 impl TokenManager {
     pub fn new(db: Arc<Db>) -> Self {
         Self {
             db,
-            cache: Arc::new(RwLock::new(HashMap::new())),
+            cache: RwLock::new(TokenCache::default()),
+            cache_ttl: CACHE_TTL,
+            last_touch: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Override how long the token table is trusted between database reloads.
+    pub fn with_cache_ttl(mut self, ttl: Duration) -> Self {
+        self.cache_ttl = ttl;
+        self
     }
 
     /// Retrieve an existing loopback token for the given tool, or generate and persist a new one.
     pub fn get_or_create(&self, tool: ToolKind) -> Result<String> {
         if let Some((existing_token, _, _)) = self.db.get_client_token(tool.as_str())? {
             if let Ok(mut cache) = self.cache.write() {
-                cache.insert(existing_token.clone(), tool);
+                cache.map.insert(existing_token.clone(), tool);
             }
             return Ok(existing_token);
         }
@@ -75,57 +118,76 @@ impl TokenManager {
             .upsert_client_token(tool.as_str(), &token, created_at)?;
 
         if let Ok(mut cache) = self.cache.write() {
-            cache.insert(token.clone(), tool);
+            cache.map.insert(token.clone(), tool);
         }
 
         Ok(token)
     }
 
+    /// Record that `tool`'s token was just used. This runs on every request, so
+    /// it is throttled and written off the request path.
+    fn touch_last_used(&self, tool: ToolKind) {
+        let now = now_secs();
+        if let Ok(mut last) = self.last_touch.lock() {
+            match last.get(&tool) {
+                Some(&prev) if now.saturating_sub(prev) < LAST_USED_WRITE_INTERVAL_SECS => return,
+                _ => {
+                    last.insert(tool, now);
+                }
+            }
+        }
+        self.db.write_behind(move |db| {
+            let _ = db.update_client_token_last_used(tool.as_str(), now);
+        });
+    }
+
     /// Validate a token presented by a client.
-    /// Checks the in-memory cache first; if not found (e.g. cross-process newly created token),
-    /// reloads all tokens from SQLite and checks again.
+    ///
+    /// Served from memory while the table is fresh (`cache_ttl`). A stale table,
+    /// or a miss on a table older than `MISS_RELOAD_MIN_INTERVAL` (e.g. a token
+    /// just created by another process), reloads all tokens from SQLite.
     pub fn validate(&self, token: &str) -> Option<ToolKind> {
         let clean = token.trim();
         if clean.is_empty() {
             return None;
         }
 
-        // 1. Fast path: check memory cache
-        if let Ok(cache) = self.cache.read() {
-            for (cached_token, tool) in cache.iter() {
-                if token_matches(cached_token, clean) {
-                    let tool = *tool;
+        let age = {
+            let cache = self.cache.read().ok()?;
+            let age = cache.loaded_at.map(|t| t.elapsed());
+            if age.is_some_and(|a| a < self.cache_ttl) {
+                if let Some(tool) = cache.find(clean) {
                     drop(cache);
-                    let _ = self
-                        .db
-                        .update_client_token_last_used(tool.as_str(), now_secs());
+                    self.touch_last_used(tool);
                     return Some(tool);
                 }
             }
+            age
+        };
+
+        // Fresh table, definite miss, reloaded moments ago: don't reload again.
+        // (A table past its TTL is always reloaded, however recently.)
+        if age.is_some_and(|a| a < self.cache_ttl && a < MISS_RELOAD_MIN_INTERVAL) {
+            return None;
         }
 
-        // 2. Slow path: reload from DB on cache miss
-        let tokens = self.db.list_client_tokens().ok()?;
-        let mut matched = None;
-
-        if let Ok(mut cache) = self.cache.write() {
-            cache.clear();
-            for (tool_str, tok, _, _) in tokens {
-                if let Ok(tool) = ToolKind::from_str(&tool_str) {
-                    if token_matches(&tok, clean) {
-                        matched = Some(tool);
-                    }
-                    cache.insert(tok, tool);
-                }
+        let rows = self.db.list_client_tokens().ok()?;
+        let mut fresh = TokenCache {
+            map: HashMap::with_capacity(rows.len()),
+            loaded_at: Some(Instant::now()),
+        };
+        for (tool_str, tok, _, _) in rows {
+            if let Ok(tool) = ToolKind::from_str(&tool_str) {
+                fresh.map.insert(tok, tool);
             }
         }
-
-        if let Some(tool) = matched {
-            let _ = self
-                .db
-                .update_client_token_last_used(tool.as_str(), now_secs());
+        let matched = fresh.find(clean);
+        if let Ok(mut cache) = self.cache.write() {
+            *cache = fresh;
         }
-
+        if let Some(tool) = matched {
+            self.touch_last_used(tool);
+        }
         matched
     }
 
@@ -139,8 +201,8 @@ impl TokenManager {
             .upsert_client_token(tool.as_str(), &new_token, created_at)?;
 
         if let Ok(mut cache) = self.cache.write() {
-            cache.retain(|_, v| *v != tool);
-            cache.insert(new_token.clone(), tool);
+            cache.map.retain(|_, v| *v != tool);
+            cache.map.insert(new_token.clone(), tool);
         }
 
         Ok(new_token)
@@ -215,6 +277,54 @@ mod tests {
         assert_ne!(t1, t2);
         assert_eq!(tm.validate(&t2), Some(ToolKind::OpenCode));
         assert_eq!(tm.validate(&t1), None);
+    }
+
+    #[test]
+    fn rotation_by_another_process_revokes_the_old_token_after_ttl() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Db::open_in_dir(dir.path()).unwrap());
+        // A "daemon" with a long TTL, and a separate "CLI" manager on the same DB.
+        let daemon = TokenManager::new(db.clone()).with_cache_ttl(Duration::from_millis(50));
+        let cli = TokenManager::new(db.clone());
+
+        let old = cli.get_or_create(ToolKind::Codex).unwrap();
+        assert_eq!(daemon.validate(&old), Some(ToolKind::Codex));
+
+        let new = cli.rotate(ToolKind::Codex).unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+
+        assert_eq!(
+            daemon.validate(&old),
+            None,
+            "revoked token must stop working"
+        );
+        assert_eq!(daemon.validate(&new), Some(ToolKind::Codex));
+    }
+
+    #[test]
+    fn a_token_created_elsewhere_is_accepted_after_the_miss_interval() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Db::open_in_dir(dir.path()).unwrap());
+        let daemon = TokenManager::new(db.clone());
+        let cli = TokenManager::new(db.clone());
+
+        assert_eq!(daemon.validate("xfade-local-codex-nope"), None);
+        let token = cli.get_or_create(ToolKind::Codex).unwrap();
+        std::thread::sleep(MISS_RELOAD_MIN_INTERVAL + Duration::from_millis(50));
+        assert_eq!(daemon.validate(&token), Some(ToolKind::Codex));
+    }
+
+    #[test]
+    fn bad_tokens_do_not_evict_valid_cached_ones() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Db::open_in_dir(dir.path()).unwrap());
+        let tm = TokenManager::new(db);
+        let good = tm.get_or_create(ToolKind::ClaudeCode).unwrap();
+        assert_eq!(tm.validate(&good), Some(ToolKind::ClaudeCode));
+        for i in 0..20 {
+            assert_eq!(tm.validate(&format!("bad-{i}")), None);
+        }
+        assert_eq!(tm.validate(&good), Some(ToolKind::ClaudeCode));
     }
 
     #[test]

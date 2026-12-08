@@ -533,7 +533,10 @@ where
     }
 
     let init = State {
-        upstream: Box::pin(upstream),
+        upstream: Box::pin(super::sse_frame::reframe_sse(
+            upstream,
+            super::sse_frame::SseFraming::Line,
+        )),
         buf: String::new(),
         model: req_model,
         sent_role: false,
@@ -681,7 +684,10 @@ where
     }
 
     let init = State {
-        upstream: Box::pin(upstream),
+        upstream: Box::pin(super::sse_frame::reframe_sse(
+            upstream,
+            super::sse_frame::SseFraming::Line,
+        )),
         buf: String::new(),
         tool_bufs: std::collections::BTreeMap::new(),
         pending: VecDeque::new(),

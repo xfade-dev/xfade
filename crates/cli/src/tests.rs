@@ -3,7 +3,10 @@ use crate::args::{
 };
 use crate::commands::model_map::{cmd_model_map, cmd_model_map_profile, cmd_model_map_template};
 use crate::commands::provider::{model_hit, reverse_lookup};
-use crate::commands::system::{expected_sha256, sha256_hex};
+use crate::commands::system::{
+    cosign_identity, cosign_verify_args, expected_sha256, sha256_hex, signature_policy,
+    SignaturePolicy,
+};
 use clap::CommandFactory;
 use xfade_core::{Core, Provider, ToolKind};
 #[test]
@@ -423,4 +426,44 @@ fn test_cmd_model_map_execution_and_validation() {
     )
     .unwrap();
     assert!(core.db().list_model_map_profiles().unwrap().is_empty());
+}
+
+#[test]
+fn cosign_identity_matches_release_workflow_ref() {
+    let want = "https://github.com/xfade-dev/xfade/.github/workflows/release.yml@refs/tags/v0.18.3";
+    assert_eq!(cosign_identity("0.18.3"), want);
+    assert_eq!(cosign_identity("v0.18.3"), want);
+}
+
+#[test]
+fn cosign_verify_args_pin_identity_and_issuer() {
+    let args = cosign_verify_args(
+        "ID",
+        std::path::Path::new("/t/b.json"),
+        std::path::Path::new("/t/SHA256SUMS"),
+    );
+    assert_eq!(
+        args,
+        [
+            "verify-blob",
+            "--bundle",
+            "/t/b.json",
+            "--certificate-identity",
+            "ID",
+            "--certificate-oidc-issuer",
+            "https://token.actions.githubusercontent.com",
+            "/t/SHA256SUMS",
+        ]
+    );
+}
+
+#[test]
+fn signature_policy_table() {
+    assert_eq!(signature_policy(true, false), SignaturePolicy::Verify);
+    assert_eq!(signature_policy(true, true), SignaturePolicy::Verify);
+    assert_eq!(
+        signature_policy(false, false),
+        SignaturePolicy::SkipWithNotice
+    );
+    assert_eq!(signature_policy(false, true), SignaturePolicy::Fail);
 }

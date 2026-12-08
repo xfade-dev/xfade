@@ -131,6 +131,7 @@ impl Database {
 
     /// List sessions, newest first.
     pub fn list_sessions(&self, limit: usize) -> Result<Vec<SessionRow>> {
+        self.flush_writes();
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT id, tool, provider_id, model, started_at, ended_at, status,
@@ -159,6 +160,7 @@ impl Database {
 
     /// Fetch one session by id.
     pub fn get_session(&self, id: &str) -> Result<Option<SessionRow>> {
+        self.flush_writes();
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT id, tool, provider_id, model, started_at, ended_at, status,
@@ -186,6 +188,7 @@ impl Database {
 
     /// Handovers attributed to one session, oldest first.
     pub fn list_handovers(&self, session_id: &str) -> Result<Vec<HandoverRow>> {
+        self.flush_writes();
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT id, tool, session_id, from_model, to_model, ts, injected, injected_at

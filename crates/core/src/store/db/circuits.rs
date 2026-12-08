@@ -27,6 +27,7 @@ impl Database {
     pub fn load_circuits(
         &self,
     ) -> Result<std::collections::HashMap<String, crate::proxy::Circuit>> {
+        self.flush_writes();
         let conn = self.conn();
         let mut stmt =
             conn.prepare("SELECT provider_id, fails, cooldown_until_secs FROM circuit_state")?;

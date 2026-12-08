@@ -14,14 +14,18 @@ impl ProxyService {
             )));
         }
         let addr = format!("{}:{}", self.host, self.port);
+        let db = self.core.db().clone();
         let app = self.build_router();
         let listener = tokio::net::TcpListener::bind(&addr)
             .await
             .map_err(|e| crate::error::CoreError::Proxy(format!("bind {addr}: {e}")))?;
-        axum::serve(listener, app)
+        let served = axum::serve(listener, app)
             .with_graceful_shutdown(shutdown)
             .await
-            .map_err(|e| crate::error::CoreError::Proxy(format!("serve: {e}")))?;
+            .map_err(|e| crate::error::CoreError::Proxy(format!("serve: {e}")));
+        // Don't lose the last queued log/audit rows on shutdown.
+        db.flush_writes();
+        served?;
         Ok(())
     }
 

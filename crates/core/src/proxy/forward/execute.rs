@@ -201,7 +201,10 @@ pub(super) async fn handle_upstream_error(
 /// exhausted) into the session so it doesn't stay "running" forever.
 pub(super) fn session_failed(svc: &ProxyService, session_id: Option<&str>) {
     if let Some(sid) = session_id {
-        crate::sessions::record_outcome(svc.core.db(), Some(sid), "", "", None, 0, 0, 0, 0, false);
+        let sid = sid.to_string();
+        svc.core.db().write_behind(move |db| {
+            crate::sessions::record_outcome(db, Some(&sid), "", "", None, 0, 0, 0, 0, false);
+        });
     }
 }
 
@@ -304,7 +307,7 @@ pub(super) fn build_unavailable_503_response(
     // Insert directly into request_logs without calling sessions::record_outcome,
     // because the caller already invoked session_failed() and must not record
     // a synthetic "-" provider/tool on the session.
-    let _ = svc.core.db().insert_request_log(&RequestLog {
+    let request_log = RequestLog {
         ts: now_rfc3339(),
         endpoint: endpoint.to_string(),
         model: model.clone(),
@@ -324,6 +327,9 @@ pub(super) fn build_unavailable_503_response(
             .map(str::to_string),
         matched_tier: log_meta.and_then(|m| m.matched_tier.clone()),
         match_layer: log_meta.and_then(|m| m.match_layer.clone()),
+    };
+    svc.core.db().write_behind(move |db| {
+        let _ = db.insert_request_log(&request_log);
     });
     let mut builder = Response::builder()
         .status(StatusCode::SERVICE_UNAVAILABLE)

@@ -526,6 +526,32 @@ fn config_view_and_set_ttft_timeout_secs() {
 }
 
 #[test]
+fn config_view_and_set_require_client_token() {
+    let home = tempfile::tempdir().unwrap();
+
+    xfade(home.path())
+        .args(["config"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("require_client_token: false"));
+
+    xfade(home.path())
+        .args(["config", "set", "require_client_token", "true"])
+        .assert()
+        .success();
+    xfade(home.path())
+        .args(["config"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("require_client_token: true"));
+
+    xfade(home.path())
+        .args(["config", "set", "require_client_token", "maybe"])
+        .assert()
+        .failure();
+}
+
+#[test]
 fn config_view_and_set_idle_timeout_secs() {
     let home = tempfile::tempdir().unwrap();
 

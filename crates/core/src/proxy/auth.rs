@@ -4,7 +4,6 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use sha2::{Digest, Sha256};
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -42,15 +41,7 @@ fn host_of_origin(origin: &str) -> Option<&str> {
     Some(host_of_authority(authority))
 }
 
-/// Constant-time token comparison (hashes both sides so length does not leak).
-fn token_matches(expected: &str, presented: &str) -> bool {
-    let a = Sha256::digest(expected.as_bytes());
-    let b = Sha256::digest(presented.as_bytes());
-    a.iter()
-        .zip(b.iter())
-        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
-        == 0
-}
+use crate::store::tokens::token_matches;
 
 /// The credential a client presented: `Authorization: Bearer <t>` (OpenAI-style
 /// clients), `x-api-key: <t>` (Anthropic-native clients), or `x-goog-api-key: <t>`
@@ -107,8 +98,9 @@ pub async fn host_origin_guard(
 }
 
 /// auth_token check middleware: when a token is set, require it as
-/// `Authorization: Bearer <token>` or `x-api-key: <token>`; otherwise pass
-/// through. Applies to /v1/* and /__xfade/status; /health does not mount this layer.
+/// `Authorization: Bearer <token>` or `x-api-key: <token>`; with
+/// `require_client_token`, only a valid per-tool client token is accepted;
+/// otherwise pass through. Applies to /v1/* and /__xfade/status; /health does not mount this layer.
 pub async fn auth_guard(
     State(svc): State<Arc<ProxyService>>,
     mut req: Request,
@@ -136,6 +128,12 @@ pub async fn auth_guard(
         if !ok {
             return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
         }
+    } else if svc.require_client_token {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "unauthorized: a valid xfade client token is required (run `xfade use`)",
+        )
+            .into_response();
     }
     next.run(req).await
 }
@@ -292,6 +290,91 @@ mod tests {
             "authorization must be stripped"
         );
         assert_eq!(hdrs.get("x-other-header").unwrap(), "keep-me");
+    }
+
+    /// Call `/test` through `auth_guard` with an optional bearer credential and
+    /// the given proxy auth settings; returns the response status.
+    async fn guard_status(
+        require_client_token: bool,
+        static_token: Option<&str>,
+        bearer: Option<&str>,
+    ) -> StatusCode {
+        use axum::middleware::from_fn_with_state;
+        use axum::routing::post;
+        use axum::Router;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(crate::store::Db::open_in_dir(dir.path()).unwrap());
+        let tm = Arc::new(crate::store::tokens::TokenManager::new(db));
+        let client_token = tm.get_or_create(ToolKind::Codex).unwrap();
+        let core = crate::proxy::testsupport::test_core(&dir, &[]);
+        let mut svc = ProxyService::new(core)
+            .with_require_client_token(require_client_token)
+            .with_auth_token(static_token.map(str::to_string));
+        svc.token_manager = tm;
+        let app = Router::new()
+            .route("/test", post(|| async { StatusCode::OK }))
+            .layer(from_fn_with_state(Arc::new(svc), auth_guard));
+
+        let mut req = axum::http::Request::builder().method("POST").uri("/test");
+        if let Some(b) = bearer {
+            let b = if b == "CLIENT" {
+                client_token.as_str()
+            } else {
+                b
+            };
+            req = req.header("Authorization", format!("Bearer {b}"));
+        }
+        app.oneshot(req.body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn default_mode_still_allows_unauthenticated_loopback_requests() {
+        assert_eq!(guard_status(false, None, None).await, StatusCode::OK);
+        assert_eq!(
+            guard_status(false, None, Some("anything")).await,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn require_client_token_rejects_missing_and_unknown_credentials() {
+        assert_eq!(
+            guard_status(true, None, None).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            guard_status(true, None, Some("sk-whatever")).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            guard_status(true, None, Some("xfade-local-codex-deadbeef")).await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn require_client_token_accepts_a_valid_client_token() {
+        assert_eq!(
+            guard_status(true, None, Some("CLIENT")).await,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn static_auth_token_still_works_alongside_require_client_token() {
+        assert_eq!(
+            guard_status(true, Some("admin-secret"), Some("admin-secret")).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            guard_status(true, Some("admin-secret"), Some("nope")).await,
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     #[tokio::test]

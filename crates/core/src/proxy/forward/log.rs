@@ -65,7 +65,7 @@ pub(super) fn log_request_full(
         usage.cached_prompt_tokens,
         usage.cache_write_tokens,
     );
-    let _ = svc.core.db().insert_request_log(&RequestLog {
+    let request_log = RequestLog {
         ts: now_rfc3339(),
         endpoint: endpoint.to_string(),
         model: model.clone(),
@@ -85,19 +85,7 @@ pub(super) fn log_request_full(
             .map(str::to_string),
         matched_tier: log_meta.and_then(|m| m.matched_tier.clone()),
         match_layer: log_meta.and_then(|m| m.match_layer.clone()),
-    });
-    crate::sessions::record_outcome(
-        svc.core.db(),
-        session_id,
-        tool,
-        provider_id,
-        model.as_deref(),
-        usage.prompt_tokens,
-        usage.completion_tokens,
-        usage.cached_prompt_tokens,
-        usage.cache_write_tokens,
-        status != 0 && status < 400,
-    );
+    };
 
     let now_ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -128,7 +116,7 @@ pub(super) fn log_request_full(
         (domain, format!("ref:{provider_id}#unknown"))
     };
 
-    let _ = svc.core.db().insert_audit_log(&crate::store::db::AuditLog {
+    let audit_log = crate::store::db::AuditLog {
         id: 0,
         ts: now_ts,
         client_tool: tool.to_string(),
@@ -142,6 +130,29 @@ pub(super) fn log_request_full(
         prompt_tokens: usage.prompt_tokens as u64,
         completion_tokens: usage.completion_tokens as u64,
         failover_path: failover_path.map(|s| s.to_string()),
+    };
+
+    // Best-effort bookkeeping runs off the request path (see `Database::write_behind`).
+    let session_id = session_id.map(str::to_string);
+    let tool = tool.to_string();
+    let provider_id = provider_id.to_string();
+    let model = model.clone();
+    let status_ok = status != 0 && status < 400;
+    svc.core.db().write_behind(move |db| {
+        let _ = db.insert_request_log(&request_log);
+        crate::sessions::record_outcome(
+            db,
+            session_id.as_deref(),
+            &tool,
+            &provider_id,
+            model.as_deref(),
+            usage.prompt_tokens,
+            usage.completion_tokens,
+            usage.cached_prompt_tokens,
+            usage.cache_write_tokens,
+            status_ok,
+        );
+        let _ = db.insert_audit_log(&audit_log);
     });
 }
 
