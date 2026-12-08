@@ -20,6 +20,7 @@ Before tagging a release, complete this checklist:
    cargo clippy --workspace --all-targets --exclude xfade-gui -- -D warnings
    cargo test --workspace --exclude xfade-gui
    cargo deny check
+   bash scripts/e2e-test.sh   # needs jq + python3; builds target/debug/xfade
    ```
 
 ---

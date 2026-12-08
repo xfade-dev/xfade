@@ -25,7 +25,7 @@ As defined in our Trust Baseline (T8):
 
 Security-relevant areas of this project include:
 
-- **Credential Isolation & Secret Handling**: Upstream API keys are stored in the system keyring (`store/secrets.rs`) and proxy memory only. Client configuration files receive only local virtual tokens (`xf-tok-*`). Raw API keys must never be written to client config files, logs, or error events.
+- **Credential Isolation & Secret Handling**: Upstream API keys are stored in the system keyring (`store/secrets.rs`) and proxy memory only. Client configuration files receive only local virtual tokens (`xfade-local-<tool>-*`). Raw API keys must never be written to client config files, logs, or error events.
 - **Local Gateway Defense**: Inbound credential stripping (`STRIP_HEADERS`), loopback Host/Origin validation, and mandatory constant-time token authentication.
 - **Outbound Egress Guard**: Egress domain filtering to guard against SSRF, unintended redirect following, or data exfiltration.
 - **Filesystem Permissions (T7)**: Restricted owner-only file permissions (`0600` on Unix; protected owner/SYSTEM DACLs on Windows) for token databases, state, and secrets.

@@ -5,34 +5,96 @@ on:
     branches: [main]
   pull_request:
 
+# Least privilege: no job here needs to write to the repo or read secrets.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
+# Third-party actions are pinned to immutable commits (same pins as release.yml).
 jobs:
   rust:
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install Linux dependencies (dbus for keyring)
         run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
       - name: fmt
         run: cargo fmt --all -- --check
       - name: clippy
-        # --exclude xfade-gui: the Tauri GUI needs GTK/WebKit system libs only present
-        # in its macOS build job (release.yml), not on a bare ubuntu runner.
+        # --exclude xfade-gui: the Tauri GUI needs GTK/WebKit system libs and a
+        # sidecar binary; it is linted in the `gui` job below.
         run: cargo clippy --all-targets --workspace --exclude xfade-gui -- -D warnings
       - name: test
         run: cargo test --workspace --exclude xfade-gui
 
+  # End-to-end matrix against the real binary and local mock upstreams
+  # (endpoints, protocol conversion, failover, sessions, auth). No network.
+  e2e:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Install Linux dependencies (dbus for keyring, jq for the script)
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config jq
+      - name: build
+        run: cargo build -p xfade
+      - name: e2e
+        run: XFADE_BIN=target/debug/xfade bash scripts/e2e-test.sh
+
+  # Windows is a published release target (release.yml) with a native keyring
+  # backend, but had no test coverage. Informational until the first green run
+  # establishes a baseline; then drop `continue-on-error` to make it a gate.
+  windows:
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: test
+        env:
+          XFADE_SECRETS: file
+        run: cargo test -p xfade-core -p xfade
+
+  # Lint and test the Tauri backend crate, which the `rust` job excludes.
+  # Mirrors the release.yml GUI build prerequisites. Informational for the same
+  # reason as `windows`.
+  gui:
+    runs-on: macos-14
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: crates/gui/package-lock.json
+      - name: build sidecar
+        run: bash crates/gui/build-sidecar.sh
+      - name: build frontend (tauri embeds crates/gui/dist)
+        working-directory: crates/gui
+        run: npm ci && npm run build
+      - name: clippy
+        run: cargo clippy -p xfade-gui --all-targets -- -D warnings
+      - name: test
+        run: cargo test -p xfade-gui
+
   frontend:
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "24"
           cache: "npm"
@@ -54,9 +116,9 @@ jobs:
         os: [ubuntu-22.04, macos-14]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install Linux dependencies (dbus for keyring)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config netcat-openbsd

@@ -83,6 +83,32 @@ if [ "$expected" != "$actual" ]; then
 fi
 echo "xfade: checksum verified"
 
+# --- verify provenance (Sigstore) -------------------------------------------
+# A checksum only proves the download matches SHA256SUMS from the same release
+# page. The keyless Sigstore signature over SHA256SUMS proves that file was
+# produced by this repo's release workflow. Mandatory when cosign is installed;
+# set XFADE_REQUIRE_SIGNATURE=1 to also fail when it is not.
+if command -v cosign >/dev/null 2>&1; then
+  if ! curl -fsSL "${sums_url}.sigstore.json" -o "$tmpdir/SHA256SUMS.sigstore.json"; then
+    echo "xfade: could not download ${sums_url}.sigstore.json; refusing to install an unsigned release" >&2
+    exit 1
+  fi
+  if ! cosign verify-blob \
+      --bundle "$tmpdir/SHA256SUMS.sigstore.json" \
+      --certificate-identity-regexp "^https://github\.com/${REPO}/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$" \
+      --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+      "$tmpdir/SHA256SUMS" >/dev/null 2>&1; then
+    echo "xfade: Sigstore signature verification FAILED; refusing to install" >&2
+    exit 1
+  fi
+  echo "xfade: Sigstore signature verified"
+elif [ "${XFADE_REQUIRE_SIGNATURE:-0}" = "1" ]; then
+  echo "xfade: XFADE_REQUIRE_SIGNATURE=1 but cosign is not installed; refusing to install" >&2
+  exit 1
+else
+  echo "xfade: note: cosign not found; verified SHA-256 only (install cosign to verify the Sigstore signature)" >&2
+fi
+
 tar xzf "$tmpdir/xfade.tar.gz" -C "$tmpdir"
 
 # --- install ---------------------------------------------------------------

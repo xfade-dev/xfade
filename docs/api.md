@@ -65,6 +65,7 @@ xfade config                       # view global config (secrets backend, base_u
 xfade config set <key> <value>     # key: secrets|base_url|model|api|api_key
 
 xfade serve [--port 24860] [--host 127.0.0.1] [--auth-token T]            # foreground
+xfade config set require_client_token true                                # reject requests without a valid xfade-local-<tool>-* token (restart daemon to apply)
 xfade serve install [--port --host --auth-token]                          # macOS daemon install
 xfade serve uninstall | stop                                              # uninstall
 xfade serve status                                                        # query status

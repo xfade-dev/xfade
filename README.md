@@ -16,7 +16,7 @@ English | [简体中文](README.zh-CN.md)
 
 | Feature | Standard CLI Setup | Other Switchers / Proxies | xfade Gateway |
 | :--- | :--- | :--- | :--- |
-| **API Keys on Disk** | Raw plaintext in `settings.json` / `config.toml` | Raw plaintext in local configs / unencrypted DB | **Zero raw keys on disk** (client holds virtual `xf-tok-*`; real keys stay in OS Keyring) |
+| **API Keys on Disk** | Raw plaintext in `settings.json` / `config.toml` | Raw plaintext in local configs / unencrypted DB | **Zero raw keys on disk** (client holds virtual `xfade-local-<tool>-*`; real keys stay in OS Keyring) |
 | **Failover Timing** | Hard error / session exit | Blind failover on any 4xx (wastes quota) | **Pre-commit failover** (TTFT timeout, 200 error body, 429 `Retry-After`, zero replay) |
 | **Protocols** | Locked to client's native protocol | Rigid global translation | **Per-provider independent protocol** (Chat, Messages, Responses) |
 | **Added Latency (F10)** | 0 ms | 5 ms – 50 ms (Python/Node runtime) | **~0.32 ms** (Rust Axum sub-millisecond overhead) |
@@ -91,7 +91,7 @@ xfade add kimi --tool claude --protocol chat \
 
 ### 2. Switch with Credential Isolation (Default)
 
-Running `xfade use` automatically provisions a virtual local token (`xf-tok-*`) and configures your coding tool to route through the local gateway:
+Running `xfade use` automatically provisions a virtual local token (`xfade-local-<tool>-*`) and configures your coding tool to route through the local gateway:
 
 ```bash
 xfade use kimi --tool claude
