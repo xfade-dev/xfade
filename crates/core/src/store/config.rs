@@ -77,6 +77,13 @@ pub struct Config {
     /// Defaults to `60` when unset (`None`).
     #[serde(default)]
     pub idle_timeout_secs: Option<u64>,
+    /// Reject proxy requests that do not carry a valid per-tool client token
+    /// (`xfade-local-<tool>-*`, issued by `xfade use`). Off by default so plain
+    /// `curl` and unmanaged clients keep working on the loopback listener; turn
+    /// it on to stop other local processes from spending upstream keys.
+    /// Read when the proxy starts: restart the daemon after changing it.
+    #[serde(default)]
+    pub require_client_token: bool,
 }
 
 impl Default for Config {
@@ -89,6 +96,7 @@ impl Default for Config {
             keychain_allow_all: true,
             ttft_timeout_secs: None,
             idle_timeout_secs: None,
+            require_client_token: false,
         }
     }
 }
@@ -137,6 +145,7 @@ mod tests {
             keychain_allow_all: false,
             ttft_timeout_secs: Some(120),
             idle_timeout_secs: Some(90),
+            require_client_token: true,
         };
         c.save(dir.path()).unwrap();
         let loaded = Config::load(dir.path());
@@ -147,6 +156,14 @@ mod tests {
         assert!(!loaded.keychain_allow_all);
         assert_eq!(loaded.ttft_timeout_secs, Some(120));
         assert_eq!(loaded.idle_timeout_secs, Some(90));
+        assert!(loaded.require_client_token);
+    }
+
+    #[test]
+    fn require_client_token_defaults_off_for_existing_configs() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), r#"{"secrets":"file"}"#).unwrap();
+        assert!(!Config::load(dir.path()).require_client_token);
     }
 
     #[test]

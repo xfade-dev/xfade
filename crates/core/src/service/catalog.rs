@@ -1,0 +1,234 @@
+//! Provider catalog refresh and probing (`impl Core` + free probe helpers).
+
+use super::*;
+
+impl Core {
+    pub async fn refresh_provider_catalog(
+        &self,
+        provider_id: Option<&str>,
+    ) -> Result<CatalogRefreshReport> {
+        let all = self.list(None)?;
+        let filtered: Vec<Provider> = match provider_id {
+            Some(pid) => all.into_iter().filter(|p| p.id == pid).collect(),
+            None => all,
+        };
+        let targets = Self::unique_probe_targets(&filtered);
+        let mut outcomes: std::collections::BTreeMap<String, Vec<std::result::Result<(), String>>> =
+            std::collections::BTreeMap::new();
+        for p in targets {
+            let entry = outcomes.entry(p.id.clone()).or_default();
+            match self.resolve_probe_params(p) {
+                Ok((base_url, proto, key)) => {
+                    match probe_models_http(
+                        &base_url,
+                        proto,
+                        key.as_deref(),
+                        std::time::Duration::from_secs(5),
+                    )
+                    .await
+                    {
+                        Ok(models) => {
+                            self.db.upsert_provider_catalog_batch(&p.id, &models)?;
+                            entry.push(Ok(()));
+                        }
+                        Err(e) => entry.push(Err(e.to_string())),
+                    }
+                }
+                Err(e) => entry.push(Err(e.to_string())),
+            }
+        }
+        let mut per_provider = std::collections::BTreeMap::new();
+        for (id, results) in outcomes {
+            let any_ok = results.iter().any(std::result::Result::is_ok);
+            let unique_count = if any_ok {
+                self.db.list_provider_catalog(Some(&id))?.len()
+            } else {
+                0
+            };
+            per_provider.insert(id, (unique_count, results));
+        }
+        Ok(Self::aggregate_catalog_status(per_provider))
+    }
+
+    /// Deduplicate providers by `(id, base_url, protocol)` so a shared provider id
+    /// with multiple endpoint/protocol configurations probes each unique target once.
+    pub(super) fn unique_probe_targets(providers: &[Provider]) -> Vec<&Provider> {
+        let mut seen: std::collections::HashSet<(&str, Option<&str>, ProviderProtocol)> =
+            std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for p in providers {
+            if seen.insert((p.id.as_str(), p.base_url.as_deref(), p.protocol)) {
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    /// Aggregate per-(id, url, protocol) probe outcomes into one [`ProviderCatalogStatus`]
+    /// per provider id, sorted by id.
+    pub(super) fn aggregate_catalog_status(
+        per_provider: std::collections::BTreeMap<
+            String,
+            (usize, Vec<std::result::Result<(), String>>),
+        >,
+    ) -> CatalogRefreshReport {
+        let mut total_models = 0usize;
+        let mut providers = Vec::with_capacity(per_provider.len());
+        for (provider_id, (models_count, results)) in per_provider {
+            let any_ok = results.iter().any(std::result::Result::is_ok);
+            if any_ok {
+                total_models += models_count;
+                providers.push(ProviderCatalogStatus {
+                    provider_id,
+                    models_count,
+                    error: None,
+                });
+            } else {
+                let errs: Vec<String> = results
+                    .into_iter()
+                    .filter_map(std::result::Result::err)
+                    .collect();
+                providers.push(ProviderCatalogStatus {
+                    provider_id,
+                    models_count: 0,
+                    error: Some(if errs.is_empty() {
+                        "no probe targets".to_string()
+                    } else {
+                        errs.join("; ")
+                    }),
+                });
+            }
+        }
+        CatalogRefreshReport {
+            total_models,
+            providers,
+        }
+    }
+
+    /// Resolve the upstream endpoint, protocol, and optional credential needed to
+    /// probe a provider's `/v1/models` catalog out-of-band (e.g. from the TUI).
+    pub fn resolve_probe_params(
+        &self,
+        provider: &Provider,
+    ) -> std::result::Result<(String, ProviderProtocol, Option<String>), ProbeParamError> {
+        let base_url = provider
+            .base_url
+            .clone()
+            .ok_or(ProbeParamError::OfficialProvider)?;
+        if let Ok(false) = self.is_domain_allowed(&base_url) {
+            return Err(ProbeParamError::EgressBlocked);
+        }
+        // Only fall back to the global key when the provider's own key is
+        // genuinely absent. A keyring backend error (e.g. user denied/canceled
+        // the macOS Keychain prompt) must surface directly instead of popping up
+        // a second prompt for the global key.
+        let auth_key = match self.secrets().get(&provider.key_ref) {
+            Ok(key) => Some(key),
+            Err(CoreError::SecretNotFound(_)) => match self.secrets().get(GLOBAL_API_KEY_REF) {
+                Ok(key) => Some(key),
+                Err(CoreError::SecretNotFound(_)) => None,
+                Err(e) => return Err(ProbeParamError::Keyring(e.to_string())),
+            },
+            Err(e) => return Err(ProbeParamError::Keyring(e.to_string())),
+        };
+        Ok((base_url, provider.protocol, auth_key))
+    }
+}
+
+/// Error returned by [`Core::resolve_probe_params`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ProbeParamError {
+    #[error("official provider has no base_url")]
+    OfficialProvider,
+    #[error("blocked by egress policy")]
+    EgressBlocked,
+    #[error("keyring: {0}")]
+    Keyring(String),
+}
+
+/// Probe a provider's `/v1/models` endpoint and return the discovered model IDs.
+pub async fn probe_models_http(
+    base_url: &str,
+    protocol: ProviderProtocol,
+    auth_key: Option<&str>,
+    timeout: std::time::Duration,
+) -> std::result::Result<Vec<String>, String> {
+    let base = crate::adapters::with_v1_if_bare_host(base_url);
+    let url = format!("{base}/models");
+
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .map_err(|e| format!("http client: {e}"))?;
+
+    let mut req = client.get(&url);
+    if let Some(key) = auth_key {
+        req = req.header("Authorization", format!("Bearer {key}"));
+        if protocol == ProviderProtocol::Messages {
+            req = req
+                .header("x-api-key", key)
+                .header("anthropic-version", "2023-06-01");
+        }
+    }
+
+    let resp = req.send().await.map_err(|e| e.to_string())?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("HTTP {}", status.as_u16()));
+    }
+    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    parse_models_response(&bytes)
+}
+
+/// TCP connect timing for probing a provider endpoint. Returns elapsed
+/// milliseconds, or `None` when the endpoint is unreachable within `timeout`.
+pub fn probe_latency(host: &str, port: u16, timeout: std::time::Duration) -> Option<u128> {
+    use std::net::{TcpStream, ToSocketAddrs};
+    let addr = (host, port).to_socket_addrs().ok()?.next()?;
+    let start = std::time::Instant::now();
+    TcpStream::connect_timeout(&addr, timeout).ok()?;
+    Some(start.elapsed().as_millis())
+}
+
+/// Parse `host:port` out of a base URL for the TCP latency probe.
+/// Returns `None` when unparseable or the scheme has no known default port.
+pub fn probe_target(base_url: &str) -> Option<(String, u16)> {
+    let url = reqwest::Url::parse(base_url).ok()?;
+    // url::Url's host_str() brackets IPv6 literals; normalize to the bare form.
+    let host = url
+        .host_str()?
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    let port = url.port_or_known_default()?;
+    Some((host, port))
+}
+
+/// Parse model IDs from a `/v1/models` JSON payload (`{data:[{id}]}`,
+/// `{models:[...]}`, or a top-level array), preserving order and deduplicating.
+pub fn parse_models_response(bytes: &[u8]) -> std::result::Result<Vec<String>, String> {
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| format!("invalid JSON: {e}"))?;
+
+    let items = value
+        .get("data")
+        .and_then(|v| v.as_array())
+        .or_else(|| value.get("models").and_then(|v| v.as_array()))
+        .or_else(|| value.as_array())
+        .ok_or_else(|| "missing models array in response".to_string())?;
+
+    let mut seen = std::collections::HashSet::new();
+    let mut ids = Vec::new();
+    for item in items {
+        let id = item
+            .as_str()
+            .or_else(|| item.get("id").and_then(|v| v.as_str()))
+            .or_else(|| item.get("name").and_then(|v| v.as_str()));
+        if let Some(id) = id.map(str::trim).filter(|s| !s.is_empty()) {
+            if seen.insert(id.to_string()) {
+                ids.push(id.to_string());
+            }
+        }
+    }
+    Ok(ids)
+}

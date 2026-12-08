@@ -328,11 +328,30 @@ impl FileStore {
         Self { path }
     }
 
-    fn read_map(&self) -> HashMap<String, String> {
-        std::fs::read_to_string(&self.path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+    /// A missing (or empty) file is an empty store. An unreadable or corrupt
+    /// file is an error: treating it as empty would make the next `set`/`delete`
+    /// overwrite — and silently destroy — every other stored secret.
+    fn read_map(&self) -> Result<HashMap<String, String>> {
+        let s = match std::fs::read_to_string(&self.path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+            Err(e) => {
+                return Err(CoreError::Keyring(format!(
+                    "read secrets file {}: {e}",
+                    self.path.display()
+                )))
+            }
+        };
+        if s.trim().is_empty() {
+            return Ok(HashMap::new());
+        }
+        serde_json::from_str(&s).map_err(|e| {
+            CoreError::Keyring(format!(
+                "secrets file {} is corrupt ({e}); refusing to overwrite it. \
+                 Fix or remove the file and re-add the affected provider keys",
+                self.path.display()
+            ))
+        })
     }
 
     fn write_map(&self, map: &HashMap<String, String>) -> Result<()> {
@@ -348,20 +367,20 @@ impl FileStore {
 
 impl SecretStore for FileStore {
     fn set(&self, key_ref: &str, secret: &str) -> Result<()> {
-        let mut map = self.read_map();
+        let mut map = self.read_map()?;
         map.insert(key_ref.to_string(), secret.to_string());
         self.write_map(&map)
     }
 
     fn get(&self, key_ref: &str) -> Result<String> {
-        self.read_map()
+        self.read_map()?
             .get(key_ref)
             .cloned()
             .ok_or_else(|| CoreError::SecretNotFound(key_ref.to_string()))
     }
 
     fn delete(&self, key_ref: &str) -> Result<()> {
-        let mut map = self.read_map();
+        let mut map = self.read_map()?;
         map.remove(key_ref);
         self.write_map(&map)
     }
@@ -685,6 +704,39 @@ mod tests {
         assert_eq!(s.get("a/b").unwrap(), "sk-123");
         s.delete("a/b").unwrap();
         assert!(s.get("a/b").is_err());
+    }
+
+    #[test]
+    fn file_store_refuses_to_overwrite_a_corrupt_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secrets.json");
+        let corrupt = r#"{"a/b":"sk-123""#; // truncated JSON
+        std::fs::write(&path, corrupt).unwrap();
+        let s = FileStore::new(path.clone());
+
+        assert!(s.set("c/d", "sk-789").is_err());
+        assert!(s.delete("a/b").is_err());
+        let err = s.get("a/b").unwrap_err();
+        assert!(!matches!(err, CoreError::SecretNotFound(_)), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            corrupt,
+            "corrupt file must be left untouched"
+        );
+    }
+
+    #[test]
+    fn file_store_missing_or_empty_file_is_an_empty_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secrets.json");
+        let s = FileStore::new(path.clone());
+        assert!(matches!(
+            s.get("a/b").unwrap_err(),
+            CoreError::SecretNotFound(_)
+        ));
+        std::fs::write(&path, "").unwrap();
+        s.set("a/b", "sk-1").unwrap();
+        assert_eq!(s.get("a/b").unwrap(), "sk-1");
     }
 
     #[cfg(unix)]

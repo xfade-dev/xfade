@@ -7,6 +7,7 @@ pub mod forward;
 pub mod pricing;
 pub mod pricing_sync;
 pub mod robustness;
+mod sse_frame;
 #[cfg(test)]
 pub mod testsupport;
 pub mod thinking_rectifier;
@@ -68,6 +69,9 @@ pub struct ProxyService {
     pub circuit_breaker: Arc<CircuitBreaker>,
     pub timeouts: robustness::TimeoutConfig,
     pub auth_token: Option<String>,
+    /// When true (and no static `auth_token` matches), requests without a valid
+    /// per-tool client token are rejected with 401.
+    pub require_client_token: bool,
     pub host: String,
     pub port: u16,
     /// Static-order planner (Smart Fader off).
@@ -121,7 +125,9 @@ impl ProxyService {
                 }
             }
         }
-        let timeouts = robustness::TimeoutConfig::from_config(&core.config());
+        let cfg = core.config();
+        let require_client_token = cfg.require_client_token;
+        let timeouts = robustness::TimeoutConfig::from_config(&cfg);
         let client = reqwest::Client::builder()
             .connect_timeout(timeouts.connect_timeout)
             .pool_max_idle_per_host(4)
@@ -143,6 +149,7 @@ impl ProxyService {
             circuit_breaker,
             timeouts,
             auth_token: None,
+            require_client_token,
             host: "127.0.0.1".to_string(),
             port: 0,
             default_router: Arc::new(crate::router::DefaultRouter),
@@ -240,6 +247,11 @@ impl ProxyService {
         self
     }
 
+    pub fn with_require_client_token(mut self, required: bool) -> Self {
+        self.require_client_token = required;
+        self
+    }
+
     pub fn with_auth_token(mut self, token: Option<String>) -> Self {
         // An empty token means "none", never "accept an empty credential".
         self.auth_token = token.filter(|t| !t.is_empty());
@@ -270,9 +282,16 @@ impl ProxyService {
     }
 
     pub fn record_success(&self, provider_id: &str) {
+        // A persisted row only exists if this provider failed recently, so the
+        // steady state (all healthy) must not queue a DELETE per request.
+        let may_be_persisted = self.circuit_breaker.failure_count(provider_id) > 0
+            || self.circuit_breaker.state(provider_id) != CircuitState::Closed;
         self.circuit_breaker.record_success(provider_id);
-        if self.circuit_breaker.state(provider_id) == CircuitState::Closed {
-            let _ = self.core.db().delete_circuit(provider_id);
+        if may_be_persisted && self.circuit_breaker.state(provider_id) == CircuitState::Closed {
+            let id = provider_id.to_string();
+            self.core.db().write_behind(move |db| {
+                let _ = db.delete_circuit(&id);
+            });
         }
     }
 
@@ -299,7 +318,10 @@ impl ProxyService {
             fails,
             cooldown_until_secs,
         };
-        let _ = db.save_circuit(provider_id, &c);
+        let id = provider_id.to_string();
+        db.write_behind(move |db| {
+            let _ = db.save_circuit(&id, &c);
+        });
     }
 }
 

@@ -32,6 +32,146 @@ pub(crate) fn expected_sha256(sums: &str, asset: &str) -> Option<String> {
     })
 }
 
+/// OIDC issuer of the GitHub Actions identity that signs release manifests.
+const COSIGN_OIDC_ISSUER: &str = "https://token.actions.githubusercontent.com";
+
+/// Sigstore certificate identity of the workflow run that published `tag`
+/// (must match `release.yml`; see also `scripts/verify-release.sh`).
+pub(crate) fn cosign_identity(tag: &str) -> String {
+    format!(
+        "https://github.com/xfade-dev/xfade/.github/workflows/release.yml@refs/tags/v{}",
+        tag.trim_start_matches('v')
+    )
+}
+
+/// `cosign verify-blob` arguments that pin both signer identity and issuer.
+pub(crate) fn cosign_verify_args(
+    identity: &str,
+    bundle: &std::path::Path,
+    blob: &std::path::Path,
+) -> Vec<String> {
+    vec![
+        "verify-blob".into(),
+        "--bundle".into(),
+        bundle.display().to_string(),
+        "--certificate-identity".into(),
+        identity.into(),
+        "--certificate-oidc-issuer".into(),
+        COSIGN_OIDC_ISSUER.into(),
+        blob.display().to_string(),
+    ]
+}
+
+/// What to do about the Sigstore signature of `SHA256SUMS`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SignaturePolicy {
+    /// `cosign` is available: verify, and abort on failure.
+    Verify,
+    /// `cosign` is missing and not required: continue on SHA-256 alone, with a notice.
+    SkipWithNotice,
+    /// `cosign` is missing but `XFADE_REQUIRE_SIGNATURE=1`: abort.
+    Fail,
+}
+
+pub(crate) fn signature_policy(cosign_found: bool, require: bool) -> SignaturePolicy {
+    match (cosign_found, require) {
+        (true, _) => SignaturePolicy::Verify,
+        (false, false) => SignaturePolicy::SkipWithNotice,
+        (false, true) => SignaturePolicy::Fail,
+    }
+}
+
+fn find_in_path(program: &str) -> Option<std::path::PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths)
+        .map(|dir| dir.join(program))
+        .find(|candidate| candidate.is_file())
+}
+
+/// Verify the Sigstore signature over the downloaded `SHA256SUMS` so that a
+/// compromised release page cannot pair a tampered binary with a matching
+/// checksum. Uses the `cosign` CLI (keyless; no sigstore stack is linked in).
+async fn verify_sums_signature(
+    client: &reqwest::Client,
+    release: &serde_json::Value,
+    tag: &str,
+    sums: &str,
+) -> Result<(), CoreError> {
+    let require = std::env::var("XFADE_REQUIRE_SIGNATURE").is_ok_and(|v| v == "1");
+    let cosign = find_in_path("cosign");
+    match signature_policy(cosign.is_some(), require) {
+        SignaturePolicy::SkipWithNotice => {
+            eprintln!(
+                "xfade: note: `cosign` not found; verified SHA-256 only. Install cosign to also \
+                 verify the release's Sigstore signature (or set XFADE_REQUIRE_SIGNATURE=1 to \
+                 make that mandatory)"
+            );
+            return Ok(());
+        }
+        SignaturePolicy::Fail => {
+            return Err(CoreError::Proxy(
+                "XFADE_REQUIRE_SIGNATURE=1 but `cosign` is not installed; refusing to update"
+                    .into(),
+            ));
+        }
+        SignaturePolicy::Verify => {}
+    }
+    let cosign = cosign.expect("policy Verify implies cosign was found");
+
+    let bundle_url = release
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .and_then(|a| {
+            a.iter().find(|a| {
+                a.get("name").and_then(|n| n.as_str()) == Some("SHA256SUMS.sigstore.json")
+            })
+        })
+        .and_then(|a| a.get("browser_download_url").and_then(|u| u.as_str()))
+        .ok_or_else(|| {
+            CoreError::Proxy(format!(
+                "release {tag} has no SHA256SUMS.sigstore.json; refusing to install an unsigned release"
+            ))
+        })?;
+    let bundle = client
+        .get(bundle_url)
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| CoreError::Proxy(format!("download signature bundle: {e}")))?
+        .bytes()
+        .await
+        .map_err(|e| CoreError::Proxy(format!("download signature bundle: {e}")))?;
+
+    let dir = std::env::temp_dir().join(format!("xfade-sig-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let result = (|| {
+        let sums_path = dir.join("SHA256SUMS");
+        let bundle_path = dir.join("SHA256SUMS.sigstore.json");
+        std::fs::write(&sums_path, sums)?;
+        std::fs::write(&bundle_path, &bundle)?;
+        let out = std::process::Command::new(&cosign)
+            .args(cosign_verify_args(
+                &cosign_identity(tag),
+                &bundle_path,
+                &sums_path,
+            ))
+            .output()
+            .map_err(|e| CoreError::Proxy(format!("run cosign: {e}")))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(CoreError::Proxy(format!(
+                "Sigstore signature verification FAILED for release {tag}; aborting update: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )))
+        }
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    result?;
+    println!("xfade: Sigstore signature verified");
+    Ok(())
+}
+
 /// Whether `exe` is managed by Homebrew rather than a self-updateable install.
 /// Homebrew installs are symlinks into `<prefix>/Cellar/...`; replacing them in
 /// place breaks `brew`'s view of the package, so `self-update` must refuse.
@@ -127,6 +267,7 @@ pub(crate) fn self_update() -> Result<(), CoreError> {
             .text()
             .await
             .map_err(|e| CoreError::Proxy(format!("download SHA256SUMS: {e}")))?;
+        verify_sums_signature(&client, &resp, tag, &sums).await?;
         let expected = expected_sha256(&sums, &asset).ok_or_else(|| {
             CoreError::Proxy(format!(
                 "'{asset}' is not listed in SHA256SUMS; refusing to install"

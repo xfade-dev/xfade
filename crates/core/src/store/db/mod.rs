@@ -59,7 +59,7 @@ pub struct SessionRow {
     pub first_prompt: Option<String>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct AuditLog {
     pub id: i64,
     pub ts: u64,
@@ -249,6 +249,8 @@ pub const MAX_SESSION_ROWS: i64 = 50_000;
 pub struct Database {
     conn: std::sync::Arc<Mutex<Connection>>,
     routing_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Background queue for best-effort writes (see `writer.rs`).
+    writer: std::sync::Arc<writer::WriteBehind>,
 }
 
 /// Proxy route config: primary→fallback route list, model override, target protocol.
@@ -295,12 +297,17 @@ impl Database {
         conn.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;",
         )?;
-        let db = Self {
-            conn: std::sync::Arc::new(Mutex::new(conn)),
-            routing_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        };
+        let db = Self::from_connection(conn);
         db.migrate()?;
         Ok(db)
+    }
+
+    fn from_connection(conn: Connection) -> Self {
+        Self {
+            conn: std::sync::Arc::new(Mutex::new(conn)),
+            routing_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            writer: std::sync::Arc::new(writer::WriteBehind::default()),
+        }
     }
 
     pub fn open_in_dir(dir: &Path) -> Result<Self> {
@@ -308,10 +315,7 @@ impl Database {
     }
 
     pub fn open_memory() -> Result<Self> {
-        let db = Self {
-            conn: std::sync::Arc::new(Mutex::new(Connection::open_in_memory()?)),
-            routing_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        };
+        let db = Self::from_connection(Connection::open_in_memory()?);
         db.migrate()?;
         Ok(db)
     }
@@ -349,6 +353,7 @@ mod sessions;
 mod snapshots;
 mod tier_routes;
 mod tokens;
+mod writer;
 
 #[cfg(test)]
 mod tests;

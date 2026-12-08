@@ -1390,10 +1390,7 @@ fn test_model_pricing_table_migration_from_single_pk() {
             INSERT INTO model_pricing VALUES ('old-model', 100, 200, 10, 20, 'synced', '2026-01-01');",
         ).unwrap();
 
-    let db = Database {
-        conn: std::sync::Arc::new(std::sync::Mutex::new(conn)),
-        routing_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-    };
+    let db = Database::from_connection(conn);
     db.migrate().unwrap();
 
     // Check compound primary key is now active

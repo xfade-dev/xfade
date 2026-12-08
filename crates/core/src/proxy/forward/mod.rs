@@ -70,6 +70,74 @@ use log::*;
 use resolve::*;
 use stream::*;
 
+/// Resolve the conversation's session and, when enabled, inject a pending
+/// handover into the payload. Blocking (SQLite / git); call via `spawn_blocking`.
+fn prepare_session(
+    svc: &ProxyService,
+    endpoint: &'static str,
+    headers: &HeaderMap,
+    parsed: &mut Option<serde_json::Value>,
+    body: &mut Bytes,
+) -> (Option<String>, Option<i64>) {
+    // Conversation identity: hash the opener (system + first user turn) and
+    // reuse the session when the fingerprint matches one started recently.
+    let session_id = parsed.as_ref().and_then(|v| {
+        let opener = crate::sessions::opener_text(v, endpoint);
+        if opener.is_empty() {
+            return None;
+        }
+        let fp = crate::sessions::fingerprint(&opener, endpoint);
+        crate::sessions::resolve_session(svc.core.db(), &fp, &opener)
+    });
+
+    // Opt-in L3: inject pending handover as user-level data (never system).
+    let mut injected_handover: Option<i64> = None;
+    let auto_inject = svc
+        .core
+        .db()
+        .handover_auto_inject_enabled()
+        .unwrap_or(false);
+    if auto_inject {
+        let cutoff = crate::sessions::cutoff_rfc3339(crate::sessions::SESSION_STICKY_WINDOW_SECS);
+        if let Ok(Some(handover)) = svc
+            .core
+            .db()
+            .find_pending_handover(session_id.as_deref(), &cutoff)
+        {
+            if let Some(parsed_val) = parsed.as_mut() {
+                let header_root = headers
+                    .get("x-xfade-project-root")
+                    .and_then(|v| v.to_str().ok());
+                let root =
+                    crate::sessions::handover::resolve_project_root(svc.core.db(), header_root);
+                let mut brief = crate::sessions::handover::collect_handover_for(
+                    svc.core.db(),
+                    &root,
+                    crate::sessions::handover::DEFAULT_MAX_DIFF_CHARS,
+                    session_id.as_deref(),
+                );
+                if brief.model.is_none() {
+                    brief.model = handover.from_model.clone();
+                }
+                brief.session_id = session_id.clone();
+                let xml = brief
+                    .to_injection_xml(handover.from_model.as_deref(), handover.to_model.as_deref());
+                if crate::sessions::handover::inject_handover_into_payload(
+                    parsed_val, endpoint, &xml,
+                ) {
+                    if let Ok(new_bytes) = serde_json::to_vec(parsed_val) {
+                        *body = Bytes::from(new_bytes);
+                    }
+                    // Marked only after the upstream accepts the request, so
+                    // a failed attempt does not burn the handover.
+                    injected_handover = Some(handover.id);
+                }
+            }
+        }
+    }
+    (session_id, injected_handover)
+}
+
 pub async fn handle(
     State(svc): State<Arc<ProxyService>>,
     identity: Option<axum::extract::Extension<ClientIdentity>>,
@@ -97,62 +165,27 @@ pub async fn handle(
                 None
             }
         });
-    // Conversation identity: hash the opener (system + first user turn) and
-    // reuse the session when the fingerprint matches one started recently.
-    let session_id = parsed.as_ref().and_then(|v| {
-        let opener = crate::sessions::opener_text(v, endpoint);
-        if opener.is_empty() {
-            return None;
-        }
-        let fp = crate::sessions::fingerprint(&opener, endpoint);
-        crate::sessions::resolve_session(svc.core.db(), &fp, &opener)
-    });
-
-    // Opt-in L3: inject pending handover as user-level data (never system).
-    let mut injected_handover: Option<i64> = None;
-    let auto_inject = svc
-        .core
-        .db()
-        .handover_auto_inject_enabled()
-        .unwrap_or(false);
-    if auto_inject {
-        let cutoff = crate::sessions::cutoff_rfc3339(crate::sessions::SESSION_STICKY_WINDOW_SECS);
-        if let Ok(Some(handover)) = svc
-            .core
-            .db()
-            .find_pending_handover(session_id.as_deref(), &cutoff)
-        {
-            if let Some(ref mut parsed_val) = parsed {
-                let header_root = headers
-                    .get("x-xfade-project-root")
-                    .and_then(|v| v.to_str().ok());
-                let root =
-                    crate::sessions::handover::resolve_project_root(svc.core.db(), header_root);
-                let mut brief = crate::sessions::handover::collect_handover_for(
-                    svc.core.db(),
-                    &root,
-                    crate::sessions::handover::DEFAULT_MAX_DIFF_CHARS,
-                    session_id.as_deref(),
-                );
-                if brief.model.is_none() {
-                    brief.model = handover.from_model.clone();
-                }
-                brief.session_id = session_id.clone();
-                let xml = brief
-                    .to_injection_xml(handover.from_model.as_deref(), handover.to_model.as_deref());
-                if crate::sessions::handover::inject_handover_into_payload(
-                    parsed_val, endpoint, &xml,
-                ) {
-                    if let Ok(new_bytes) = serde_json::to_vec(parsed_val) {
-                        body = Bytes::from(new_bytes);
-                    }
-                    // Marked only after the upstream accepts the request, so
-                    // a failed attempt does not burn the handover.
-                    injected_handover = Some(handover.id);
-                }
+    // Session resolution and handover injection are synchronous SQLite work
+    // (plus git inspection); keep them off the async worker threads.
+    let (session_id, injected_handover, parsed, body) = {
+        let svc = svc.clone();
+        let headers = headers.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            let (session_id, injected_handover) =
+                prepare_session(&svc, endpoint, &headers, &mut parsed, &mut body);
+            (session_id, injected_handover, parsed, body)
+        });
+        match task.await {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[xfade] session preparation task failed: {e}");
+                return Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .body(Body::from("internal error"))
+                    .unwrap();
             }
         }
-    }
+    };
     let mut resp = forward_with_failover(
         &svc,
         "POST",
@@ -167,11 +200,15 @@ pub async fn handle(
     .await;
     if let Some(id) = injected_handover {
         if resp.status().is_success() {
-            let _ = svc.core.db().mark_handover_injected(
-                id,
-                session_id.as_deref().unwrap_or(""),
-                &crate::sessions::now_rfc3339(),
-            );
+            let svc = svc.clone();
+            let sid = session_id.clone().unwrap_or_default();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ =
+                    svc.core
+                        .db()
+                        .mark_handover_injected(id, &sid, &crate::sessions::now_rfc3339());
+            })
+            .await;
         }
     }
     // Surface the session id so clients/tools can correlate requests.

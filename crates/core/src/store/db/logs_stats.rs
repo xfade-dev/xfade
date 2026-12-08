@@ -3,6 +3,7 @@ use super::*;
 impl Database {
     /// List recently unmatched models from `request_logs` within the last `days`.
     pub fn list_recent_unmatched_models(&self, days: u32) -> Result<Vec<UnmatchedModelSummary>> {
+        self.flush_writes();
         let cutoff = (OffsetDateTime::now_utc() - time::Duration::days(days as i64))
             .format(&Rfc3339)
             .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string());
@@ -34,6 +35,7 @@ impl Database {
         &self,
         days: u32,
     ) -> Result<std::collections::BTreeMap<String, Vec<String>>> {
+        self.flush_writes();
         let cutoff = (OffsetDateTime::now_utc() - time::Duration::days(days as i64))
             .format(&Rfc3339)
             .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string());
@@ -112,6 +114,7 @@ impl Database {
         by: StatsGroupBy,
         tool: Option<&ToolKind>,
     ) -> Result<Vec<StatsRow>> {
+        self.flush_writes();
         let group_expr = match by {
             StatsGroupBy::Provider => "provider_id",
             StatsGroupBy::Model => "COALESCE(model, '(unknown)')",
@@ -155,6 +158,7 @@ impl Database {
 
     /// Read the most recent `limit` request logs (reverse insertion order). Used for test assertions.
     pub fn recent_request_logs(&self, limit: usize) -> Result<Vec<RequestLog>> {
+        self.flush_writes();
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT ts, endpoint, model, provider_id, tool, status, prompt_tokens, completion_tokens, cached_prompt_tokens, cache_write_tokens, duration_ms, error, session_id, cost_usd_micros, route_match_status, matched_tier, match_layer
@@ -212,6 +216,7 @@ impl Database {
 
     /// Read the most recent `limit` audit logs, optionally filtered by `tool`.
     pub fn recent_audit_logs(&self, limit: usize, tool: Option<&str>) -> Result<Vec<AuditLog>> {
+        self.flush_writes();
         let conn = self.conn();
         let (sql, param) = match tool {
             Some(t) => (
@@ -255,6 +260,7 @@ impl Database {
 
     /// Export audit logs optionally starting from a timestamp.
     pub fn export_audit_logs(&self, since_ts: Option<u64>) -> Result<Vec<AuditLog>> {
+        self.flush_writes();
         let conn = self.conn();
         let sql = match since_ts {
             Some(_) => "SELECT id, ts, client_tool, client_token_id, provider_id, upstream_domain, upstream_model, key_ref, status_code, duration_ms, prompt_tokens, completion_tokens, failover_path

@@ -1,0 +1,657 @@
+use super::*;
+
+#[test]
+fn basic_text_request() {
+    let inp = br#"{"model":"claude-sonnet-4-6","max_tokens":100,"messages":[{"role":"user","content":"hi"}]}"#;
+    let out = request_anthropic_to_openai(inp, Some("gpt-5.6-luna")).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["model"], "gpt-5.6-luna");
+    assert_eq!(v["max_tokens"], 100);
+    assert_eq!(v["messages"][0]["role"], "user");
+    assert_eq!(v["messages"][0]["content"], "hi");
+}
+
+#[test]
+fn system_string_to_message() {
+    let inp = br#"{"model":"m","max_tokens":1,"system":"you are nice","messages":[{"role":"user","content":"x"}]}"#;
+    let out = request_anthropic_to_openai(inp, None).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["messages"][0]["role"], "system");
+    assert_eq!(v["messages"][0]["content"], "you are nice");
+    assert_eq!(v["messages"][1]["content"], "x");
+}
+
+#[test]
+fn tool_use_and_result_roundtrip() {
+    let inp = br#"{"model":"m","max_tokens":1,"messages":[
+        {"role":"user","content":"list files"},
+        {"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"ls","input":{"path":"/"}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"file1\nfile2"}]}
+    ]}"#;
+    let out = request_anthropic_to_openai(inp, None).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    // assistant message should have tool_calls
+    let asst = &v["messages"][1];
+    assert_eq!(asst["role"], "assistant");
+    assert_eq!(asst["tool_calls"][0]["id"], "t1");
+    assert_eq!(asst["tool_calls"][0]["function"]["name"], "ls");
+    assert_eq!(
+        asst["tool_calls"][0]["function"]["arguments"],
+        r#"{"path":"/"}"#
+    );
+    // tool_result → role=tool message
+    let tool_msg = &v["messages"][2];
+    assert_eq!(tool_msg["role"], "tool");
+    assert_eq!(tool_msg["tool_call_id"], "t1");
+    assert_eq!(tool_msg["content"], "file1\nfile2");
+}
+
+#[test]
+fn tools_definition_conversion() {
+    let inp = br#"{"model":"m","max_tokens":1,"tools":[{"name":"ls","description":"list","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}],"messages":[{"role":"user","content":"x"}]}"#;
+    let out = request_anthropic_to_openai(inp, None).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["tools"][0]["type"], "function");
+    assert_eq!(v["tools"][0]["function"]["name"], "ls");
+    assert_eq!(v["tools"][0]["function"]["parameters"]["type"], "object");
+}
+
+#[test]
+fn tool_choice_mapping() {
+    let inp = br#"{"model":"m","max_tokens":1,"tool_choice":{"type":"any"},"messages":[{"role":"user","content":"x"}]}"#;
+    let out = request_anthropic_to_openai(inp, None).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["tool_choice"], "required");
+}
+
+// ----- C3: response-side conversion tests -----
+
+#[test]
+fn non_stream_response_with_tool_use() {
+    let inp = br#"{"id":"r1","model":"gpt-x","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"t1","type":"function","function":{"name":"ls","arguments":"{\"path\":\"/\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":5,"completion_tokens":10}}"#;
+    let out = response_openai_to_anthropic(inp, "claude-sonnet-4-6").unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["type"], "message");
+    assert_eq!(v["role"], "assistant");
+    assert_eq!(v["model"], "claude-sonnet-4-6");
+    assert_eq!(v["content"][0]["type"], "tool_use");
+    assert_eq!(v["content"][0]["id"], "t1");
+    assert_eq!(v["content"][0]["name"], "ls");
+    assert_eq!(v["content"][0]["input"]["path"], "/");
+    assert_eq!(v["stop_reason"], "tool_use");
+    assert_eq!(v["usage"]["input_tokens"], 5);
+    assert_eq!(v["usage"]["output_tokens"], 10);
+}
+
+#[test]
+fn non_stream_text_response() {
+    let inp = br#"{"id":"r1","model":"gpt-x","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#;
+    let out = response_openai_to_anthropic(inp, "m").unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["content"][0]["type"], "text");
+    assert_eq!(v["content"][0]["text"], "hello");
+    assert_eq!(v["stop_reason"], "end_turn");
+}
+
+#[tokio::test]
+async fn stream_text_passthrough() {
+    // OpenAI chunks: role+content "h", content "i", finish stop
+    let chunks = vec![
+        ok_chunk(br#"{"choices":[{"delta":{"role":"assistant","content":"h"}}]}"#),
+        ok_chunk(br#"{"choices":[{"delta":{"content":"i"}}]}"#),
+        ok_chunk(br#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":2}}"#),
+    ];
+    let stream = futures::stream::iter(chunks.into_iter().map(Ok));
+    let out_bytes = collect_stream(stream_openai_to_anthropic(stream, "m".into())).await;
+    let s = String::from_utf8(out_bytes).unwrap();
+    assert!(s.contains("message_start"));
+    assert!(s.contains("content_block_start"));
+    assert!(s.contains(r#""text":"h","type":"text_delta""#));
+    assert!(s.contains(r#""text":"i","type":"text_delta""#));
+    assert!(s.contains("content_block_stop"));
+    assert!(s.contains("message_delta"));
+    assert!(s.contains("message_stop"));
+    assert!(s.contains(r#""output_tokens":2"#));
+}
+
+#[tokio::test]
+async fn stream_emits_message_start_exactly_once() {
+    // Regression for the duplicate `message_start` bug: a role-only frame
+    // and an empty-content frame (in one chunk), followed by a content
+    // chunk, must still emit `message_start` exactly once. Previously the
+    // phase stayed `Initial` across these frames and each one re-emitted
+    // message_start.
+    let first = b"data: {\"id\":\"r1\",\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n\
+                 data: {\"choices\":[{\"delta\":{\"content\":\"\"}}]}\n\n";
+    let chunks: Vec<std::io::Result<Bytes>> = vec![
+        Ok(Bytes::from(first.to_vec())),
+        Ok(ok_chunk(br#"{"choices":[{"delta":{"content":"hi"}}]}"#)),
+        Ok(ok_chunk(br#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":2}}"#)),
+    ];
+    let stream = futures::stream::iter(chunks);
+    let out_bytes = collect_stream(stream_openai_to_anthropic(stream, "m".into())).await;
+    let s = String::from_utf8(out_bytes).unwrap();
+    assert_eq!(
+        s.matches("event: message_start").count(),
+        1,
+        "expected exactly one message_start, got:\n{s}"
+    );
+    assert_eq!(
+        s.matches("event: content_block_start").count(),
+        1,
+        "expected exactly one content_block_start, got:\n{s}"
+    );
+    assert!(s.contains(r#""text":"hi","type":"text_delta""#));
+    assert!(s.contains("event: message_stop"));
+}
+
+#[tokio::test]
+async fn stream_tool_use_aggregation() {
+    // tool_calls arguments fragments: "{\"pa" + `th":"/"}`, joined into `{"path":"/"}`
+    let chunks = vec![
+        ok_chunk(br#"{"choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"t1","type":"function","function":{"name":"ls","arguments":"{\"pa"}}]}}]}"#),
+        ok_chunk(br#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"th\":\"/\"}"}}]}}]}"#),
+        ok_chunk(br#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":3}}"#),
+    ];
+    let stream = futures::stream::iter(chunks.into_iter().map(Ok));
+    let out_bytes = collect_stream(stream_openai_to_anthropic(stream, "m".into())).await;
+    let s = String::from_utf8(out_bytes).unwrap();
+    // should have a content_block_start tool_use
+    assert!(s.contains(r#""type":"tool_use""#));
+    assert!(s.contains(r#""id":"t1""#));
+    assert!(s.contains(r#""name":"ls""#));
+    // aggregated full JSON emitted in one shot
+    assert!(s.contains(r#""input_json_delta""#));
+    assert!(s.contains(r#""partial_json":"{\"path\":\"/\"}""#));
+    assert!(s.contains("content_block_stop"));
+    assert!(s.contains(r#""stop_reason":"tool_use""#));
+}
+
+#[tokio::test]
+async fn stream_text_then_tool_assigns_sequential_indexes_and_spec_stop_frames() {
+    // Regression: the OpenAI tool index (0) used to collide with the text
+    // block's index 0, and content_block_stop carried an empty payload.
+    let chunks = vec![
+        ok_chunk(br#"{"choices":[{"delta":{"role":"assistant","content":"hi"}}]}"#),
+        ok_chunk(br#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"t1","type":"function","function":{"name":"ls","arguments":"{\"path\":\"/\"}"}}]}}]}"#),
+        ok_chunk(br#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#),
+    ];
+    let out_bytes = collect_stream(stream_openai_to_anthropic(
+        futures::stream::iter(chunks.into_iter().map(Ok)),
+        "m".into(),
+    ))
+    .await;
+    let s = String::from_utf8(out_bytes).unwrap();
+    let lines: Vec<&str> = s.lines().collect();
+
+    // text block opens at index 0, tool_use block at index 1 — no collision
+    assert!(lines
+        .iter()
+        .any(|l| l.contains(r#""type":"content_block_start""#)
+            && l.contains(r#""type":"text""#)
+            && l.contains(r#""index":0"#)));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains(r#""type":"content_block_start""#)
+            && l.contains(r#""type":"tool_use""#)
+            && l.contains(r#""index":1"#)));
+
+    // every content_block_stop carries type + index (Anthropic spec),
+    // one stop for each of the two blocks
+    let stops: Vec<&str> = lines
+        .iter()
+        .filter(|l| l.contains(r#""type":"content_block_stop""#))
+        .copied()
+        .collect();
+    assert_eq!(stops.len(), 2, "expected stops for text + tool blocks");
+    assert_eq!(
+        stops.iter().filter(|l| l.contains(r#""index":0"#)).count(),
+        1
+    );
+    assert_eq!(
+        stops.iter().filter(|l| l.contains(r#""index":1"#)).count(),
+        1
+    );
+
+    // the aggregated tool arguments stay attached to the tool block
+    assert!(lines
+        .iter()
+        .any(|l| l.contains(r#""input_json_delta""#) && l.contains(r#""index":1"#)));
+}
+
+#[test]
+fn responses_request_basic() {
+    let inp = br#"{"model":"gpt-x","instructions":"be brief","stream":true,
+"max_output_tokens":100,
+"input":[
+  {"type":"message","role":"developer","content":[{"type":"input_text","text":"rules"}]},
+  {"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},
+  {"type":"function_call","name":"ls","arguments":"{\"path\":\"/\"}","call_id":"c1"},
+  {"type":"function_call_output","call_id":"c1","output":"file1"},
+  {"type":"reasoning","summary":[]}
+],
+"tools":[{"type":"function","name":"ls","description":"list","parameters":{"type":"object"},"strict":true}],
+"tool_choice":"auto","parallel_tool_calls":false,
+"reasoning":{"effort":"low"},"store":false}"#;
+    let out = request_responses_to_chat(inp, Some("glm-5-2")).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["model"], "glm-5-2");
+    assert_eq!(v["max_tokens"], 100);
+    assert_eq!(v["tool_choice"], "auto");
+    assert_eq!(v["parallel_tool_calls"], false);
+    assert!(v.get("reasoning").is_none());
+    assert!(v.get("store").is_none());
+    // instructions → system; developer → system
+    assert_eq!(v["messages"][0]["role"], "system");
+    assert_eq!(v["messages"][0]["content"], "be brief");
+    assert_eq!(v["messages"][1]["role"], "system");
+    assert_eq!(v["messages"][1]["content"], "rules");
+    assert_eq!(v["messages"][2]["content"], "hi");
+    // function_call → assistant tool_calls
+    assert_eq!(v["messages"][3]["tool_calls"][0]["id"], "c1");
+    assert_eq!(v["messages"][3]["tool_calls"][0]["function"]["name"], "ls");
+    // function_call_output → tool message
+    assert_eq!(v["messages"][4]["role"], "tool");
+    assert_eq!(v["messages"][4]["tool_call_id"], "c1");
+    assert_eq!(v["messages"][4]["content"], "file1");
+    // tools mapped to chat shape
+    assert_eq!(v["tools"][0]["function"]["name"], "ls");
+    assert!(v["tools"][0].get("strict").is_none());
+}
+
+#[tokio::test]
+async fn stream_chat_to_responses_text_and_tool() {
+    let chunks = vec![
+        ok_chunk(br#"{"id":"chatcmpl-1","choices":[{"delta":{"role":"assistant","content":"He"}}]}"#),
+        ok_chunk(br#"{"id":"chatcmpl-1","choices":[{"delta":{"content":"llo"}}]}"#),
+        ok_chunk(br#"{"id":"chatcmpl-1","choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"ls","arguments":"{\"pa"}}]}}]}"#),
+        ok_chunk(br#"{"id":"chatcmpl-1","choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"th\":\"/\"}"}}]}}]}"#),
+        ok_chunk(br#"{"id":"chatcmpl-1","choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3,"completion_tokens":5,"total_tokens":8}}"#),
+    ];
+    let out_bytes = collect_stream(stream_chat_to_responses(
+        futures::stream::iter(chunks.into_iter().map(Ok)),
+        "m".into(),
+    ))
+    .await;
+    let s = String::from_utf8(out_bytes).unwrap();
+
+    // event sequence: created → text deltas → message item → function_call item → completed
+    let created = s.find("response.created").unwrap();
+    let delta = s.find("response.output_text.delta").unwrap();
+    let msg_done = s.find("response.output_item.done").unwrap();
+    let completed = s.find("response.completed").unwrap();
+    assert!(created < delta && delta < msg_done && msg_done < completed);
+
+    assert!(s.contains(r#""delta":"He""#));
+    assert!(s.contains(r#""delta":"llo""#));
+    // message item carries the full text
+    assert!(
+        s.contains(r#""content":[{"type":"output_text","text":"Hello"}]}"#) || {
+            // key order may differ under BTreeMap; check both parts on one item line
+            s.lines()
+                .any(|l| l.contains(r#""type":"message""#) && l.contains(r#""text":"Hello""#))
+        }
+    );
+    // function_call item carries call_id, name and the full aggregated arguments
+    assert!(s.lines().any(|l| l.contains(r#""type":"function_call""#)
+        && l.contains(r#""call_id":"c1""#)
+        && l.contains(r#""name":"ls""#)
+        && l.contains(r#""arguments":"{\"path\":\"/\"}""#)));
+    // completed carries the usage block and the real model
+    assert!(s.lines().any(|l| l.contains("response.completed")
+        && l.contains(r#""input_tokens":3"#)
+        && l.contains(r#""output_tokens":5"#)));
+    assert!(s
+        .lines()
+        .any(|l| l.contains("response.completed") && l.contains(r#""model":"m""#)));
+}
+
+#[tokio::test]
+async fn stream_chat_to_responses_upstream_error_propagates_err() {
+    use futures::StreamExt;
+    let chunks: Vec<std::io::Result<Bytes>> = vec![
+        Ok(ok_chunk(
+            br#"{"id":"chatcmpl-1","choices":[{"delta":{"content":"hi"}}]}"#,
+        )),
+        Err(std::io::Error::other("connection reset")),
+    ];
+    let mut s = Box::pin(stream_chat_to_responses(
+        futures::stream::iter(chunks),
+        "m".into(),
+    ));
+    let mut got_err = false;
+    while let Some(item) = s.next().await {
+        if item.is_err() {
+            got_err = true;
+            break;
+        }
+    }
+    assert!(
+        got_err,
+        "expected upstream error to propagate to robust stream wrapper"
+    );
+}
+
+#[tokio::test]
+async fn stream_chat_to_responses_ignores_frames_after_finish() {
+    // Some gateways send trailing frames past finish_reason.
+    let chunks = vec![
+        ok_chunk(br#"{"id":"c1","choices":[{"delta":{"content":"a"}}]}"#),
+        ok_chunk(br#"{"id":"c1","choices":[{"delta":{},"finish_reason":"stop"}]}"#),
+        ok_chunk(br#"{"id":"c1","choices":[{"delta":{"content":"LATE"}}]}"#),
+    ];
+    let out_bytes = collect_stream(stream_chat_to_responses(
+        futures::stream::iter(chunks.into_iter().map(Ok)),
+        "m".into(),
+    ))
+    .await;
+    let s = String::from_utf8(out_bytes).unwrap();
+    let completed = s.find("response.completed").unwrap();
+    assert!(!s[completed..].contains("LATE"), "body: {s}");
+}
+
+#[tokio::test]
+async fn stream_anthropic_upstream_error_propagates_err() {
+    use futures::StreamExt;
+    let chunks: Vec<std::io::Result<Bytes>> = vec![
+        Ok(ok_chunk(br#"{"choices":[{"delta":{"content":"hi"}}]}"#)),
+        Err(std::io::Error::other("connection reset")),
+    ];
+    let mut s = Box::pin(stream_openai_to_anthropic(
+        futures::stream::iter(chunks),
+        "m".into(),
+    ));
+    let mut got_err = false;
+    while let Some(item) = s.next().await {
+        if item.is_err() {
+            got_err = true;
+            break;
+        }
+    }
+    assert!(
+        got_err,
+        "expected upstream error to propagate to robust stream wrapper"
+    );
+}
+
+/// Build a `data: <bytes>\n\n` SSE frame as `Bytes` for testing.
+fn ok_chunk(bytes: &[u8]) -> Bytes {
+    let mut frame = b"data: ".to_vec();
+    frame.extend_from_slice(bytes);
+    frame.extend_from_slice(b"\n\n");
+    Bytes::from(frame)
+}
+
+/// Collect all items from a stream of `Result<Bytes, io::Error>` into a single `Vec<u8>`.
+async fn collect_stream<S>(stream: S) -> Vec<u8>
+where
+    S: futures::Stream<Item = std::io::Result<Bytes>>,
+{
+    use futures::StreamExt;
+    let mut out = Vec::new();
+    let mut s = Box::pin(stream);
+    while let Some(chunk_res) = s.next().await {
+        if let Ok(chunk) = chunk_res {
+            out.extend_from_slice(&chunk);
+        }
+    }
+    out
+}
+
+#[test]
+fn test_request_chat_to_responses_conversion() {
+    let chat_req = serde_json::json!({
+        "model": "gpt-4o",
+        "messages": [
+            {"role": "system", "content": "Be concise"},
+            {"role": "user", "content": "Hello"}
+        ],
+        "temperature": 0.7,
+        "stream": true
+    });
+    let bytes = serde_json::to_vec(&chat_req).unwrap();
+    let res_bytes = request_chat_to_responses(&bytes, Some("gpt-4o-mini")).unwrap();
+    let val: serde_json::Value = serde_json::from_slice(&res_bytes).unwrap();
+    assert_eq!(val["model"], "gpt-4o-mini");
+    assert!(val.get("input").is_some());
+    assert_eq!(val["input"][0]["role"], "system");
+    assert_eq!(val["input"][1]["content"], "Hello");
+}
+
+#[test]
+fn test_response_responses_to_chat_conversion() {
+    let resp_json = serde_json::json!({
+        "id": "resp-123",
+        "model": "gpt-4o",
+        "output": [
+            {
+                "type": "message",
+                "content": [{"type": "output_text", "text": "Hello world!"}]
+            },
+            {
+                "type": "function_call",
+                "id": "fc-1",
+                "call_id": "call_abc",
+                "name": "lookup",
+                "arguments": "{\"query\":\"test\"}"
+            }
+        ],
+        "usage": {
+            "input_tokens": 15,
+            "output_tokens": 25,
+            "total_tokens": 40
+        }
+    });
+    let bytes = serde_json::to_vec(&resp_json).unwrap();
+    let chat_bytes = response_responses_to_chat(&bytes, "gpt-4o").unwrap();
+    let val: serde_json::Value = serde_json::from_slice(&chat_bytes).unwrap();
+    assert_eq!(val["id"], "resp-123");
+    assert_eq!(val["choices"][0]["message"]["role"], "assistant");
+    assert_eq!(val["choices"][0]["message"]["content"], "Hello world!");
+    assert_eq!(val["choices"][0]["finish_reason"], "tool_calls");
+    assert_eq!(
+        val["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+        "lookup"
+    );
+    assert_eq!(val["usage"]["prompt_tokens"], 15);
+    assert_eq!(val["usage"]["completion_tokens"], 25);
+}
+
+#[tokio::test]
+async fn test_stream_responses_to_chat_with_incremental_tool_deltas() {
+    use futures::StreamExt;
+    let frames = vec![
+        "event: response.output_item.added\ndata: {\"item\": {\"id\": \"call_1\", \"type\": \"function_call\", \"name\": \"get_weather\"}}\n\n",
+        "event: response.function_call_arguments.delta\ndata: {\"item_id\": \"call_1\", \"delta\": \"{\\\"loc\"}\n\n",
+        "event: response.function_call_arguments.delta\ndata: {\"item_id\": \"call_1\", \"delta\": \"\\\": \\\"Tokyo\\\"}\"}\n\n",
+        "event: response.output_item.done\ndata: {\"item\": {\"id\": \"call_1\", \"type\": \"function_call\", \"arguments\": \"{\\\"loc\\\": \\\"Tokyo\\\"}\"}}\n\n",
+        "event: response.done\ndata: {\"response\": {\"status\": \"completed\"}}\n\n",
+    ];
+    let stream = futures::stream::iter(frames.into_iter().map(|s| Ok(Bytes::from(s))));
+    let out = stream_responses_to_chat(stream, "gpt-4o".into());
+    let chunks: Vec<Bytes> = out.map(|r| r.unwrap()).collect().await;
+    let all_bytes = chunks.concat();
+    let joined = String::from_utf8_lossy(&all_bytes);
+    assert!(joined.contains("\"name\":\"get_weather\""));
+    assert!(joined.contains("\"arguments\":\"{\\\"loc"));
+    assert!(joined.contains("\"arguments\":\"\\\": \\\"Tokyo\\\"}\""));
+}
+
+#[tokio::test]
+async fn test_stream_responses_to_chat_propagates_io_error() {
+    use futures::StreamExt;
+    let err_stream = futures::stream::iter(vec![
+        Ok(Bytes::from(
+            "event: response.content_part.delta\ndata: {\"delta\": \"hi\"}\n\n",
+        )),
+        Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "connection dropped",
+        )),
+    ]);
+    let out = stream_responses_to_chat(err_stream, "gpt-4o".into());
+    let results: Vec<std::io::Result<Bytes>> = out.collect().await;
+    assert!(results[0].is_ok());
+    assert!(results[1].is_err());
+}
+
+#[test]
+fn test_request_chat_to_anthropic_invariants() {
+    let chat_req = serde_json::json!({
+        "messages": [
+            {"role": "system", "content": "Sys prompt"},
+            {"role": "user", "content": "Question 1"},
+            {"role": "user", "content": "Question 2 (adjacent)"}
+        ]
+    });
+    let bytes = serde_json::to_vec(&chat_req).unwrap();
+    let anthropic_bytes = request_chat_to_anthropic(&bytes, Some("claude-3-7-sonnet")).unwrap();
+    let val: serde_json::Value = serde_json::from_slice(&anthropic_bytes).unwrap();
+
+    assert_eq!(val["model"], "claude-3-7-sonnet");
+    assert_eq!(val["system"], "Sys prompt");
+    assert_eq!(val["max_tokens"], 4096); // Injected default
+    let msgs = val["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 1); // Coalesced adjacent user turns
+    assert!(msgs[0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Question 1\nQuestion 2"));
+}
+
+#[test]
+fn test_transcode_error_body_chat_to_anthropic() {
+    let chat_err = serde_json::json!({
+        "error": {
+            "message": "Model quota exceeded",
+            "type": "insufficient_quota"
+        }
+    });
+    let bytes = serde_json::to_vec(&chat_err).unwrap();
+    let out = transcode_error_body(&bytes, ProviderProtocol::Chat, ProviderProtocol::Messages);
+    let val: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(val["type"], "error");
+    assert_eq!(val["error"]["message"], "Model quota exceeded");
+}
+
+#[test]
+fn test_response_anthropic_to_chat_conversion() {
+    let anthropic_resp = serde_json::json!({
+        "id": "msg_123",
+        "type": "message",
+        "role": "assistant",
+        "content": [
+            {"type": "text", "text": "Anthropic response"},
+            {"type": "tool_use", "id": "tu_1", "name": "search", "input": {"q": "rust"}}
+        ],
+        "stop_reason": "tool_use",
+        "usage": {
+            "input_tokens": 10,
+            "output_tokens": 20
+        }
+    });
+    let bytes = serde_json::to_vec(&anthropic_resp).unwrap();
+    let chat_bytes = response_anthropic_to_chat(&bytes, "claude-3-7-sonnet").unwrap();
+    let val: serde_json::Value = serde_json::from_slice(&chat_bytes).unwrap();
+    assert_eq!(val["id"], "msg_123");
+    assert_eq!(
+        val["choices"][0]["message"]["content"],
+        "Anthropic response"
+    );
+    assert_eq!(val["choices"][0]["finish_reason"], "tool_calls");
+    assert_eq!(
+        val["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+        "search"
+    );
+    assert_eq!(val["usage"]["prompt_tokens"], 10);
+    assert_eq!(val["usage"]["completion_tokens"], 20);
+}
+
+#[tokio::test]
+async fn test_stream_anthropic_to_chat_conversion() {
+    use futures::StreamExt;
+    let frames = vec![
+        "event: message_start\ndata: {\"type\": \"message_start\", \"message\": {\"id\": \"msg_start_1\"}}\n\n",
+        "event: content_block_start\ndata: {\"type\": \"content_block_start\", \"index\": 0, \"content_block\": {\"type\": \"text\", \"text\": \"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"Hello from \"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": 0, \"delta\": {\"type\": \"text_delta\", \"text\": \"Claude\"}}\n\n",
+        "event: message_stop\ndata: {\"type\": \"message_stop\"}\n\n",
+    ];
+    let stream = futures::stream::iter(frames.into_iter().map(|s| Ok(Bytes::from(s))));
+    let out = stream_anthropic_to_chat(stream, "claude-3-7-sonnet".into());
+    let chunks: Vec<Bytes> = out.map(|r| r.unwrap()).collect().await;
+    let binding = chunks.concat();
+    let joined = String::from_utf8_lossy(&binding);
+    assert!(joined.contains("Hello from "));
+    assert!(joined.contains("Claude"));
+    assert!(joined.contains("[DONE]"));
+}
+
+#[test]
+fn test_request_chat_to_anthropic_tool_calls_and_results() {
+    let chat_req = serde_json::json!({
+        "model": "gpt-4o",
+        "messages": [
+            {
+                "role": "assistant",
+                "content": "Checking weather",
+                "tool_calls": [
+                    {
+                        "id": "call_abc",
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "arguments": "{\"city\":\"Berlin\"}"
+                        }
+                    }
+                ]
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_abc",
+                "content": "21C and sunny"
+            }
+        ],
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Get city weather",
+                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+                }
+            }
+        ]
+    });
+
+    let anthropic_bytes =
+        request_chat_to_anthropic(&serde_json::to_vec(&chat_req).unwrap(), None).unwrap();
+    let val: serde_json::Value = serde_json::from_slice(&anthropic_bytes).unwrap();
+
+    // 1. First message must be prepended "Hello" user message because first was assistant
+    assert_eq!(val["messages"][0]["role"], "user");
+
+    // 2. Assistant message has tool_use block
+    let asst_msg = &val["messages"][1];
+    assert_eq!(asst_msg["role"], "assistant");
+    let asst_blocks = asst_msg["content"].as_array().unwrap();
+    assert_eq!(asst_blocks[0]["type"], "text");
+    assert_eq!(asst_blocks[0]["text"], "Checking weather");
+    assert_eq!(asst_blocks[1]["type"], "tool_use");
+    assert_eq!(asst_blocks[1]["id"], "call_abc");
+    assert_eq!(asst_blocks[1]["name"], "get_weather");
+    assert_eq!(asst_blocks[1]["input"]["city"], "Berlin");
+
+    // 3. Tool result converted to user turn with tool_result block
+    let tool_msg = &val["messages"][2];
+    assert_eq!(tool_msg["role"], "user");
+    let tool_blocks = tool_msg["content"].as_array().unwrap();
+    assert_eq!(tool_blocks[0]["type"], "tool_result");
+    assert_eq!(tool_blocks[0]["tool_use_id"], "call_abc");
+    assert_eq!(tool_blocks[0]["content"], "21C and sunny");
+
+    // 4. Tools converted to Anthropic schema
+    let tools = val["tools"].as_array().unwrap();
+    assert_eq!(tools[0]["name"], "get_weather");
+    assert_eq!(tools[0]["input_schema"]["type"], "object");
+}
