@@ -83,9 +83,24 @@ pub(crate) fn signature_policy(cosign_found: bool, require: bool) -> SignaturePo
 
 fn find_in_path(program: &str) -> Option<std::path::PathBuf> {
     let paths = std::env::var_os("PATH")?;
+    let candidates: &[String] = if cfg!(windows) && !program.ends_with(".exe") {
+        &[format!("{program}.exe"), program.to_string()]
+    } else {
+        &[program.to_string()]
+    };
     std::env::split_paths(&paths)
-        .map(|dir| dir.join(program))
+        .flat_map(|dir| candidates.iter().map(move |name| dir.join(name)))
         .find(|candidate| candidate.is_file())
+}
+
+/// Release archive filename matching `.github/workflows/release.yml`
+/// (`.zip` on Windows targets, `.tar.gz` everywhere else).
+pub(crate) fn release_asset_name(target: &str) -> String {
+    if target.contains("windows") {
+        format!("xfade-{target}.zip")
+    } else {
+        format!("xfade-{target}.tar.gz")
+    }
 }
 
 /// Verify the Sigstore signature over the downloaded `SHA256SUMS` so that a
@@ -201,7 +216,7 @@ pub(crate) fn self_update() -> Result<(), CoreError> {
     }
 
     let target = host_target();
-    let asset = format!("xfade-{target}.tar.gz");
+    let asset = release_asset_name(&target);
     let current = env!("CARGO_PKG_VERSION");
 
     let rt = tokio::runtime::Runtime::new()
@@ -294,22 +309,25 @@ pub(crate) fn self_update() -> Result<(), CoreError> {
 
         let tmp = std::env::temp_dir().join(format!("xfade-update-{}", std::process::id()));
         std::fs::create_dir_all(&tmp)?;
-        let tarball = tmp.join("xfade.tar.gz");
-        std::fs::write(&tarball, &bytes)?;
+        let is_zip = asset.ends_with(".zip");
+        let archive = tmp.join(if is_zip { "xfade.zip" } else { "xfade.tar.gz" });
+        std::fs::write(&archive, &bytes)?;
+        let extract_flag = if is_zip { "-xf" } else { "-xzf" };
         let out = std::process::Command::new("tar")
             .args([
-                "-xzf",
-                tarball.to_str().unwrap_or(""),
+                extract_flag,
+                archive.to_str().unwrap_or(""),
                 "-C",
                 tmp.to_str().unwrap_or(""),
             ])
             .status()
             .map_err(|e| CoreError::Proxy(format!("run tar: {e}")))?;
         if !out.success() {
-            return Err(CoreError::Proxy("tar extraction failed".into()));
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(CoreError::Proxy("archive extraction failed".into()));
         }
 
-        let new_bin = tmp.join("xfade");
+        let new_bin = tmp.join(if cfg!(windows) { "xfade.exe" } else { "xfade" });
         let current_exe =
             std::env::current_exe().map_err(|e| CoreError::Proxy(format!("current_exe: {e}")))?;
         // Atomic replace: stage in the same directory, then rename. Renaming
@@ -340,9 +358,59 @@ pub(crate) fn self_update() -> Result<(), CoreError> {
                 CoreError::Proxy(format!("replace binary ({}): {e}", current_exe.display()))
             }
         };
-        std::fs::copy(&new_bin, &staged).map_err(replace_err)?;
-        std::fs::rename(&staged, &current_exe).map_err(replace_err)?;
+        std::fs::copy(&new_bin, &staged).map_err(|e| {
+            let _ = std::fs::remove_dir_all(&tmp);
+            replace_err(e)
+        })?;
+        #[cfg(windows)]
+        {
+            // Windows locks a running .exe against direct overwrite, so move it
+            // aside before renaming the staged replacement into place.
+            let old_exe = current_exe.with_extension("exe.old");
+            let _ = std::fs::remove_file(&old_exe);
+            std::fs::rename(&current_exe, &old_exe).map_err(|e| {
+                let _ = std::fs::remove_file(&staged);
+                let _ = std::fs::remove_dir_all(&tmp);
+                replace_err(e)
+            })?;
+            if let Err(e) = std::fs::rename(&staged, &current_exe) {
+                let _ = std::fs::rename(&old_exe, &current_exe);
+                let _ = std::fs::remove_file(&staged);
+                let _ = std::fs::remove_dir_all(&tmp);
+                return Err(replace_err(e));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::rename(&staged, &current_exe).map_err(|e| {
+                let _ = std::fs::remove_file(&staged);
+                let _ = std::fs::remove_dir_all(&tmp);
+                replace_err(e)
+            })?;
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
         println!("xfade: updated to {tag}");
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_asset_name_uses_zip_on_windows_and_tarball_elsewhere() {
+        assert_eq!(
+            release_asset_name("x86_64-pc-windows-msvc"),
+            "xfade-x86_64-pc-windows-msvc.zip"
+        );
+        assert_eq!(
+            release_asset_name("aarch64-apple-darwin"),
+            "xfade-aarch64-apple-darwin.tar.gz"
+        );
+        assert_eq!(
+            release_asset_name("x86_64-unknown-linux-gnu"),
+            "xfade-x86_64-unknown-linux-gnu.tar.gz"
+        );
+    }
 }

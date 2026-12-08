@@ -40,15 +40,26 @@ impl AppPaths {
         Self::from_lookup(|k| std::env::var_os(k), dirs::home_dir())
     }
 
-    pub(crate) fn from_lookup<F>(mut get_env: F, platform_home: Option<PathBuf>) -> Self
+    /// Resolve paths from environment variables, returning an error when neither
+    /// `XFADE_HOME`, `HOME`, nor the platform home directory (`USERPROFILE` on
+    /// Windows) can be determined.
+    pub fn try_from_env() -> crate::error::Result<Self> {
+        Self::try_from_lookup(|k| std::env::var_os(k), dirs::home_dir())
+    }
+
+    pub(crate) fn try_from_lookup<F>(
+        mut get_env: F,
+        platform_home: Option<PathBuf>,
+    ) -> crate::error::Result<Self>
     where
         F: FnMut(&str) -> Option<std::ffi::OsString>,
     {
         let home_dir = get_env("XFADE_HOME")
             .filter(|v| !v.is_empty())
+            .or_else(|| get_env("HOME").filter(|v| !v.is_empty()))
             .map(PathBuf::from)
             .or(platform_home)
-            .unwrap_or_else(|| PathBuf::from("."));
+            .ok_or_else(|| crate::error::CoreError::Keyring("HOME not set".into()))?;
 
         let config_dir = get_env("XFADE_CONFIG_DIR")
             .filter(|v| !v.is_empty())
@@ -60,11 +71,23 @@ impl AppPaths {
             .map(PathBuf::from)
             .unwrap_or_else(|| config_dir.join("xfade"));
 
-        Self {
+        Ok(Self {
             home_dir,
             config_dir,
             data_dir,
-        }
+        })
+    }
+
+    pub(crate) fn from_lookup<F>(mut get_env: F, platform_home: Option<PathBuf>) -> Self
+    where
+        F: FnMut(&str) -> Option<std::ffi::OsString>,
+    {
+        let fallback_home = platform_home.or_else(|| Some(PathBuf::from(".")));
+        Self::try_from_lookup(&mut get_env, fallback_home).unwrap_or_else(|_| Self {
+            home_dir: PathBuf::from("."),
+            config_dir: PathBuf::from(".config"),
+            data_dir: PathBuf::from(".config").join("xfade"),
+        })
     }
 
     pub fn model_map_templates_path(&self) -> PathBuf {
@@ -126,5 +149,27 @@ mod tests {
                 .join("xfade")
                 .join("model_map_templates.json")
         );
+    }
+
+    #[test]
+    fn try_from_lookup_supports_windows_platform_home_and_home_override() {
+        let win_profile = tempfile::tempdir().unwrap();
+        let override_home = tempfile::tempdir().unwrap();
+
+        // Native Windows shell: HOME unset, platform_home comes from USERPROFILE.
+        let p1 =
+            AppPaths::try_from_lookup(|_| None, Some(win_profile.path().to_path_buf())).unwrap();
+        assert_eq!(p1.home_dir, win_profile.path());
+
+        // Test / MSYS2 override: HOME set, overrides platform_home.
+        let p2 = AppPaths::try_from_lookup(
+            |k| (k == "HOME").then(|| override_home.path().as_os_str().to_os_string()),
+            Some(win_profile.path().to_path_buf()),
+        )
+        .unwrap();
+        assert_eq!(p2.home_dir, override_home.path());
+
+        // Neither HOME nor platform_home: returns Err.
+        assert!(AppPaths::try_from_lookup(|_| None, None).is_err());
     }
 }

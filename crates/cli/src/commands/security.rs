@@ -164,28 +164,24 @@ pub(crate) fn cmd_doctor(core: &Core, fix: bool) -> Result<(), CoreError> {
     }
     let cli_version = env!("CARGO_PKG_VERSION");
     let mut daemon_checked = false;
-    if let Ok(home) = std::env::var("HOME") {
-        let dd = xfade_core::daemon::data_dir(std::path::Path::new(&home));
-        if let Some(cfg) = xfade_core::daemon::read(&dd) {
-            daemon_checked = true;
-            match xfade_core::daemon_spawner::probe_version(
-                cfg.port,
-                std::time::Duration::from_millis(300),
-            ) {
-                Some(v) if v == cli_version => {
-                    println!("  [PASS] daemon v{v} matches CLI v{cli_version}");
-                }
-                Some(v) => {
-                    println!(
-                        "  [WARN] daemon v{v} != CLI v{cli_version}; run `xfade serve restart`"
-                    );
-                }
-                None => {
-                    println!(
-                        "  [WARN] daemon on port {} did not report a version (older build); run `xfade serve restart`",
-                        cfg.port
-                    );
-                }
+    let dd = xfade_core::daemon::data_dir(core.home());
+    if let Some(cfg) = xfade_core::daemon::read(&dd) {
+        daemon_checked = true;
+        match xfade_core::daemon_spawner::probe_version(
+            cfg.port,
+            std::time::Duration::from_millis(300),
+        ) {
+            Some(v) if v == cli_version => {
+                println!("  [PASS] daemon v{v} matches CLI v{cli_version}");
+            }
+            Some(v) => {
+                println!("  [WARN] daemon v{v} != CLI v{cli_version}; run `xfade serve restart`");
+            }
+            None => {
+                println!(
+                    "  [WARN] daemon on port {} did not report a version (older build); run `xfade serve restart`",
+                    cfg.port
+                );
             }
         }
     }
@@ -366,35 +362,33 @@ pub(crate) fn cmd_status(core: &Core) -> Result<(), CoreError> {
     }
 
     let mut daemon_circuits = None;
-    if let Ok(home) = std::env::var("HOME") {
-        let dd = xfade_core::daemon::data_dir(std::path::Path::new(&home));
-        if let Some(cfg) = xfade_core::daemon::read(&dd) {
-            let url = format!("http://{}:{}/__xfade/status", cfg.host, cfg.port);
-            let auth = cfg.auth_token.clone();
-            if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                daemon_circuits = rt.block_on(async move {
-                    let client = reqwest::Client::builder()
-                        .timeout(std::time::Duration::from_millis(500))
-                        .build()
-                        .ok()?;
-                    let mut req = client.get(url);
-                    if let Some(t) = auth {
-                        req = req.header("Authorization", format!("Bearer {t}"));
-                    }
-                    let resp = req.send().await.ok()?;
-                    if !resp.status().is_success() {
-                        return None;
-                    }
-                    let dto = resp
-                        .json::<xfade_core::proxy::status::StatusDto>()
-                        .await
-                        .ok()?;
-                    Some(dto.circuits)
-                });
-            }
+    let dd = xfade_core::daemon::data_dir(core.home());
+    if let Some(cfg) = xfade_core::daemon::read(&dd) {
+        let url = format!("http://{}:{}/__xfade/status", cfg.host, cfg.port);
+        let auth = cfg.auth_token.clone();
+        if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            daemon_circuits = rt.block_on(async move {
+                let client = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_millis(500))
+                    .build()
+                    .ok()?;
+                let mut req = client.get(url);
+                if let Some(t) = auth {
+                    req = req.header("Authorization", format!("Bearer {t}"));
+                }
+                let resp = req.send().await.ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                let dto = resp
+                    .json::<xfade_core::proxy::status::StatusDto>()
+                    .await
+                    .ok()?;
+                Some(dto.circuits)
+            });
         }
     }
 

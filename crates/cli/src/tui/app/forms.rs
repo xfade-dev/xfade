@@ -38,6 +38,10 @@ impl App {
                 ConfigField::TtftTimeout => {}
                 ConfigField::IdleTimeout if c.is_ascii_digit() => config.idle_timeout_secs.push(c),
                 ConfigField::IdleTimeout => {}
+                ConfigField::RequireClientToken if c == ' ' => {
+                    config.require_client_token = !config.require_client_token;
+                }
+                ConfigField::RequireClientToken => {}
                 ConfigField::ApiKey => config.api_key.push(c),
             }
         } else if let Some(mm) = self.model_map.as_mut() {
@@ -97,6 +101,9 @@ impl App {
                     config.secrets = cycle_choice(&SECRETS_CHOICES, &config.secrets, forward)
                 }
                 ConfigField::Api => config.api = cycle_choice(&API_CHOICES, &config.api, forward),
+                ConfigField::RequireClientToken => {
+                    config.require_client_token = !config.require_client_token
+                }
                 _ => {}
             }
         } else if let Some(mm) = self.model_map.as_mut() {
@@ -182,6 +189,9 @@ impl App {
                 ConfigField::IdleTimeout => {
                     config.idle_timeout_secs.pop();
                 }
+                ConfigField::RequireClientToken => {
+                    config.require_client_token = false;
+                }
                 ConfigField::ApiKey => {
                     config.api_key.pop();
                 }
@@ -232,7 +242,8 @@ impl App {
                 ConfigField::Model => ConfigField::Api,
                 ConfigField::Api => ConfigField::TtftTimeout,
                 ConfigField::TtftTimeout => ConfigField::IdleTimeout,
-                ConfigField::IdleTimeout => ConfigField::ApiKey,
+                ConfigField::IdleTimeout => ConfigField::RequireClientToken,
+                ConfigField::RequireClientToken => ConfigField::ApiKey,
                 ConfigField::ApiKey => ConfigField::Secrets,
             };
         } else if let Some(mm) = self.model_map.as_mut() {
@@ -271,7 +282,8 @@ impl App {
                 ConfigField::Api => ConfigField::Model,
                 ConfigField::TtftTimeout => ConfigField::Api,
                 ConfigField::IdleTimeout => ConfigField::TtftTimeout,
-                ConfigField::ApiKey => ConfigField::IdleTimeout,
+                ConfigField::RequireClientToken => ConfigField::IdleTimeout,
+                ConfigField::ApiKey => ConfigField::RequireClientToken,
             };
         } else if let Some(mm) = self.model_map.as_mut() {
             if let Some(ed) = mm.editing.as_mut() {
@@ -519,6 +531,11 @@ impl App {
             return;
         }
         if let Err(error) = core.set_idle_timeout_secs(idle_secs) {
+            self.message = Some(format!("Error: {error}"));
+            self.config_edit = Some(config);
+            return;
+        }
+        if let Err(error) = core.set_require_client_token(config.require_client_token) {
             self.message = Some(format!("Error: {error}"));
             self.config_edit = Some(config);
             return;

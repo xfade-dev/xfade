@@ -384,6 +384,17 @@ pub(super) fn draw_config(f: &mut Frame, app: &App, area: Rect) {
             config.idle_timeout_secs.is_empty(),
         ),
         input_line(
+            "Client Auth:",
+            if config.require_client_token {
+                "[x] require xfade-local-* token".into()
+            } else {
+                "[ ] optional on loopback".into()
+            },
+            config.field == ConfigField::RequireClientToken,
+            false,
+            false,
+        ),
+        input_line(
             "API Key:",
             key_text,
             config.field == ConfigField::ApiKey,
@@ -418,8 +429,12 @@ pub(super) fn draw_config(f: &mut Frame, app: &App, area: Rect) {
             5,
             "Proxy stream chunk idle timeout in seconds (blank = 60s default; restart daemon to apply).",
         ),
-        ConfigField::ApiKey => (
+        ConfigField::RequireClientToken => (
             6,
+            "Space or ←/→ toggles. Rejects loopback requests missing a valid xfade-local-* token (restart daemon).",
+        ),
+        ConfigField::ApiKey => (
+            7,
             "Copied into new providers that leave API Key blank. Not shown after saving.",
         ),
     };

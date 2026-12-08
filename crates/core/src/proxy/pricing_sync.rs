@@ -100,9 +100,51 @@ pub fn parse_openrouter_models_payload(
     Ok(rows)
 }
 
+/// Stream an HTTP response body into memory while enforcing a hard byte cap
+/// (even for `Transfer-Encoding: chunked` responses that omit `Content-Length`).
+pub(crate) async fn read_response_bytes_capped(
+    mut res: reqwest::Response,
+    max_bytes: usize,
+    source_url: &str,
+) -> Result<Vec<u8>> {
+    if let Some(content_length) = res.content_length() {
+        if content_length > max_bytes as u64 {
+            return Err(CoreError::Proxy(format!(
+                "response from {source_url} exceeds {}MB limit ({content_length} bytes)",
+                max_bytes / (1024 * 1024)
+            )));
+        }
+    }
+    let init_cap = res
+        .content_length()
+        .map(|l| (l as usize).min(max_bytes))
+        .unwrap_or(64 * 1024);
+    let mut buf = Vec::with_capacity(init_cap);
+    while let Some(chunk) = res.chunk().await.map_err(|e| {
+        CoreError::Proxy(format!(
+            "failed to read response bytes from {source_url}: {e}"
+        ))
+    })? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(CoreError::Proxy(format!(
+                "response from {source_url} exceeds {}MB limit",
+                max_bytes / (1024 * 1024)
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 /// Fetch live model pricing from OpenRouter (or a custom URL) and sync into `Database`.
 pub async fn sync_pricing_catalog(db: &Database, url: Option<&str>) -> Result<SyncStats> {
     let target_url = url.unwrap_or(DEFAULT_OPENROUTER_MODELS_URL);
+    if !matches!(db.is_domain_allowed(target_url), Ok(true)) {
+        return Err(CoreError::Proxy(format!(
+            "blocked by egress policy: {target_url} is not in the registered domain allowlist"
+        )));
+    }
+
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .build()
@@ -126,20 +168,8 @@ pub async fn sync_pricing_catalog(db: &Database, url: Option<&str>) -> Result<Sy
         )));
     }
 
-    if let Some(content_length) = res.content_length() {
-        const MAX_BODY_BYTES: u64 = 25 * 1024 * 1024; // 25 MB
-        if content_length > MAX_BODY_BYTES {
-            return Err(CoreError::Proxy(format!(
-                "pricing response from {target_url} exceeds 25MB limit ({content_length} bytes)"
-            )));
-        }
-    }
-
-    let bytes = res.bytes().await.map_err(|e| {
-        CoreError::Proxy(format!(
-            "failed to read response bytes from {target_url}: {e}"
-        ))
-    })?;
+    const MAX_BODY_BYTES: usize = 25 * 1024 * 1024; // 25 MB
+    let bytes = read_response_bytes_capped(res, MAX_BODY_BYTES, target_url).await?;
 
     let now = now_rfc3339();
     let rows = parse_openrouter_models_payload(&bytes, &now)?;
@@ -250,5 +280,46 @@ mod tests {
         assert_eq!(found_bare.input_micros_per_m, 2_000_000);
         assert_eq!(found_bare.output_micros_per_m, 10_000_000);
         assert_eq!(found_bare.source, "synced");
+    }
+
+    #[tokio::test]
+    async fn test_sync_pricing_catalog_enforces_egress_allowlist() {
+        let db = Database::open_memory().unwrap();
+        db.set_egress_policy(crate::store::db::EgressPolicy::Registered)
+            .unwrap();
+        let err = sync_pricing_catalog(&db, Some("https://untrusted.example.com/models"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("blocked by egress policy"),
+            "expected egress block error, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_response_bytes_capped_rejects_oversized_chunked_stream() {
+        let app = Router::new().route(
+            "/big",
+            get(|| async {
+                let chunks: Vec<std::result::Result<axum::body::Bytes, std::io::Error>> = vec![
+                    Ok(axum::body::Bytes::from(vec![b'a'; 1024])),
+                    Ok(axum::body::Bytes::from(vec![b'b'; 1024])),
+                ];
+                axum::body::Body::from_stream(futures::stream::iter(chunks))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let url = format!("http://{addr}/big");
+        let res = reqwest::get(&url).await.unwrap();
+        let err = read_response_bytes_capped(res, 1500, &url)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("exceeds"), "expected cap error, got: {err}");
     }
 }

@@ -498,7 +498,7 @@ fn focused_field_stays_visible_when_option_rows_wrap() {
     let core = test_core(&dir);
     let mut app = App::new(ToolKind::ClaudeCode, &core);
     app.start_config(&core);
-    for _ in 0..6 {
+    while app.config_edit.as_ref().unwrap().field != ConfigField::ApiKey {
         app.edit_next_field(); // -> API Key, the last field
     }
     // Narrow + short: the Secrets/API option rows wrap here.

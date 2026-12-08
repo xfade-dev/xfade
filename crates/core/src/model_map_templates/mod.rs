@@ -81,12 +81,70 @@ pub fn all_templates() -> Vec<ModelMapTemplate> {
     all_templates_from_path(Some(&path))
 }
 
+/// Versioned envelope written by [`sync_model_map_templates`] so freshly synced
+/// built-in model updates apply to the current binary while automatically
+/// expiring across binary upgrades (preventing stale snapshots from shadowing
+/// upgraded built-in defaults).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SyncedTemplatesEnvelope {
+    pub binary_version: String,
+    pub templates: Vec<ModelMapTemplate>,
+}
+
+enum LoadedCustomTemplates {
+    /// Legacy or hand-edited bare array: custom template IDs are appended, while
+    /// built-in IDs are ignored as unversioned/stale snapshots.
+    BareArray(Vec<ModelMapTemplate>),
+    /// Versioned sync output: custom IDs are always appended; built-in dynamic
+    /// fields (`recommended_model`, `preferred_patterns`, `vendor_fallbacks`)
+    /// merge onto built-in rules iff `binary_version == CARGO_PKG_VERSION`.
+    Versioned(SyncedTemplatesEnvelope),
+}
+
+fn merge_synced_builtin_template(base: &mut ModelMapTemplate, synced: &ModelMapTemplate) {
+    for rule in &mut base.rules {
+        if let Some(sr) = synced
+            .rules
+            .iter()
+            .find(|r| r.client_alias == rule.client_alias && r.tier == rule.tier)
+        {
+            if sr.recommended_model.is_some() {
+                rule.recommended_model = sr.recommended_model.clone();
+            }
+            if !sr.preferred_patterns.is_empty() {
+                rule.preferred_patterns = sr.preferred_patterns.clone();
+            }
+            for (k, v) in &sr.vendor_fallbacks {
+                rule.vendor_fallbacks.insert(k.clone(), v.clone());
+            }
+        }
+    }
+}
+
 pub fn all_templates_from_path(custom_path: Option<&std::path::Path>) -> Vec<ModelMapTemplate> {
     let mut templates = builtin_templates();
-    if let Some(custom) = custom_path.and_then(load_custom_templates_from) {
-        for t in custom {
-            if !templates.iter().any(|existing| existing.id == t.id) {
-                templates.push(t);
+    let Some(loaded) = custom_path.and_then(load_custom_templates_from) else {
+        return templates;
+    };
+    match loaded {
+        LoadedCustomTemplates::BareArray(custom) => {
+            for t in custom {
+                if !templates.iter().any(|existing| existing.id == t.id) {
+                    templates.push(t);
+                }
+            }
+        }
+        LoadedCustomTemplates::Versioned(env) => {
+            let current_ver = env!("CARGO_PKG_VERSION");
+            let apply_builtin_updates = env.binary_version == current_ver;
+            for t in env.templates {
+                if let Some(existing) = templates.iter_mut().find(|e| e.id == t.id) {
+                    if apply_builtin_updates {
+                        merge_synced_builtin_template(existing, &t);
+                    }
+                } else {
+                    templates.push(t);
+                }
             }
         }
     }
@@ -138,9 +196,14 @@ fn resolve_existing_templates_path(
     primary.to_path_buf()
 }
 
-fn load_custom_templates_from(path: &std::path::Path) -> Option<Vec<ModelMapTemplate>> {
+fn load_custom_templates_from(path: &std::path::Path) -> Option<LoadedCustomTemplates> {
     let raw = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str::<Vec<ModelMapTemplate>>(&raw).ok()
+    if let Ok(env) = serde_json::from_str::<SyncedTemplatesEnvelope>(&raw) {
+        return Some(LoadedCustomTemplates::Versioned(env));
+    }
+    serde_json::from_str::<Vec<ModelMapTemplate>>(&raw)
+        .ok()
+        .map(LoadedCustomTemplates::BareArray)
 }
 
 mod matching;
@@ -155,7 +218,7 @@ pub use matching::{
 pub use sync::{
     derive_templates_from_openrouter_bytes, model_map_templates_path,
     parse_synced_templates_payload, reset_custom_templates, sync_model_map_templates,
-    TemplateSyncResult, TemplateSyncSource,
+    sync_model_map_templates_with_db, TemplateSyncResult, TemplateSyncSource,
 };
 
 #[cfg(test)]

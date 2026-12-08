@@ -472,9 +472,8 @@ pub(crate) fn run(cli: Cli) -> Result<(), CoreError> {
                 host,
                 auth_token,
             }) => {
-                let home =
-                    std::env::var("HOME").map_err(|_| CoreError::Keyring("HOME not set".into()))?;
-                daemon::install(std::path::Path::new(&home), &host, port, auth_token, true)?;
+                let home = super::home_dir()?;
+                daemon::install(&home, &host, port, auth_token, true)?;
                 println!(
                     "installed daemon (label {}); logs: ~/.config/xfade/serve.log",
                     xfade_core::daemon::LABEL
@@ -482,9 +481,8 @@ pub(crate) fn run(cli: Cli) -> Result<(), CoreError> {
                 Ok(())
             }
             Some(ServeCmd::Uninstall) | Some(ServeCmd::Stop) => {
-                let home =
-                    std::env::var("HOME").map_err(|_| CoreError::Keyring("HOME not set".into()))?;
-                daemon::uninstall(std::path::Path::new(&home), true)?;
+                let home = super::home_dir()?;
+                daemon::uninstall(&home, true)?;
                 println!("uninstalled daemon");
                 Ok(())
             }
@@ -494,9 +492,7 @@ pub(crate) fn run(cli: Cli) -> Result<(), CoreError> {
                 Ok(())
             }
             Some(ServeCmd::Status) => {
-                let home =
-                    std::env::var("HOME").map_err(|_| CoreError::Keyring("HOME not set".into()))?;
-                let dd = xfade_core::daemon::data_dir(std::path::Path::new(&home));
+                let dd = super::data_dir()?;
                 match xfade_core::daemon::read(&dd) {
                     None => {
                         println!("daemon: not installed");

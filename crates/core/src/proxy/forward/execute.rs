@@ -401,7 +401,10 @@ impl Drop for HoldFailureGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
             if let Some(hk) = self.key {
-                self.hold.lock().unwrap().release(hk, self.provider_id);
+                self.hold
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .release(hk, self.provider_id);
             }
         }
     }
@@ -1053,13 +1056,16 @@ pub(super) async fn failover_loop(ctx: ForwardCtx<'_>) -> Response {
                     let effective_model = entry.model_override.clone().or_else(|| model.clone());
                     hold_guard.armed = false;
                     if let Some(hk) = hold_key {
-                        svc.context_hold.lock().unwrap().record(
-                            hk.clone(),
-                            route_id.to_string(),
-                            entry.model_override.clone().unwrap_or_default(),
-                            hold_gen,
-                            hold_window,
-                        );
+                        svc.context_hold
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .record(
+                                hk.clone(),
+                                route_id.to_string(),
+                                entry.model_override.clone().unwrap_or_default(),
+                                hold_gen,
+                                hold_window,
+                            );
                     }
                     return handle_success_non_streaming(
                         svc,
@@ -1149,13 +1155,16 @@ pub(super) async fn failover_loop(ctx: ForwardCtx<'_>) -> Response {
                     let effective_model = entry.model_override.clone().or_else(|| model.clone());
                     hold_guard.armed = false;
                     if let Some(hk) = hold_key {
-                        svc.context_hold.lock().unwrap().record(
-                            hk.clone(),
-                            route_id.to_string(),
-                            entry.model_override.clone().unwrap_or_default(),
-                            hold_gen,
-                            hold_window,
-                        );
+                        svc.context_hold
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .record(
+                                hk.clone(),
+                                route_id.to_string(),
+                                entry.model_override.clone().unwrap_or_default(),
+                                hold_gen,
+                                hold_window,
+                            );
                     }
                     return handle_success_streaming_committed(
                         svc,

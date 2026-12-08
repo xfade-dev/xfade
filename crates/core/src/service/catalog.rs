@@ -197,7 +197,11 @@ async fn probe_models_http_with_client(
     if !status.is_success() {
         return Err(format!("HTTP {}", status.as_u16()));
     }
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    const MAX_MODELS_PROBE_BYTES: usize = 10 * 1024 * 1024; // 10 MB
+    let bytes =
+        crate::proxy::pricing_sync::read_response_bytes_capped(resp, MAX_MODELS_PROBE_BYTES, &url)
+            .await
+            .map_err(|e| e.to_string())?;
     parse_models_response(&bytes)
 }
 

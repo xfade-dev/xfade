@@ -282,6 +282,81 @@ fn all_templates_ignores_corrupt_and_stale_builtin_overrides() {
 }
 
 #[test]
+fn synced_templates_roundtrip_applies_for_current_version_and_expires_on_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let sync_path = dir.path().join("synced.json");
+
+    let payload = serde_json::json!({
+        "data": [
+            {
+                "id": "anthropic/claude-opus-6.0",
+                "created": 1790000000,
+                "pricing": { "prompt": "0.000005" }
+            },
+            {
+                "id": "anthropic/claude-sonnet-6.0",
+                "created": 1790000000,
+                "pricing": { "prompt": "0.000002" }
+            },
+            {
+                "id": "anthropic/claude-haiku-6.0",
+                "created": 1790000000,
+                "pricing": { "prompt": "0.0000001" }
+            }
+        ]
+    });
+    let (_, mut synced_templates, _) =
+        parse_synced_templates_payload(payload.to_string().as_bytes()).unwrap();
+    synced_templates.push(ModelMapTemplate {
+        id: "remote-custom".into(),
+        name: "Remote Custom".into(),
+        description: "Synced custom".into(),
+        client_tool: Some(ToolKind::ClaudeCode),
+        rules: vec![],
+    });
+    sync::save_custom_templates_to_path(&sync_path, &synced_templates).unwrap();
+
+    // Current binary version: synced built-in model updates AND custom templates apply!
+    let loaded = all_templates_from_path(Some(&sync_path));
+    let cc = loaded
+        .iter()
+        .find(|t| t.id == "claude-code-standard")
+        .unwrap();
+    let opus = cc.rules.iter().find(|r| r.client_alias == "opus").unwrap();
+    assert_eq!(opus.recommended_model.as_deref(), Some("claude-opus-6.0"));
+    assert_eq!(
+        opus.vendor_fallbacks.get("anthropic").map(String::as_str),
+        Some("claude-opus-6.0")
+    );
+    assert!(loaded.iter().any(|t| t.id == "remote-custom"));
+
+    // Simulated binary upgrade: old binary_version built-in updates expire, custom stays.
+    let old_env = SyncedTemplatesEnvelope {
+        binary_version: "0.0.1-old".into(),
+        templates: synced_templates,
+    };
+    std::fs::write(&sync_path, serde_json::to_string(&old_env).unwrap()).unwrap();
+    let upgraded = all_templates_from_path(Some(&sync_path));
+    let cc_up = upgraded
+        .iter()
+        .find(|t| t.id == "claude-code-standard")
+        .unwrap();
+    let opus_up = cc_up
+        .rules
+        .iter()
+        .find(|r| r.client_alias == "opus")
+        .unwrap();
+    assert_eq!(
+        opus_up
+            .vendor_fallbacks
+            .get("anthropic")
+            .map(String::as_str),
+        Some("claude-opus-5-5")
+    );
+    assert!(upgraded.iter().any(|t| t.id == "remote-custom"));
+}
+
+#[test]
 fn resolve_template_prevents_cross_tier_downgrade_except_cost_saver() {
     let agy = builtin_templates()
         .into_iter()

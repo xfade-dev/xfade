@@ -14,12 +14,14 @@ pub(crate) fn build_core() -> Result<Core, CoreError> {
     Core::from_env()
 }
 
+/// Resolve the user home dir (`XFADE_HOME` -> `HOME` -> platform home / `USERPROFILE`).
+pub(crate) fn home_dir() -> Result<PathBuf, CoreError> {
+    Ok(xfade_core::paths::AppPaths::try_from_env()?.home_dir)
+}
+
 /// Resolve the self data dir (`XFADE_DATA_DIR`, defaulting to `~/.config/xfade`).
 pub(crate) fn data_dir() -> Result<PathBuf, CoreError> {
-    let home = std::env::var("HOME").map_err(|_| CoreError::Keyring("HOME not set".into()))?;
-    Ok(std::env::var_os("XFADE_DATA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(&home).join(".config").join("xfade")))
+    Ok(xfade_core::paths::AppPaths::try_from_env()?.data_dir)
 }
 
 /// Choose a default tool for the TUI: the first tool that has providers, else claude.

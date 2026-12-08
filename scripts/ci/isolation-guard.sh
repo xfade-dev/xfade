@@ -32,7 +32,17 @@ H2="$(hash_file "$PRIMARY_DIR/presets.json")"
 H3="$(hash_file "$LEGACY_DIR/model_map_templates.json")"
 H4="$(hash_file "$LEGACY_DIR/presets.json")"
 
+if [ -z "${RUSTUP_HOME:-}" ] && command -v rustup >/dev/null 2>&1; then
+  export RUSTUP_HOME="$(rustup show home)"
+fi
+if [ -z "${CARGO_HOME:-}" ] && [ -n "${HOME:-}" ] && [ -d "$HOME/.cargo" ]; then
+  export CARGO_HOME="$HOME/.cargo"
+fi
 export HOME="$SANDBOX_HOME"
+export XFADE_HOME="$SANDBOX_HOME"
+export USERPROFILE="$SANDBOX_HOME"
+export XDG_CONFIG_HOME="$SANDBOX_HOME/.config"
+export XFADE_SECRETS=file
 export XFADE_TEST_SKIP_SPAWN=1
 export XFADE_TEST_SKIP_LAUNCHCTL=1
 export XFADE_TEST_NO_DAEMON_RESTART=1

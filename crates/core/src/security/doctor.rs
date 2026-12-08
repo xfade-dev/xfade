@@ -193,12 +193,13 @@ impl<'a> SecurityDoctor<'a> {
             checks.push(check);
         }
 
-        // 3. Audit daemon gateway binding
+        // 3. Audit daemon gateway binding & local client auth policy
         let daemon_check = self.audit_daemon_binding();
         if daemon_check.status == CheckStatus::Fail {
             any_exposed = true;
         }
         checks.push(daemon_check);
+        checks.push(self.audit_client_token_policy());
 
         // Compute overall trust state
         let overall_trust = if any_exposed {
@@ -476,6 +477,28 @@ impl<'a> SecurityDoctor<'a> {
                 status: CheckStatus::Pass,
                 details: "No active external daemon config detected (on-demand spawning ready)"
                     .into(),
+                fixable: false,
+            }
+        }
+    }
+
+    fn audit_client_token_policy(&self) -> SecurityCheckItem {
+        let cfg = self.core.config();
+        let has_daemon_token = crate::daemon::read(self.core.data_dir())
+            .and_then(|d| d.auth_token)
+            .is_some_and(|t| !t.trim().is_empty());
+        if cfg.require_client_token || has_daemon_token {
+            SecurityCheckItem {
+                name: "Local Client Auth".into(),
+                status: CheckStatus::Pass,
+                details: "Gateway enforces bearer/xfade-local client token authentication".into(),
+                fixable: false,
+            }
+        } else {
+            SecurityCheckItem {
+                name: "Local Client Auth".into(),
+                status: CheckStatus::Warn,
+                details: "Loopback requests without a token are permitted (enable `require_client_token` for strict local isolation)".into(),
                 fixable: false,
             }
         }

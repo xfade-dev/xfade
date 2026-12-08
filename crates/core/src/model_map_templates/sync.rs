@@ -43,16 +43,25 @@ pub fn reset_custom_templates() -> crate::error::Result<bool> {
     Ok(removed)
 }
 
+pub(crate) fn save_custom_templates_to_path(
+    path: &std::path::Path,
+    templates: &[ModelMapTemplate],
+) -> crate::error::Result<()> {
+    let envelope = SyncedTemplatesEnvelope {
+        binary_version: env!("CARGO_PKG_VERSION").to_string(),
+        templates: templates.to_vec(),
+    };
+    let json = serde_json::to_string_pretty(&envelope)?;
+    crate::fsutil::write_private(path, json.as_bytes())?;
+    Ok(())
+}
+
 fn save_custom_templates(templates: &[ModelMapTemplate]) -> crate::error::Result<PathBuf> {
     let path = custom_templates_path().ok_or_else(|| crate::error::CoreError::ConfigParse {
         path: "model_map_templates.json".into(),
         msg: "could not determine user config directory".to_string(),
     })?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let json = serde_json::to_string_pretty(templates)?;
-    std::fs::write(&path, json)?;
+    save_custom_templates_to_path(&path, templates)?;
     Ok(path)
 }
 
@@ -287,7 +296,25 @@ pub async fn sync_model_map_templates(
     url: Option<&str>,
     dry_run: bool,
 ) -> crate::error::Result<TemplateSyncResult> {
+    sync_model_map_templates_with_db(None, url, dry_run).await
+}
+
+/// Same as [`sync_model_map_templates`], enforcing `db.is_domain_allowed` on `target_url`
+/// when a [`crate::store::db::Database`] handle is supplied.
+pub async fn sync_model_map_templates_with_db(
+    db: Option<&crate::store::db::Database>,
+    url: Option<&str>,
+    dry_run: bool,
+) -> crate::error::Result<TemplateSyncResult> {
     let target_url = url.unwrap_or(crate::proxy::DEFAULT_OPENROUTER_MODELS_URL);
+    if let Some(db) = db {
+        if !matches!(db.is_domain_allowed(target_url), Ok(true)) {
+            return Err(crate::error::CoreError::Proxy(format!(
+                "blocked by egress policy: {target_url} is not in the registered domain allowlist"
+            )));
+        }
+    }
+
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
         .build()
@@ -313,20 +340,10 @@ pub async fn sync_model_map_templates(
         )));
     }
 
-    if let Some(content_length) = res.content_length() {
-        const MAX_BODY_BYTES: u64 = 25 * 1024 * 1024;
-        if content_length > MAX_BODY_BYTES {
-            return Err(crate::error::CoreError::Proxy(format!(
-                "sync response from {target_url} exceeds 25MB limit ({content_length} bytes)"
-            )));
-        }
-    }
-
-    let bytes = res.bytes().await.map_err(|e| {
-        crate::error::CoreError::Proxy(format!(
-            "failed to read response bytes from {target_url}: {e}"
-        ))
-    })?;
+    const MAX_BODY_BYTES: usize = 25 * 1024 * 1024;
+    let bytes =
+        crate::proxy::pricing_sync::read_response_bytes_capped(res, MAX_BODY_BYTES, target_url)
+            .await?;
 
     let (source_kind, templates, models_inspected) = parse_synced_templates_payload(&bytes)?;
     let output_path = if dry_run {

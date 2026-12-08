@@ -32,14 +32,17 @@ impl Usage {
             return Self::default();
         }
         let raw_prompt = usage.get("prompt_tokens").and_then(|t| t.as_i64());
-        let anthropic_input = usage.get("input_tokens").and_then(|t| t.as_i64());
+        let input_tokens = usage.get("input_tokens").and_then(|t| t.as_i64());
         let completion = usage
             .get("completion_tokens")
             .or_else(|| usage.get("output_tokens"))
             .or_else(|| usage.get("candidatesTokenCount"))
             .and_then(|t| t.as_i64())
             .unwrap_or(0);
-        let cached = usage
+        let anthropic_cache_read = usage
+            .get("cache_read_input_tokens")
+            .and_then(|t| t.as_i64());
+        let inclusive_cached = usage
             .get("prompt_tokens_details")
             .and_then(|d| d.get("cached_tokens"))
             .or_else(|| {
@@ -52,11 +55,10 @@ impl Usage {
                     .get("input_token_details")
                     .and_then(|d| d.get("cached_tokens"))
             })
-            .or_else(|| usage.get("cache_read_input_tokens"))
             .or_else(|| usage.get("prompt_cache_hit_tokens"))
             .or_else(|| usage.get("cachedContentTokenCount"))
-            .and_then(|t| t.as_i64())
-            .unwrap_or(0);
+            .and_then(|t| t.as_i64());
+        let cached = inclusive_cached.or(anthropic_cache_read).unwrap_or(0);
         let cache_write = usage
             .get("cache_creation_input_tokens")
             .and_then(|t| t.as_i64())
@@ -64,10 +66,11 @@ impl Usage {
 
         let prompt = if let Some(p) = raw_prompt {
             p
-        } else if let Some(inp) = anthropic_input {
-            // In Anthropic Messages API, `input_tokens` only counts new/uncached tokens.
-            // Total prompt tokens processed is input_tokens + cached + cache_write.
-            inp + cached + cache_write
+        } else if let Some(inp) = input_tokens {
+            // In Anthropic Messages API, `input_tokens` only counts uncached tokens, so
+            // total prompt = input_tokens + cache_read_input_tokens + cache_creation_input_tokens.
+            // In OpenAI Responses API, `input_tokens` ALREADY includes `input_tokens_details.cached_tokens`.
+            inp + anthropic_cache_read.unwrap_or(0) + cache_write
         } else {
             usage
                 .get("promptTokenCount")
@@ -105,9 +108,10 @@ impl Usage {
     pub fn from_sse_tail(tail: &[u8]) -> Self {
         let text = String::from_utf8_lossy(tail);
         let mut raw_prompt: Option<i64> = None;
-        let mut anthropic_input: Option<i64> = None;
+        let mut input_tokens: Option<i64> = None;
         let mut completion: Option<i64> = None;
-        let mut cached: Option<i64> = None;
+        let mut inclusive_cached: Option<i64> = None;
+        let mut anthropic_cache_read: Option<i64> = None;
         let mut cache_write: Option<i64> = None;
 
         for line in text.lines() {
@@ -146,7 +150,7 @@ impl Usage {
                 raw_prompt = Some(p);
             }
             if let Some(inp) = usage.get("input_tokens").and_then(|t| t.as_i64()) {
-                anthropic_input = Some(inp);
+                input_tokens = Some(inp);
             }
             if let Some(c) = usage
                 .get("completion_tokens")
@@ -170,12 +174,17 @@ impl Usage {
                         .get("input_token_details")
                         .and_then(|d| d.get("cached_tokens"))
                 })
-                .or_else(|| usage.get("cache_read_input_tokens"))
                 .or_else(|| usage.get("prompt_cache_hit_tokens"))
                 .or_else(|| usage.get("cachedContentTokenCount"))
                 .and_then(|t| t.as_i64())
             {
-                cached = Some(ca);
+                inclusive_cached = Some(ca);
+            }
+            if let Some(cr) = usage
+                .get("cache_read_input_tokens")
+                .and_then(|t| t.as_i64())
+            {
+                anthropic_cache_read = Some(cr);
             }
             if let Some(w) = usage
                 .get("cache_creation_input_tokens")
@@ -185,10 +194,11 @@ impl Usage {
             }
         }
 
+        let cached = inclusive_cached.or(anthropic_cache_read).unwrap_or(0);
         let prompt = if let Some(p) = raw_prompt {
             p
-        } else if let Some(inp) = anthropic_input {
-            inp + cached.unwrap_or(0) + cache_write.unwrap_or(0)
+        } else if let Some(inp) = input_tokens {
+            inp + anthropic_cache_read.unwrap_or(0) + cache_write.unwrap_or(0)
         } else {
             0
         };
@@ -196,7 +206,7 @@ impl Usage {
         Self {
             prompt_tokens: prompt,
             completion_tokens: completion.unwrap_or(0),
-            cached_prompt_tokens: cached.unwrap_or(0),
+            cached_prompt_tokens: cached,
             cache_write_tokens: cache_write.unwrap_or(0),
         }
     }
@@ -289,10 +299,12 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n";
 
     #[test]
     fn from_json_responses_api_plural_tokens_details() {
+        // Real OpenAI Responses API uses `input_tokens` (already inclusive of
+        // `input_tokens_details.cached_tokens`) and `output_tokens`.
         let json_body = br#"{
             "usage": {
-                "prompt_tokens": 250,
-                "completion_tokens": 60,
+                "input_tokens": 250,
+                "output_tokens": 60,
                 "input_tokens_details": {
                     "cached_tokens": 180
                 }
@@ -302,6 +314,17 @@ data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n";
         assert_eq!(u.prompt_tokens, 250);
         assert_eq!(u.completion_tokens, 60);
         assert_eq!(u.cached_prompt_tokens, 180);
+        assert_eq!(u.cache_write_tokens, 0);
+    }
+
+    #[test]
+    fn from_sse_tail_responses_api_does_not_double_count_cached_tokens() {
+        let tail = b"event: response.completed\n\
+data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1000,\"output_tokens\":120,\"input_tokens_details\":{\"cached_tokens\":900}}}}\n\n";
+        let u = Usage::from_sse_tail(tail);
+        assert_eq!(u.prompt_tokens, 1000);
+        assert_eq!(u.completion_tokens, 120);
+        assert_eq!(u.cached_prompt_tokens, 900);
         assert_eq!(u.cache_write_tokens, 0);
     }
 

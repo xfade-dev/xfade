@@ -222,6 +222,7 @@ pub async fn get_config(state: State<'_, AppState>) -> CmdResult<ConfigDto> {
             api: cfg.api,
             api_key: api_key.as_ref().map(|k| mask_key(k)),
             keychain_allow_all: cfg.keychain_allow_all,
+            require_client_token: cfg.require_client_token,
         }
     })
     .await
@@ -242,6 +243,9 @@ pub async fn set_config(state: State<'_, AppState>, input: ConfigInput) -> CmdRe
             if let Some(allow) = input.keychain_allow_all {
                 core.set_keychain_allow_all(allow)?;
             }
+            if let Some(req_tok) = input.require_client_token {
+                core.set_require_client_token(req_tok)?;
+            }
             if let Some(k) = input
                 .api_key
                 .as_deref()
@@ -259,6 +263,7 @@ pub async fn set_config(state: State<'_, AppState>, input: ConfigInput) -> CmdRe
                 api: cfg.api,
                 api_key: api_key.as_ref().map(|k| mask_key(k)),
                 keychain_allow_all: cfg.keychain_allow_all,
+                require_client_token: cfg.require_client_token,
             })
         },
     )
@@ -606,9 +611,27 @@ pub async fn list_model_map_templates() -> CmdResult<Vec<ModelMapTemplateDto>> {
 
 #[tauri::command]
 pub async fn sync_model_map_templates(
+    state: State<'_, AppState>,
     url: Option<String>,
     dry_run: Option<bool>,
 ) -> CmdResult<TemplateSyncDto> {
+    let core = state.core.clone();
+    let target = url
+        .as_deref()
+        .unwrap_or(xfade_core::proxy::DEFAULT_OPENROUTER_MODELS_URL)
+        .to_string();
+    let allowed = tauri::async_runtime::spawn_blocking(move || core.is_domain_allowed(&target))
+        .await
+        .map_err(err)?
+        .unwrap_or(false);
+    if !allowed {
+        let blocked_url = url
+            .as_deref()
+            .unwrap_or(xfade_core::proxy::DEFAULT_OPENROUTER_MODELS_URL);
+        return Err(format!(
+            "blocked by egress policy: {blocked_url} is not in the registered domain allowlist"
+        ));
+    }
     let res = xfade_core::model_map_templates::sync_model_map_templates(
         url.as_deref(),
         dry_run.unwrap_or(false),

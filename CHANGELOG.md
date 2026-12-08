@@ -4,17 +4,26 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## Unreleased
 
-### Streaming Correctness & Secret Store Safety
-- **fix(proxy)**: Streaming protocol converters (Chat↔Messages, Chat↔Responses, Chat↔Gemini) no longer drop or corrupt output when an upstream network chunk ends mid-line, mid-event, or inside a multi-byte UTF-8 character. A byte-level SSE re-framer (`proxy/sse_frame.rs`) now feeds every converter whole lines/events; tests split fixtures at every byte offset.
-- **fix(secrets)**: `FileStore` (`XFADE_SECRETS=file`) now errors on an unreadable or corrupt secrets file instead of treating it as empty, so a later `set`/`delete` can no longer silently wipe all stored keys.
+### Cross-Platform, Isolation & Egress Hardening
+- **security(egress,doctor)**: Parse loopback hosts with `IpAddr::is_loopback` so lookalike domains (`127.0.0.1.evil.com`, `127.attacker.com`) never bypass egress checks or fool `security doctor`; enforce fail-closed `is_domain_allowed` across proxy forwarding, `/v1/models` probing, `pricing sync`, and `model-map sync`, plus streaming 25 MB / 10 MB body caps against chunked responses.
+- **fix(windows,paths)**: Route `Core::from_env`, CLI `home_dir`/`data_dir`, and GUI `daemon_ctl` through `AppPaths::try_from_env()` (`XFADE_HOME` → `HOME` → platform `USERPROFILE`), and handle `.zip` release archives and in-use `.exe` replacement in `self-update` on Windows.
+- **fix(daemon,ci)**: Pass `home: &Path` into `daemon::write_systemd_unit` and `systemd_unit_path` so Linux unit/integration tests and `scripts/ci/isolation-guard.sh` stay strictly inside sandbox directories instead of modifying `~/.config/systemd/user`.
+- **security(deps)**: Update `serde_json` (`1.0.157+`) and `pin-project-lite` (`0.2.19`) in `Cargo.lock` to resolve `RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, `RUSTSEC-2026-0659`, and a yanked release.
+
+### Proxy Correctness, Usage Accounting & Store Safety
+- **fix(proxy)**: Streaming protocol converters (Chat↔Messages, Chat↔Responses, Chat↔Gemini) no longer drop or corrupt output when an upstream network chunk ends mid-line, mid-event, or inside a multi-byte UTF-8 character (`proxy/sse_frame.rs`). Anthropic→Chat streaming tool calls now route `input_json_delta` by `block_idx`, non-ASCII failover error headers are escaped safely, and 400 payload self-heal retries honor the TTFT deadline.
+- **fix(usage)**: Distinguish OpenAI Responses API `input_tokens` (already inclusive of `input_tokens_details.cached_tokens`) from Anthropic `input_tokens` (uncached-only + `cache_read_input_tokens`) in `Usage::from_json` and `Usage::from_sse_tail` so cached Responses requests are no longer double-counted.
+- **fix(templates)**: Persist a versioned sync envelope in `model_map_templates.json` via `fsutil::write_private` and merge synced `recommended_model` / `preferred_patterns` / `vendor_fallbacks` onto built-in rules for the matching binary version while automatically expiring stale snapshots on binary upgrades.
+- **fix(secrets,config,backup)**: `FileStore` (`XFADE_SECRETS=file`) and `Config::try_load` refuse to silently overwrite corrupt files; `VaultStore` caches decrypted maps by `(mtime, len)` and `FileStore` serializes in-process writes; `backup.rs` rotates backups per config filename prefix; `commit_route_plan` runs inside a single SQLite transaction; plist and systemd unit generators escape special characters.
 - **docs**: Client token prefix documented as `xfade-local-<tool>-*` (was `xf-tok-*`), matching the implementation.
 
 ### Request-Path Latency
 - **perf(store,proxy)**: Request logs, audit rows, session accounting, circuit-state persistence and token `last_used` are now written by a background writer (`Database::write_behind`) instead of synchronously on the request path, so a busy SQLite write lock held by the CLI no longer stalls in-flight requests. Reads that must see queued writes (`recent_request_logs`, stats, sessions, ...) flush the queue first; graceful shutdown flushes too. Session resolution and handover injection run in `spawn_blocking`. The healthy-provider path no longer issues a `DELETE` per successful request.
 
-### Authentication
-- **feat(proxy)**: New opt-in `require_client_token` config (`xfade config set require_client_token true`, restart the daemon): requests must carry a valid per-tool client token (or the static `--auth-token`); unknown credentials get 401. Off by default, so existing setups are unchanged.
+### Authentication & GUI/TUI Parity
+- **feat(proxy,tui,gui,doctor)**: New opt-in `require_client_token` config (`xfade config set require_client_token true`, TUI Config form, GUI `SettingsPage`, and `security doctor` `Local Client Auth` check): requests must carry a valid per-tool client token (or the static `--auth-token`); unknown credentials get 401. Off by default, so existing setups are unchanged.
 - **fix(tokens)**: A client token rotated by another process (e.g. the CLI) is now revoked in a running daemon within 5 seconds; previously the daemon kept accepting the old token until an unrelated cache miss. Token-table reloads on bad credentials are rate-limited and no longer evict valid cached tokens.
+- **fix(gui)**: Offload blocking Tauri commands onto `spawn_blocking`, pass `dryRun` in camelCase for `sync_model_map_templates`, clear per-tool routes cleanly in `RoutesEditor`, and expose `gemini` protocol in `ProviderForm`.
 
 ### Supply Chain
 - **feat(self-update,install)**: When `cosign` is installed, `xfade self-update` and `install.sh` verify the Sigstore signature of `SHA256SUMS` (pinned to the release workflow identity) and abort on failure. Without `cosign` they print a notice; `XFADE_REQUIRE_SIGNATURE=1` makes the signature mandatory.
