@@ -373,7 +373,13 @@ mod tests {
         std::fs::write(&shim, b"@echo off\r\n").unwrap();
         let pathext = ".COM;.EXE;.BAT;.CMD";
         let found = probe_env(dir.path(), pathext, "claude").unwrap();
-        assert_eq!(found, shim);
+        // Windows path lookup is case-insensitive; PATHEXT may surface an
+        // uppercase extension (".CMD") even when the created file uses
+        // lowercase (".cmd").
+        assert_eq!(
+            found.to_string_lossy().to_ascii_lowercase(),
+            shim.to_string_lossy().to_ascii_lowercase()
+        );
     }
 
     #[cfg(windows)]
