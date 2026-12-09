@@ -92,7 +92,7 @@ pub(crate) fn cmd_audit(
     Ok(())
 }
 
-pub(crate) fn cmd_doctor(core: &Core, fix: bool) -> Result<(), CoreError> {
+pub(crate) fn cmd_doctor(core: &Core, fix: bool, strict: bool) -> Result<(), CoreError> {
     if fix {
         let actions = core.security_doctor_fix()?;
         if actions.is_empty() {
@@ -202,6 +202,16 @@ pub(crate) fn cmd_doctor(core: &Core, fix: bool) -> Result<(), CoreError> {
                 );
             }
         }
+    }
+
+    if strict && report.overall_trust != xfade_core::security::TrustState::Guarded {
+        return Err(CoreError::ConfigParse {
+            path: "doctor".into(),
+            msg: format!(
+                "strict mode failed: trust status is {} (expected GUARDED)",
+                report.overall_trust
+            ),
+        });
     }
 
     Ok(())

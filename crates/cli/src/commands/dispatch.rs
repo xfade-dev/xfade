@@ -181,9 +181,13 @@ pub(crate) fn run(cli: Cli) -> Result<(), CoreError> {
             cmd_status(&core)?;
             Ok(())
         }
-        Cmd::Doctor { security: _, fix } => {
+        Cmd::Doctor {
+            security: _,
+            fix,
+            strict,
+        } => {
             let core = build_core()?;
-            cmd_doctor(&core, fix)?;
+            cmd_doctor(&core, fix, strict)?;
             Ok(())
         }
         Cmd::Audit {
@@ -594,6 +598,21 @@ pub(crate) fn run(cli: Cli) -> Result<(), CoreError> {
                     println!("route model: {id} = {m}");
                 }
                 println!("target: {target}");
+                let mut masked_tools = Vec::new();
+                for tool in ToolKind::ALL {
+                    if let Ok(Some((tool_routes, _, _))) = core.db().get_tool_routes(tool.as_str())
+                    {
+                        if !tool_routes.is_empty() {
+                            masked_tools.push(tool.as_str().to_string());
+                        }
+                    }
+                }
+                if !masked_tools.is_empty() {
+                    println!(
+                        "note: tool-specific routes are set for [{}]; they take precedence over global `proxy use` routes for those tools",
+                        masked_tools.join(", ")
+                    );
+                }
                 Ok(())
             }
             ProxyCmd::Status => {
