@@ -110,6 +110,9 @@ jobs:
         run: npm test
 
   isolation:
+    # macOS hosted arm64 capacity can be transiently unavailable; keep Linux
+    # as the hard gate and run macOS isolation as best-effort signal.
+    continue-on-error: ${{ matrix.os == 'macos-15' }}
     strategy:
       fail-fast: false
       matrix:
