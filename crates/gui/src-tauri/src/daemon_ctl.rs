@@ -52,6 +52,7 @@ fn stopped() -> ProxyStatus {
     }
 }
 
+#[cfg(test)]
 pub fn unmanaged_status(
     host: &str,
     port: u16,
@@ -72,7 +73,7 @@ pub fn unmanaged_status(
 /// when `cfg.auth_token` is absent); returns None if not installed.
 pub fn config_in_dir(dd: &Path) -> Option<DaemonConfig> {
     let mut cfg = daemon::read(dd)?;
-    if cfg.auth_token.as_deref().is_none_or(|t| t.is_empty()) {
+    if cfg.auth_token.as_deref().map_or(true, |t| t.is_empty()) {
         cfg.auth_token = std::fs::read_to_string(daemon::token_file_path(dd))
             .ok()
             .map(|s| s.trim().to_string())
@@ -88,6 +89,7 @@ pub fn config() -> Option<DaemonConfig> {
 }
 
 /// Query /__xfade/status. Returns stopped on connection/auth failure.
+#[cfg(test)]
 pub async fn status(host: &str, port: u16, auth_token: Option<&str>) -> ProxyStatus {
     status_with_managed(host, port, auth_token, true).await
 }
@@ -159,6 +161,7 @@ pub fn install_args(host: &str, port: u16, auth_token: Option<String>) -> Vec<St
 }
 
 /// Args for `xfade serve uninstall`.
+#[cfg(test)]
 pub fn uninstall_args() -> Vec<String> {
     vec!["serve".into(), "uninstall".into()]
 }
