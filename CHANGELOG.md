@@ -2,6 +2,15 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## v0.18.5 — 2026-12-09
+
+### CI Stability, Security Gate Maintenance & CLI/Docs Alignment
+- **ci(macOS runners)**: Switched CI macOS jobs from `macos-14` to `macos-15` and made `isolation (macOS)` best-effort (`continue-on-error`) to prevent transient hosted arm64 capacity shortages from failing the entire CI workflow, while keeping Linux isolation as a hard gate.
+- **security(deps)**: Updated yanked lockfile entries `serde`, `serde_core`, and `serde_derive` from `1.0.229` to `1.0.230`, restoring `cargo-deny` `advisories` gate health (`yanked = deny`).
+- **fix(core,test,windows)**: Made the `run::tests::resolve_command_finds_cmd_shim_via_pathext` assertion case-insensitive for Windows path extension casing (`.CMD` vs `.cmd`) to avoid false negatives without changing runtime behavior.
+- **feat(cli,doctor)**: Added `xfade doctor --strict` to return non-zero when trust is not `GUARDED` (CI/automation-friendly), surfaced `route` and `catalog` in root `--help`, clarified daemon help text, and warn when tool-specific routes mask global `proxy use` routes.
+- **docs**: Synced `README`/`README.zh-CN`/`SECURITY.md`/`docs/api.md` with actual behavior (client-config key isolation wording, optional `require_client_token`, and corrected CLI syntax).
+
 ## v0.18.4 — 2026-12-09
 
 ### Cross-Platform, Isolation & Egress Hardening
