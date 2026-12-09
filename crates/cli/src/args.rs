@@ -16,6 +16,8 @@ CORE ROUTING & SWITCHING:
   status       View current status (daemon, routes, circuit breaker, and trust status)
   current      Show the currently-active provider per tool
   tui          Interactive TUI for switching providers
+  route        Tier Routing v2 matrix, explain, apply, suggest, and undo
+  catalog      Provider model catalog management
 
 GATEWAY & TRAFFIC GOVERNANCE:
   serve        Start the local proxy service / manage the daemon
@@ -139,6 +141,9 @@ pub(crate) enum Cmd {
         /// Automatically remediate file permissions and convert exposed configs to loopback gateway
         #[arg(long)]
         fix: bool,
+        /// Exit non-zero when trust is not GUARDED (for CI / automation gate)
+        #[arg(long)]
+        strict: bool,
     },
     /// View and export structured security audit logs
     Audit {
@@ -398,7 +403,7 @@ pub(crate) enum ProxyCmd {
 
 #[derive(Subcommand)]
 pub(crate) enum ServeCmd {
-    /// Install as a launchd resident daemon (macOS, autostart on boot + restart on crash)
+    /// Install as a user daemon/service (launchd on macOS, systemd --user on Linux)
     Install {
         #[arg(long, default_value = "24860")]
         port: u16,
@@ -409,7 +414,7 @@ pub(crate) enum ServeCmd {
     },
     /// Uninstall the daemon
     Uninstall,
-    /// Stop the daemon (alias of uninstall)
+    /// Legacy alias of `uninstall` (removes daemon registration)
     Stop,
     /// Query daemon status
     Status,
