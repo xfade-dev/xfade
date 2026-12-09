@@ -64,8 +64,8 @@ xfade status
 xfade project
 xfade self-update
 
-xfade run <provider> --tool <t> [--model M] [--direct] [-- <args>...]
-xfade <claude|codex|opencode|pi|omp|aider|cline|hermes|openclaw|agy> [<provider>] [--model M] [--direct] [-- <args>...]
+xfade run <provider> --tool <t> [-- <args>...]
+xfade <claude|codex|opencode|pi|omp|aider|cline|hermes|openclaw|agy> [<provider>] [--model M] [--base-url URL] [--key KEY] [-- <args>...]
 
 xfade config                       # view global config
 xfade config set <key> <value>     # key: secrets|base_url|model|api|api_key|keychain_allow_all|require_client_token|ttft_timeout_secs|idle_timeout_secs
@@ -75,7 +75,7 @@ xfade serve [--port 24860] [--host 127.0.0.1] [--auth-token T | --auth-token-fil
 xfade serve install [--port --host --auth-token]
 xfade serve uninstall | stop | status | restart
 
-xfade proxy use a b [--tool <t>] [--model M] [--route-model <id>=<model>] [--target chat|messages]
+xfade proxy use a b [--model M] [--route-model <id>=<model>] [--target chat|messages]
 xfade proxy status | clear
 xfade proxy smart on|off
 xfade proxy failover-4xx on|off
@@ -101,7 +101,7 @@ xfade pricing list | set | rm | sync
 xfade stats [--since 7d] [--by provider|model|session]
 xfade sessions [--tool <t>] [--limit N]
 xfade handover [--tool <t>] [--session ID]
-xfade doctor [--security] [--fix]
+xfade doctor [--security] [--fix] [--strict]
 xfade audit [--limit N] [--tool <t>] [--export] [--format json|csv]
 xfade egress policy [registered|unrestricted] | add <domain> | rm <domain> | ls
 ```
