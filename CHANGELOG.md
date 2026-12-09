@@ -2,7 +2,7 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## v0.18.4 — 2026-12-09
 
 ### Cross-Platform, Isolation & Egress Hardening
 - **security(egress,doctor)**: Parse loopback hosts with `IpAddr::is_loopback` so lookalike domains (`127.0.0.1.evil.com`, `127.attacker.com`) never bypass egress checks or fool `security doctor`; enforce fail-closed `is_domain_allowed` across proxy forwarding, `/v1/models` probing, `pricing sync`, and `model-map sync`, plus streaming 25 MB / 10 MB body caps against chunked responses.
@@ -27,7 +27,8 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ### Supply Chain
 - **feat(self-update,install)**: When `cosign` is installed, `xfade self-update` and `install.sh` verify the Sigstore signature of `SHA256SUMS` (pinned to the release workflow identity) and abort on failure. Without `cosign` they print a notice; `XFADE_REQUIRE_SIGNATURE=1` makes the signature mandatory.
-- **ci**: Workflow actions pinned to commit SHAs with `permissions: contents: read`; added an `e2e` job (`scripts/e2e-test.sh`) and informational `windows` and `gui` (Tauri backend clippy/test) jobs.
+- **ci**: Workflow actions pinned to commit SHAs with `permissions: contents: read`; added an `e2e` job (`scripts/e2e-test.sh`) and informational `windows` and `gui` (Tauri backend clippy/test) jobs; publish `scripts/install.sh` as a checksummed, Sigstore-signed, provenance-attested `install.sh` GitHub Release asset (`xfade.sh` installer entry point).
+- **docs**: Backfilled missing `docs/release-notes/` (`v0.1.0`–`v0.6.0`, `v0.8.3`), organized public `docs/` boundaries (`docs/README.md`), and updated `AGENT.md` release-notes sync guidance.
 
 ### Refactor
 - **refactor(core)**: Split `proxy/convert.rs` (3184 lines) into `convert/{mod,anthropic,responses,tests}.rs` and `service.rs` (2202 lines) into `service/{mod,routing,catalog,tests}.rs`. No behavior or public API change; deduplicated `token_matches`.
