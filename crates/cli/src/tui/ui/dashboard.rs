@@ -126,7 +126,8 @@ pub(super) fn draw_list(f: &mut Frame, app: &App, stats: &[StatsRow], area: Rect
         })
         .collect();
     let list = List::new(items).block(list_block);
-    f.render_widget(list, area);
+    let mut state = ListState::default().with_selected(Some(app.selected));
+    f.render_stateful_widget(list, area, &mut state);
 }
 
 pub(super) fn draw_provider_details(f: &mut Frame, app: &App, area: Rect) {
@@ -242,7 +243,11 @@ pub(super) fn draw_provider_details(f: &mut Frame, app: &App, area: Rect) {
         status_str,
     ]));
 
-    let key_ref = format!("OS Keychain [ref:{}]", p.key_ref);
+    let backend_label = match app.secrets_backend {
+        xfade_core::SecretsBackend::Keyring => "OS Keychain",
+        xfade_core::SecretsBackend::File => "Secrets file",
+    };
+    let key_ref = format!("{backend_label} [ref:{}]", p.key_ref);
     lines.push(Line::from(vec![
         Span::styled("  • Credential: ", Style::default().fg(Color::DarkGray)),
         Span::styled(key_ref, Style::default().fg(Color::DarkGray)),
@@ -290,6 +295,25 @@ pub(super) fn draw_gateway_metrics(f: &mut Frame, app: &App, stats: &[StatsRow],
         ),
     ]));
 
+    let open_for_tool = app
+        .runtime_snapshot
+        .as_ref()
+        .map(|snap| snap.open_circuits_for_tool(app.tool.as_str()));
+    let is_circuit_open = open_for_tool
+        .as_ref()
+        .is_some_and(|open| open.contains(&p.id));
+    let circuit_span = match &open_for_tool {
+        Some(_) if is_circuit_open => Span::styled(
+            "OPEN (Tripped / Cooling down)",
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ),
+        Some(_) => Span::styled("CLOSED (Healthy)", Style::default().fg(Color::Green)),
+        None => Span::styled(
+            "Unknown (no live daemon snapshot)",
+            Style::default().fg(Color::DarkGray),
+        ),
+    };
+
     if let Some(row) = maybe_stat {
         let ok = if row.requests > 0 {
             100.0 * (1.0 - row.errors as f64 / row.requests as f64)
@@ -298,14 +322,21 @@ pub(super) fn draw_gateway_metrics(f: &mut Frame, app: &App, stats: &[StatsRow],
         };
         let ok_color = if ok >= 95.0 { Color::Green } else { Color::Red };
 
-        lines.push(Line::from(vec![
+        let mut req_spans = vec![
             Span::styled("  • Requests:   ", Style::default().fg(Color::DarkGray)),
             Span::styled(
                 format!("{} reqs", row.requests),
                 Style::default().add_modifier(Modifier::BOLD),
             ),
             Span::styled(format!(" ({ok:.1}% ok)"), Style::default().fg(ok_color)),
-        ]));
+        ];
+        if is_circuit_open {
+            req_spans.push(Span::styled(
+                " · CIRCUIT OPEN",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ));
+        }
+        lines.push(Line::from(req_spans));
 
         lines.push(Line::from(vec![
             Span::styled("  • Latency:    ", Style::default().fg(Color::DarkGray)),
@@ -358,6 +389,11 @@ pub(super) fn draw_gateway_metrics(f: &mut Frame, app: &App, stats: &[StatsRow],
                 ),
             ]));
         }
+
+        lines.push(Line::from(vec![
+            Span::styled("  • Circuit:    ", Style::default().fg(Color::DarkGray)),
+            circuit_span,
+        ]));
     } else {
         lines.push(Line::from(vec![
             Span::styled("  • Traffic:    ", Style::default().fg(Color::DarkGray)),
@@ -368,10 +404,7 @@ pub(super) fn draw_gateway_metrics(f: &mut Frame, app: &App, stats: &[StatsRow],
         ]));
         lines.push(Line::from(vec![
             Span::styled("  • Circuit:    ", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                "CLOSED (Healthy / Standby)",
-                Style::default().fg(Color::Green),
-            ),
+            circuit_span,
         ]));
     }
 

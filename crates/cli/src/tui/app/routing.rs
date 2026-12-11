@@ -113,6 +113,7 @@ impl App {
                 available_models,
             });
         }
+        self.reset_cursor_to_end();
     }
 
     pub fn model_map_start_edit(&mut self) {
@@ -133,6 +134,7 @@ impl App {
                 available_models,
             });
         }
+        self.reset_cursor_to_end();
     }
 
     pub fn model_map_delete(&mut self, core: &Core) {
@@ -701,23 +703,22 @@ impl App {
         }
     }
 
-    pub fn model_map_template_sync(&mut self, core: &Core) {
-        let res = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(rt) => rt.block_on(
-                xfade_core::model_map_templates::sync_model_map_templates_with_db(
-                    Some(core.db()),
-                    None,
-                    false,
-                ),
-            ),
-            Err(e) => {
-                self.message = Some(format!("Sync failed: {e}"));
-                return;
-            }
-        };
+    pub fn begin_template_sync(&mut self) -> bool {
+        if self.template_syncing {
+            self.message = Some("Template sync already running…".into());
+            return false;
+        }
+        self.template_syncing = true;
+        self.message = Some("Syncing model map templates…".into());
+        true
+    }
+
+    pub fn apply_template_sync_result(
+        &mut self,
+        core: &Core,
+        res: std::result::Result<xfade_core::model_map_templates::TemplateSyncResult, String>,
+    ) {
+        self.template_syncing = false;
         match res {
             Ok(stats) => {
                 let mut updated = xfade_core::model_map_templates::all_templates();
@@ -731,6 +732,7 @@ impl App {
                     }
                 }
                 self.model_map_template_refresh_preview();
+                self.model_map_template_refresh_plan(core);
                 self.message = Some(format!(
                     "Synced {} template(s) ({} models inspected)",
                     stats.templates_updated, stats.models_inspected
@@ -917,6 +919,7 @@ impl App {
         {
             pp.saving_name = Some(String::new());
         }
+        self.reset_cursor_to_end();
     }
 
     pub fn model_map_profile_cancel_save(&mut self) {
@@ -930,25 +933,11 @@ impl App {
     }
 
     pub fn model_map_profile_save_char(&mut self, c: char) {
-        if let Some(s) = self
-            .model_map
-            .as_mut()
-            .and_then(|mm| mm.profile_picker.as_mut())
-            .and_then(|pp| pp.saving_name.as_mut())
-        {
-            s.push(c);
-        }
+        self.edit_char(c);
     }
 
     pub fn model_map_profile_save_backspace(&mut self) {
-        if let Some(s) = self
-            .model_map
-            .as_mut()
-            .and_then(|mm| mm.profile_picker.as_mut())
-            .and_then(|pp| pp.saving_name.as_mut())
-        {
-            s.pop();
-        }
+        self.edit_backspace();
     }
 
     pub fn model_map_profile_commit_save(&mut self, core: &Core) {
@@ -1055,6 +1044,7 @@ impl App {
                 result,
             });
         }
+        self.reset_cursor_to_end();
     }
 
     pub fn model_map_close_explain(&mut self) {
@@ -1063,32 +1053,40 @@ impl App {
         }
     }
 
-    pub fn model_map_explain_char(&mut self, core: &Core, c: char) {
+    pub fn model_map_refresh_explain(&mut self, core: &Core) {
         let tool_str = self.tool.as_str().to_string();
+        let snap = self.runtime_snapshot.as_ref();
         if let Some(ex) = self
             .model_map
             .as_mut()
             .and_then(|mm| mm.explain_overlay.as_mut())
         {
-            ex.query.push(c);
-            ex.result = core.explain_route(&tool_str, &ex.query, None).ok();
-        }
-    }
-
-    pub fn model_map_explain_backspace(&mut self, core: &Core) {
-        let tool_str = self.tool.as_str().to_string();
-        if let Some(ex) = self
-            .model_map
-            .as_mut()
-            .and_then(|mm| mm.explain_overlay.as_mut())
-        {
-            ex.query.pop();
             ex.result = if ex.query.trim().is_empty() {
                 None
             } else {
-                core.explain_route(&tool_str, &ex.query, None).ok()
+                core.explain_route(&tool_str, &ex.query, snap).ok()
             };
         }
+    }
+
+    pub fn model_map_explain_char(&mut self, core: &Core, c: char) {
+        self.edit_char(c);
+        self.model_map_refresh_explain(core);
+    }
+
+    pub fn model_map_explain_backspace(&mut self, core: &Core) {
+        self.edit_backspace();
+        self.model_map_refresh_explain(core);
+    }
+
+    pub fn model_map_explain_delete(&mut self, core: &Core) {
+        self.edit_delete_forward();
+        self.model_map_refresh_explain(core);
+    }
+
+    pub fn model_map_explain_clear(&mut self, core: &Core) {
+        self.edit_clear_field();
+        self.model_map_refresh_explain(core);
     }
 
     pub fn model_map_open_suggest(&mut self, core: &Core) {
@@ -1464,17 +1462,22 @@ impl App {
         }
     }
 
-    pub fn model_map_refresh_catalog(&mut self, core: &Core) {
-        let res = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(rt) => rt.block_on(core.refresh_provider_catalog(None)),
-            Err(e) => {
-                self.message = Some(format!("Catalog refresh failed: {e}"));
-                return;
-            }
-        };
+    pub fn begin_catalog_refresh(&mut self) -> bool {
+        if self.catalog_refreshing {
+            self.message = Some("Catalog refresh already running…".into());
+            return false;
+        }
+        self.catalog_refreshing = true;
+        self.message = Some("Refreshing provider catalog…".into());
+        true
+    }
+
+    pub fn apply_catalog_refresh_result(
+        &mut self,
+        core: &Core,
+        res: std::result::Result<xfade_core::service::CatalogRefreshReport, String>,
+    ) {
+        self.catalog_refreshing = false;
         match res {
             Ok(report) => {
                 self.model_map_refresh_matrix(core);
@@ -1592,6 +1595,7 @@ impl App {
                 r.editing_model = true;
             }
         }
+        self.reset_cursor_to_end();
     }
 
     pub fn routes_finish_edit_model(&mut self) {

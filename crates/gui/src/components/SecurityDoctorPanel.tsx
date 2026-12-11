@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { securityDoctor, securityDoctorFix } from "../api";
 import type { CheckStatus, SecurityDoctorReport, TrustState } from "../types";
-import Toast from "./Toast";
+import { useConfirm } from "./ConfirmDialog";
+import { useToast } from "./Toast";
 
 const TRUST_BADGE: Record<TrustState, string> = {
   Guarded: "bg-emerald-50 text-emerald-700 border-emerald-200",
@@ -20,11 +21,12 @@ export default function SecurityDoctorPanel({
 }: {
   onTrustChange?: (trust?: TrustState) => void;
 }) {
+  const { showToast } = useToast();
+  const confirm = useConfirm();
   const [report, setReport] = useState<SecurityDoctorReport | null>(null);
   const [loading, setLoading] = useState(true);
   const [fixing, setFixing] = useState(false);
   const [actions, setActions] = useState<string[]>([]);
-  const [toast, setToast] = useState<{ message: string; kind: "error" | "success" } | null>(null);
 
   const runCheck = useCallback(() => {
     setLoading(true);
@@ -33,33 +35,35 @@ export default function SecurityDoctorPanel({
         setReport(r);
         onTrustChange?.(r.overall_trust);
       })
-      .catch((e) => setToast({ message: String(e), kind: "error" }))
+      .catch((e) => showToast(String(e), "error"))
       .finally(() => setLoading(false));
-  }, [onTrustChange]);
+  }, [onTrustChange, showToast]);
 
   useEffect(() => {
     runCheck();
   }, [runCheck]);
 
   const runFix = async () => {
-    if (
-      !window.confirm(
-        "Apply automatic security fixes?\n\nThis tightens file permissions, migrates exposed tool configs to the local gateway, and refreshes macOS Keychain ACLs (which may prompt for authorization on legacy items)."
-      )
-    ) {
+    const ok = await confirm({
+      title: "Apply automatic security fixes?",
+      message:
+        "This tightens file permissions, migrates exposed tool configs to the local gateway, and refreshes macOS Keychain ACLs (which may prompt for authorization on legacy items).",
+      confirmLabel: "Fix Issues",
+    });
+    if (!ok) {
       return;
     }
     setFixing(true);
     try {
       const log = await securityDoctorFix();
       setActions(log);
-      setToast({
-        message: log.length > 0 ? `Applied ${log.length} fix(es)` : "No changes needed",
-        kind: "success",
-      });
+      showToast(
+        log.length > 0 ? `Applied ${log.length} fix(es)` : "No changes needed",
+        "success"
+      );
       runCheck();
     } catch (e) {
-      setToast({ message: String(e), kind: "error" });
+      showToast(String(e), "error");
     } finally {
       setFixing(false);
     }
@@ -165,13 +169,6 @@ export default function SecurityDoctorPanel({
         </div>
       )}
 
-      {toast && (
-        <Toast
-          message={toast.message}
-          kind={toast.kind}
-          onClose={() => setToast(null)}
-        />
-      )}
     </div>
   );
 }

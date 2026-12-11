@@ -1,23 +1,24 @@
 import { useCallback, useEffect, useState } from "react";
 import type { ProxyStatus } from "../types";
 import { proxyRestart, proxyStart, proxyStatus, proxyStop } from "../api";
+import { circuitBadge } from "../observability";
 import RoutesEditor from "../components/RoutesEditor";
 import ModelMapEditor from "../components/ModelMapEditor";
-import Toast from "../components/Toast";
+import { useToast } from "../components/Toast";
 
 export default function ProxyPage({ onStatusChange }: { onStatusChange?: () => void }) {
+  const { showToast } = useToast();
   const [host, setHost] = useState("127.0.0.1");
   const [port, setPort] = useState(24860);
   const [authToken, setAuthToken] = useState("");
   const [status, setStatus] = useState<ProxyStatus | null>(null);
   const [busy, setBusy] = useState(false);
-  const [toast, setToast] = useState<{ message: string; kind: "error" | "success" } | null>(null);
 
   const fetchStatus = useCallback(() => {
     proxyStatus()
       .then(setStatus)
-      .catch((e) => setToast({ message: String(e), kind: "error" }));
-  }, []);
+      .catch((e) => showToast(String(e), "error"));
+  }, [showToast]);
 
   useEffect(() => {
     fetchStatus();
@@ -34,10 +35,10 @@ export default function ProxyPage({ onStatusChange }: { onStatusChange?: () => v
     try {
       const s = await proxyStart(host, port, authToken.trim() || null);
       setStatus(s);
-      setToast({ message: `Proxy started :${port}`, kind: "success" });
+      showToast(`Proxy started :${port}`, "success");
       onStatusChange?.();
     } catch (e) {
-      setToast({ message: String(e), kind: "error" });
+      showToast(String(e), "error");
     } finally {
       setBusy(false);
     }
@@ -48,10 +49,10 @@ export default function ProxyPage({ onStatusChange }: { onStatusChange?: () => v
     try {
       const s = await proxyStop();
       setStatus(s);
-      setToast({ message: "Proxy stopped", kind: "success" });
+      showToast("Proxy stopped", "success");
       onStatusChange?.();
     } catch (e) {
-      setToast({ message: String(e), kind: "error" });
+      showToast(String(e), "error");
     } finally {
       setBusy(false);
     }
@@ -62,10 +63,10 @@ export default function ProxyPage({ onStatusChange }: { onStatusChange?: () => v
     try {
       const s = await proxyRestart();
       setStatus(s);
-      setToast({ message: "Proxy restarted", kind: "success" });
+      showToast("Proxy restarted", "success");
       onStatusChange?.();
     } catch (e) {
-      setToast({ message: String(e), kind: "error" });
+      showToast(String(e), "error");
     } finally {
       setBusy(false);
     }
@@ -168,20 +169,35 @@ export default function ProxyPage({ onStatusChange }: { onStatusChange?: () => v
               <thead className="text-left text-gray-400">
                 <tr>
                   <th className="pr-4 py-1">provider</th>
+                  <th className="pr-4 py-1">state</th>
                   <th className="pr-4 py-1">fails</th>
                   <th className="pr-4 py-1">Cooldown remaining (s)</th>
                 </tr>
               </thead>
               <tbody>
-                {status.circuits.map((c) => (
-                  <tr key={c.provider_id} className="font-mono">
-                    <td className="pr-4 py-1">{c.provider_id}</td>
-                    <td className="pr-4 py-1">{c.fails}</td>
-                    <td className="pr-4 py-1">
-                      {c.cooldown_remaining_secs ?? "—"}
-                    </td>
-                  </tr>
-                ))}
+                {status.circuits.map((c) => {
+                  const badge = circuitBadge(c);
+                  const pillCls =
+                    badge.tone === "red"
+                      ? "bg-red-100 text-red-700"
+                      : badge.tone === "amber"
+                        ? "bg-amber-100 text-amber-800"
+                        : "bg-emerald-100 text-emerald-700";
+                  return (
+                    <tr key={c.provider_id} className="font-mono">
+                      <td className="pr-4 py-1">{c.provider_id}</td>
+                      <td className="pr-4 py-1">
+                        <span className={`px-1.5 py-0.5 rounded text-xs font-sans font-medium ${pillCls}`}>
+                          {badge.label}
+                        </span>
+                      </td>
+                      <td className="pr-4 py-1">{c.fails}</td>
+                      <td className="pr-4 py-1">
+                        {c.cooldown_remaining_secs ?? "—"}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -190,14 +206,6 @@ export default function ProxyPage({ onStatusChange }: { onStatusChange?: () => v
 
       <RoutesEditor />
       <ModelMapEditor />
-
-      {toast && (
-        <Toast
-          message={toast.message}
-          kind={toast.kind}
-          onClose={() => setToast(null)}
-        />
-      )}
     </div>
   );
 }

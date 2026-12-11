@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { Provider, ProviderProtocol, ToolKind } from "../types";
 import {
   addProvider,
@@ -11,9 +11,11 @@ import {
   updateProvider,
   useProvider,
 } from "../api";
+import { createRequestGate } from "../requestGuard";
 import ProviderForm from "../components/ProviderForm";
 import BackupsPanel from "../components/BackupsPanel";
-import Toast from "../components/Toast";
+import { useConfirm } from "../components/ConfirmDialog";
+import { useToast } from "../components/Toast";
 
 const TOOLS: { key: ToolKind; label: string }[] = [
   { key: "claude-code", label: "Claude Code" },
@@ -28,7 +30,15 @@ const TOOLS: { key: ToolKind; label: string }[] = [
   { key: "agy", label: "Antigravity" },
 ];
 
-type LatencyState = { status: "probing" } | { status: "ok"; ms: number } | { status: "down" };
+export type LatencyState =
+  | { status: "probing" }
+  | { status: "ok"; ms: number }
+  | { status: "down" };
+
+export interface ToolProbeCache {
+  latencies: Record<string, LatencyState>;
+  models: Record<string, string[]>;
+}
 
 function latencyClass(ms: number): string {
   if (ms <= 100) return "text-cyan-700 bg-cyan-50 border-cyan-200";
@@ -37,33 +47,55 @@ function latencyClass(ms: number): string {
   return "text-red-700 bg-red-50 border-red-200";
 }
 
-export default function ProvidersPage({ onTrustChange }: { onTrustChange?: () => void }) {
+export default function ProvidersPage({
+  onTrustChange,
+  probeCache,
+  onProbeCacheChange,
+}: {
+  onTrustChange?: () => void;
+  probeCache?: Partial<Record<ToolKind, ToolProbeCache>>;
+  onProbeCacheChange?: React.Dispatch<
+    React.SetStateAction<Partial<Record<ToolKind, ToolProbeCache>>>
+  >;
+}) {
+  const { showToast } = useToast();
+  const confirm = useConfirm();
   const [tool, setTool] = useState<ToolKind>("codex");
   const [list, setList] = useState<Provider[]>([]);
   const [directMode, setDirectMode] = useState(false);
   const [loading, setLoading] = useState(false);
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState<Provider | null>(null);
-  const [latencies, setLatencies] = useState<Record<string, LatencyState>>({});
-  const [modelCache, setModelCache] = useState<Record<string, string[]>>({});
+  const [localCache, setLocalCache] = useState<Partial<Record<ToolKind, ToolProbeCache>>>({});
   const [probingModels, setProbingModels] = useState<Record<string, boolean>>({});
-  const [toast, setToast] = useState<{ message: string; kind: "error" | "success" } | null>(null);
+  const [expandedModelsFor, setExpandedModelsFor] = useState<string | null>(null);
+  const loadGate = useRef(createRequestGate());
+
+  const activeCache = probeCache ?? localCache;
+  const setCache = onProbeCacheChange ?? setLocalCache;
+  const latencies = activeCache[tool]?.latencies ?? {};
+  const modelCache = activeCache[tool]?.models ?? {};
 
   const refresh = useCallback(() => {
+    const seq = loadGate.current.next();
     setLoading(true);
     Promise.all([listProviders(tool), isToolDirect(tool).catch(() => false)])
       .then(([providers, isDirect]) => {
+        if (!loadGate.current.isCurrent(seq)) return;
         setList(providers);
         setDirectMode(isDirect);
       })
-      .catch((e) => setToast({ message: String(e), kind: "error" }))
-      .finally(() => setLoading(false));
-  }, [tool]);
+      .catch((e) => {
+        if (loadGate.current.isCurrent(seq)) showToast(String(e), "error");
+      })
+      .finally(() => {
+        if (loadGate.current.isCurrent(seq)) setLoading(false);
+      });
+  }, [tool, showToast]);
 
   useEffect(() => {
-    setLatencies({});
-    setModelCache({});
     setProbingModels({});
+    setExpandedModelsFor(null);
     refresh();
   }, [refresh]);
 
@@ -73,23 +105,37 @@ export default function ProvidersPage({ onTrustChange }: { onTrustChange?: () =>
     const provider = list.find((p) => p.id === id);
     if (provider && provider.base_url === null) return;
 
-    setLatencies((prev) => ({ ...prev, [id]: { status: "probing" } }));
+    const targetTool = tool;
+    setCache((prev) => ({
+      ...prev,
+      [targetTool]: {
+        latencies: { ...(prev[targetTool]?.latencies ?? {}), [id]: { status: "probing" } },
+        models: prev[targetTool]?.models ?? {},
+      },
+    }));
     setProbingModels((prev) => ({ ...prev, [id]: true }));
     const [latRes, modRes] = await Promise.allSettled([
-      probeProviderLatency(tool, id),
-      probeProviderModels(tool, id),
+      probeProviderLatency(targetTool, id),
+      probeProviderModels(targetTool, id),
     ]);
-    setLatencies((prev) => ({
+    setCache((prev) => ({
       ...prev,
-      [id]:
-        latRes.status === "fulfilled" && latRes.value !== null
-          ? { status: "ok", ms: latRes.value }
-          : { status: "down" },
+      [targetTool]: {
+        latencies: {
+          ...(prev[targetTool]?.latencies ?? {}),
+          [id]:
+            latRes.status === "fulfilled" && latRes.value !== null
+              ? { status: "ok", ms: latRes.value }
+              : { status: "down" },
+        },
+        models:
+          modRes.status === "fulfilled"
+            ? { ...(prev[targetTool]?.models ?? {}), [id]: modRes.value }
+            : prev[targetTool]?.models ?? {},
+      },
     }));
-    if (modRes.status === "fulfilled") {
-      setModelCache((prev) => ({ ...prev, [id]: modRes.value }));
-    } else {
-      setToast({ message: `Model probe failed for ${id}: ${modRes.reason}`, kind: "error" });
+    if (modRes.status !== "fulfilled") {
+      showToast(`Model probe failed for ${id}: ${modRes.reason}`, "error");
     }
     setProbingModels((prev) => ({ ...prev, [id]: false }));
   };
@@ -99,47 +145,59 @@ export default function ProvidersPage({ onTrustChange }: { onTrustChange?: () =>
   };
 
   const switchTo = async (id: string, direct = false) => {
-    if (
-      direct &&
-      !window.confirm(
-        `Switch ${tool} to "${id}" in DIRECT mode?\n\nWarning: raw upstream API keys will be written to the tool's config file on disk, and TrustState will become DIRECT.`
-      )
-    ) {
-      return;
+    if (direct) {
+      const ok = await confirm({
+        title: `Switch ${tool} to "${id}" in DIRECT mode?`,
+        message:
+          "Warning: raw upstream API keys will be written to the tool's config file on disk, and TrustState will become DIRECT.",
+        confirmLabel: "Switch (Direct)",
+        destructive: true,
+      });
+      if (!ok) return;
     }
     try {
       await useProvider(tool, id, direct);
-      setToast({
-        message: `Switched to ${id}${direct ? " (direct)" : ""}`,
-        kind: "success",
-      });
+      showToast(`Switched to ${id}${direct ? " (direct)" : ""}`, "success");
       refresh();
       onTrustChange?.();
     } catch (e) {
-      setToast({ message: String(e), kind: "error" });
+      showToast(String(e), "error");
     }
   };
 
   const del = async (id: string) => {
-    if (!window.confirm(`Delete ${id}?`)) return;
+    const ok = await confirm({
+      title: `Delete "${id}"?`,
+      message: `Remove provider "${id}" from ${tool}?`,
+      confirmLabel: "Delete",
+      destructive: true,
+    });
+    if (!ok) return;
     try {
       await removeProvider(tool, id);
+      showToast(`Deleted ${id}`, "success");
       refresh();
     } catch (e) {
-      setToast({ message: String(e), kind: "error" });
+      showToast(String(e), "error");
     }
   };
 
   const doImport = async () => {
     try {
       const p = await importProvider(tool);
-      setToast({
-        message: p ? `Imported ${p.id}` : "No config to import",
-        kind: "success",
-      });
+      showToast(p ? `Imported ${p.id}` : "No config to import", "success");
       refresh();
     } catch (e) {
-      setToast({ message: String(e), kind: "error" });
+      showToast(String(e), "error");
+    }
+  };
+
+  const copyModelId = async (modelId: string) => {
+    try {
+      await navigator.clipboard.writeText(modelId);
+      showToast(`Copied ${modelId}`, "success");
+    } catch {
+      showToast("Clipboard unavailable", "error");
     }
   };
 
@@ -274,14 +332,47 @@ export default function ProvidersPage({ onTrustChange }: { onTrustChange?: () =>
                         </span>
                       )}
                       {models && (
-                        <span className="text-xs px-1.5 py-0.5 rounded border bg-gray-50 text-gray-700 border-gray-200 font-mono">
-                          {models.length} models
-                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedModelsFor((cur) => (cur === p.id ? null : p.id))
+                          }
+                          title="Click to inspect and copy probed models"
+                          className="text-xs px-1.5 py-0.5 rounded border bg-gray-50 hover:bg-gray-100 text-gray-700 border-gray-200 font-mono"
+                        >
+                          {models.length} models {expandedModelsFor === p.id ? "▾" : "▸"}
+                        </button>
                       )}
                       {isProbingModels && !models && (
                         <span className="text-xs text-gray-400">models…</span>
                       )}
                     </div>
+                    {expandedModelsFor === p.id && models && models.length > 0 && (
+                      <div className="mt-2 p-2 rounded border bg-gray-50 max-h-36 overflow-y-auto space-y-1">
+                        <div className="flex items-center justify-between text-[11px] text-gray-500 pb-1 border-b">
+                          <span>Click a model ID to copy</span>
+                          <button
+                            type="button"
+                            className="text-blue-600 hover:underline"
+                            onClick={() => void copyModelId(models.join("\n"))}
+                          >
+                            Copy all
+                          </button>
+                        </div>
+                        <div className="flex flex-wrap gap-1 pt-1">
+                          {models.map((m) => (
+                            <button
+                              key={m}
+                              type="button"
+                              onClick={() => void copyModelId(m)}
+                              className="text-[11px] px-1.5 py-0.5 rounded bg-white border hover:border-blue-400 font-mono"
+                            >
+                              {m}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </td>
                   <td className="py-2 pr-2 text-right space-x-1 whitespace-nowrap">
                     <button
@@ -332,7 +423,13 @@ export default function ProvidersPage({ onTrustChange }: { onTrustChange?: () =>
         </table>
       )}
 
-      <BackupsPanel tool={tool} />
+      <BackupsPanel
+        tool={tool}
+        onRestored={() => {
+          refresh();
+          onTrustChange?.();
+        }}
+      />
 
       {formOpen && (
         <ProviderForm
@@ -341,14 +438,6 @@ export default function ProvidersPage({ onTrustChange }: { onTrustChange?: () =>
           cachedModels={editing ? modelCache[editing.id] ?? [] : []}
           onClose={() => setFormOpen(false)}
           onSave={onSave}
-        />
-      )}
-
-      {toast && (
-        <Toast
-          message={toast.message}
-          kind={toast.kind}
-          onClose={() => setToast(null)}
         />
       )}
     </div>

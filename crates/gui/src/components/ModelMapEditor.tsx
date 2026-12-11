@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   ExplainResult,
   MatrixCellView,
+  ModelMapProfileDto,
   ModelMapTemplateDto,
   ModelMappingDto,
   ModelOverrideRow,
@@ -15,19 +16,25 @@ import type {
 import {
   buildPresetPlan,
   commitRoutePlan,
+  deleteModelMapProfile,
   explainRoute,
   getModelMap,
   getRoutingMatrix,
+  listModelMapProfiles,
   listModelMapTemplates,
   listModelOverrides,
   previewRoutePlan,
   refreshProviderCatalog,
   removeModelMapping,
+  saveModelMapProfile,
   setModelsMerge,
   suggestRoutePlan,
+  switchModelMapProfile,
   undoRouteChange,
 } from "../api";
-import Toast from "./Toast";
+import { createRequestGate, formatCellDiffAction } from "../requestGuard";
+import { useConfirm } from "./ConfirmDialog";
+import { useToast } from "./Toast";
 
 const TOOLS = [
   "claude",
@@ -79,10 +86,16 @@ function formatCatalogAge(ts: number | null): string {
 }
 
 export default function ModelMapEditor() {
+  const { showToast } = useToast();
+  const confirm = useConfirm();
   const [tool, setTool] = useState("claude");
   const [matrix, setMatrix] = useState<RoutingMatrixView | null>(null);
   const [overrides, setOverrides] = useState<ModelOverrideRow[]>([]);
   const [legacyMappings, setLegacyMappings] = useState<ModelMappingDto[]>([]);
+  const [profiles, setProfiles] = useState<ModelMapProfileDto[]>([]);
+  const [newProfileName, setNewProfileName] = useState("");
+  const [profileReplace, setProfileReplace] = useState(false);
+  const [profileBusy, setProfileBusy] = useState(false);
   const [modelsMerge, setModelsMergeState] = useState(false);
   const [refreshingCatalog, setRefreshingCatalog] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -113,22 +126,29 @@ export default function ModelMapEditor() {
   const [explainQuery, setExplainQuery] = useState("claude-sonnet-5-5[1m]");
   const [explainResult, setExplainResult] = useState<ExplainResult | null>(null);
 
-  const [toast, setToast] = useState<{ message: string; kind: "error" | "success" } | null>(null);
+  const loadGate = useRef(createRequestGate());
+  const previewGate = useRef(createRequestGate());
 
   const load = useCallback(() => {
+    const seq = loadGate.current.next();
     Promise.all([
       getRoutingMatrix(tool),
       listModelOverrides(tool),
       getModelMap(),
+      listModelMapProfiles().catch(() => [] as ModelMapProfileDto[]),
     ])
-      .then(([mat, ovs, mm]) => {
+      .then(([mat, ovs, mm, profs]) => {
+        if (!loadGate.current.isCurrent(seq)) return;
         setMatrix(mat);
         setOverrides(ovs);
         setLegacyMappings(mm.mappings);
         setModelsMergeState(mm.models_merge);
+        setProfiles(profs);
       })
-      .catch((e) => setToast({ message: String(e), kind: "error" }));
-  }, [tool]);
+      .catch((e) => {
+        if (loadGate.current.isCurrent(seq)) showToast(String(e), "error");
+      });
+  }, [tool, showToast]);
 
   useEffect(() => {
     load();
@@ -141,18 +161,15 @@ export default function ModelMapEditor() {
       await load();
       const failed = report.providers.filter((p) => p.error);
       if (failed.length > 0) {
-        setToast({
-          message: `Refreshed ${report.total_models} catalog model(s); ${failed.length} provider(s) failed (${failed.map((p) => `${p.provider_id}: ${p.error}`).join("; ")})`,
-          kind: "error",
-        });
+        showToast(
+          `Refreshed ${report.total_models} catalog model(s); ${failed.length} provider(s) failed (${failed.map((p) => `${p.provider_id}: ${p.error}`).join("; ")})`,
+          "error"
+        );
       } else {
-        setToast({
-          message: `Refreshed ${report.total_models} catalog model(s)`,
-          kind: "success",
-        });
+        showToast(`Refreshed ${report.total_models} catalog model(s)`, "success");
       }
     } catch (e) {
-      setToast({ message: String(e), kind: "error" });
+      showToast(String(e), "error");
     } finally {
       setRefreshingCatalog(false);
     }
@@ -164,7 +181,7 @@ export default function ModelMapEditor() {
       const res = await explainRoute(tool, explainQuery);
       setExplainResult(res);
     } catch (e) {
-      setToast({ message: String(e), kind: "error" });
+      showToast(String(e), "error");
     }
   };
 
@@ -172,20 +189,19 @@ export default function ModelMapEditor() {
     try {
       const res = await undoRouteChange(tool);
       await load();
-      setToast({
-        message: `Restored ${res.applied_cells} cell(s) from undo snapshot`,
-        kind: "success",
-      });
+      showToast(`Restored ${res.applied_cells} cell(s) from undo snapshot`, "success");
     } catch (e) {
-      setToast({ message: String(e), kind: "error" });
+      showToast(String(e), "error");
     }
   };
 
   const openPresetDrawer = async () => {
     setPlanMode("preset");
     setPlanDrawerOpen(true);
+    const seq = previewGate.current.next();
     try {
       const list = templates.length > 0 ? templates : await listModelMapTemplates();
+      if (!previewGate.current.isCurrent(seq)) return;
       setTemplates(list);
       const nextId = list.some((t) => t.id === presetId) ? presetId : list[0]?.id ?? "";
       setPresetId(nextId);
@@ -198,24 +214,27 @@ export default function ModelMapEditor() {
           presetReplaceAll
         );
         const prev = await previewRoutePlan(plan, forceManual);
+        if (!previewGate.current.isCurrent(seq)) return;
         setActivePlan(plan);
         setPlanPreview(prev);
       }
     } catch (e) {
-      setToast({ message: String(e), kind: "error" });
+      if (previewGate.current.isCurrent(seq)) showToast(String(e), "error");
     }
   };
 
   const openSuggestDrawer = async (nextStrat = strategy) => {
     setPlanMode("suggest");
     setPlanDrawerOpen(true);
+    const seq = previewGate.current.next();
     try {
       const plan = await suggestRoutePlan(tool, nextStrat);
       const prev = await previewRoutePlan(plan, forceManual);
+      if (!previewGate.current.isCurrent(seq)) return;
       setActivePlan(plan);
       setPlanPreview(prev);
     } catch (e) {
-      setToast({ message: String(e), kind: "error" });
+      if (previewGate.current.isCurrent(seq)) showToast(String(e), "error");
     }
   };
 
@@ -226,6 +245,7 @@ export default function ModelMapEditor() {
     nextReplaceAll: boolean,
     nextForceManual: boolean
   ) => {
+    const seq = previewGate.current.next();
     try {
       const plan = await buildPresetPlan(
         nextPresetId,
@@ -234,10 +254,12 @@ export default function ModelMapEditor() {
         nextReplace,
         nextReplaceAll
       );
+      const prev = await previewRoutePlan(plan, nextForceManual);
+      if (!previewGate.current.isCurrent(seq)) return;
       setActivePlan(plan);
-      setPlanPreview(await previewRoutePlan(plan, nextForceManual));
+      setPlanPreview(prev);
     } catch (e) {
-      setToast({ message: String(e), kind: "error" });
+      if (previewGate.current.isCurrent(seq)) showToast(String(e), "error");
     }
   };
 
@@ -248,12 +270,12 @@ export default function ModelMapEditor() {
       const receipt = await commitRoutePlan(activePlan, forceManual);
       setPlanDrawerOpen(false);
       await load();
-      setToast({
-        message: `Applied ${receipt.applied_cells} cell(s) (skipped ${receipt.skipped_manual_cells} manual) · undo: ${receipt.undo_snapshot_id}`,
-        kind: "success",
-      });
+      showToast(
+        `Applied ${receipt.applied_cells} cell(s) (skipped ${receipt.skipped_manual_cells} manual) · undo: ${receipt.undo_snapshot_id}`,
+        "success"
+      );
     } catch (e) {
-      setToast({ message: String(e), kind: "error" });
+      showToast(String(e), "error");
     } finally {
       setCommitting(false);
     }
@@ -284,9 +306,9 @@ export default function ModelMapEditor() {
       await commitRoutePlan(plan, true);
       setEditCell(null);
       await load();
-      setToast({ message: "Cell updated (manual)", kind: "success" });
+      showToast("Cell updated (manual)", "success");
     } catch (e) {
-      setToast({ message: String(e), kind: "error" });
+      showToast(String(e), "error");
     }
   };
 
@@ -311,9 +333,58 @@ export default function ModelMapEditor() {
       await commitRoutePlan(plan, true);
       setEditCell(null);
       await load();
-      setToast({ message: "Cell removed", kind: "success" });
+      showToast("Cell removed", "success");
     } catch (e) {
-      setToast({ message: String(e), kind: "error" });
+      showToast(String(e), "error");
+    }
+  };
+
+  const handleSaveProfile = async () => {
+    const name = newProfileName.trim();
+    if (!name) return;
+    setProfileBusy(true);
+    try {
+      await saveModelMapProfile(name);
+      setNewProfileName("");
+      await load();
+      showToast(`Saved profile "${name}"`, "success");
+    } catch (e) {
+      showToast(String(e), "error");
+    } finally {
+      setProfileBusy(false);
+    }
+  };
+
+  const handleSwitchProfile = async (name: string) => {
+    setProfileBusy(true);
+    try {
+      const count = await switchModelMapProfile(name, profileReplace);
+      await load();
+      showToast(`Applied profile "${name}" (${count} mapping(s))`, "success");
+    } catch (e) {
+      showToast(String(e), "error");
+    } finally {
+      setProfileBusy(false);
+    }
+  };
+
+  const handleDeleteProfile = async (name: string) => {
+    const ok = await confirm({
+      title: `Delete profile "${name}"?`,
+      message: `Remove saved model map profile "${name}"?`,
+      confirmLabel: "Delete",
+      destructive: true,
+    });
+    if (!ok) return;
+    setProfileBusy(true);
+    try {
+      await deleteModelMapProfile(name);
+      await load();
+      showToast(`Deleted profile "${name}"`, "success");
+    } catch (e) {
+      showToast(String(e), "error");
+    } finally {
+      setProfileBusy(false);
     }
   };
 
@@ -323,7 +394,6 @@ export default function ModelMapEditor() {
 
   return (
     <div className="space-y-4">
-      {toast && <Toast message={toast.message} kind={toast.kind} onClose={() => setToast(null)} />}
 
       {/* Header bar */}
       <div className="flex flex-wrap items-center justify-between gap-2 bg-white border rounded-lg p-3">
@@ -540,7 +610,7 @@ export default function ModelMapEditor() {
                       await setModelsMerge(next);
                       setModelsMergeState(next);
                     } catch (err) {
-                      setToast({ message: String(err), kind: "error" });
+                      showToast(String(err), "error");
                     }
                   }}
                 />
@@ -600,7 +670,7 @@ export default function ModelMapEditor() {
                             );
                             load();
                           } catch (err) {
-                            setToast({ message: String(err), kind: "error" });
+                            showToast(String(err), "error");
                           }
                         }}
                       >
@@ -611,6 +681,77 @@ export default function ModelMapEditor() {
                 </div>
               </div>
             )}
+
+            <div className="border-t pt-3">
+              <div className="flex items-center justify-between mb-2">
+                <div className="font-semibold text-gray-600">
+                  Saved Model Map Profiles ({profiles.length})
+                </div>
+                <label className="flex items-center gap-1.5 text-gray-500">
+                  <input
+                    type="checkbox"
+                    checked={profileReplace}
+                    onChange={(e) => setProfileReplace(e.target.checked)}
+                  />
+                  <span>Replace existing mappings on switch</span>
+                </label>
+              </div>
+              <div className="flex items-center gap-2 mb-2">
+                <input
+                  type="text"
+                  value={newProfileName}
+                  onChange={(e) => setNewProfileName(e.target.value)}
+                  placeholder="New profile name…"
+                  className="border rounded px-2 py-1 text-xs flex-1"
+                />
+                <button
+                  type="button"
+                  disabled={profileBusy || !newProfileName.trim()}
+                  onClick={handleSaveProfile}
+                  className="px-2.5 py-1 rounded bg-gray-900 text-white disabled:opacity-40"
+                >
+                  Save current
+                </button>
+              </div>
+              {profiles.length > 0 && (
+                <div className="space-y-1">
+                  {profiles.map((prof) => (
+                    <div
+                      key={prof.name}
+                      className="flex items-center justify-between bg-gray-50 px-2 py-1 rounded"
+                    >
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono font-medium">{prof.name}</span>
+                        <span className="text-gray-400">({prof.rule_count} rules)</span>
+                        {prof.is_active && (
+                          <span className="px-1.5 py-0.2 rounded bg-emerald-100 text-emerald-700">
+                            active
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={profileBusy}
+                          onClick={() => handleSwitchProfile(prof.name)}
+                          className="text-blue-600 hover:underline disabled:opacity-40"
+                        >
+                          Switch
+                        </button>
+                        <button
+                          type="button"
+                          disabled={profileBusy}
+                          onClick={() => handleDeleteProfile(prof.name)}
+                          className="text-red-600 hover:underline disabled:opacity-40"
+                        >
+                          Delete
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
 
             {legacyMappings.length > 0 && (
               <div>
@@ -633,7 +774,7 @@ export default function ModelMapEditor() {
                             await removeModelMapping(m.alias, m.provider_id);
                             load();
                           } catch (err) {
-                            setToast({ message: String(err), kind: "error" });
+                            showToast(String(err), "error");
                           }
                         }}
                       >
@@ -835,14 +976,32 @@ export default function ModelMapEditor() {
             )}
 
             <div className="flex-1 overflow-y-auto space-y-1.5 text-xs">
-              {planPreview?.cell_diffs.map((d, idx) => (
-                <div key={idx} className="border rounded p-2 font-mono">
-                  <div className="font-semibold">
-                    {d.tier}/{d.provider_id}
+              {planPreview?.cell_diffs.map((d, idx) => {
+                const diff = formatCellDiffAction(d.action);
+                const toneCls =
+                  diff.tone === "green"
+                    ? "bg-emerald-100 text-emerald-700"
+                    : diff.tone === "blue"
+                      ? "bg-blue-100 text-blue-700"
+                      : diff.tone === "red"
+                        ? "bg-red-100 text-red-700"
+                        : diff.tone === "amber"
+                          ? "bg-amber-100 text-amber-800"
+                          : "bg-gray-100 text-gray-600";
+                return (
+                  <div key={idx} className="border rounded p-2 space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono font-semibold">
+                        {d.tier}/{d.provider_id}
+                      </span>
+                      <span className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${toneCls}`}>
+                        {diff.label}
+                      </span>
+                    </div>
+                    <div className="font-mono text-gray-600 break-all">{diff.detail}</div>
                   </div>
-                  <div className="text-gray-600">{JSON.stringify(d.action)}</div>
-                </div>
-              ))}
+                );
+              })}
               {planPreview?.issues.map((iss, idx) => (
                 <div
                   key={`iss-${idx}`}
@@ -869,7 +1028,7 @@ export default function ModelMapEditor() {
                       try {
                         setPlanPreview(await previewRoutePlan(activePlan, next));
                       } catch (err) {
-                        setToast({ message: String(err), kind: "error" });
+                        showToast(String(err), "error");
                       }
                     }
                   }}

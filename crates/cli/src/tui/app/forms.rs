@@ -1,65 +1,277 @@
 use super::*;
 
+fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(b, _)| b)
+        .unwrap_or(s.len())
+}
+
+fn insert_char_at(s: &mut String, cursor: &mut usize, c: char) {
+    let len = s.chars().count();
+    let idx = (*cursor).min(len);
+    let byte = char_to_byte_idx(s, idx);
+    s.insert(byte, c);
+    *cursor = idx + 1;
+}
+
+fn insert_str_at(s: &mut String, cursor: &mut usize, text: &str, digits_only: bool) {
+    let clean: String = text
+        .chars()
+        .filter(|c| *c != '\r' && *c != '\n' && (!digits_only || c.is_ascii_digit()))
+        .collect();
+    if clean.is_empty() {
+        return;
+    }
+    let len = s.chars().count();
+    let idx = (*cursor).min(len);
+    let byte = char_to_byte_idx(s, idx);
+    s.insert_str(byte, &clean);
+    *cursor = idx + clean.chars().count();
+}
+
+fn remove_char_before(s: &mut String, cursor: &mut usize) {
+    let len = s.chars().count();
+    let idx = (*cursor).min(len);
+    if idx == 0 {
+        return;
+    }
+    let start = char_to_byte_idx(s, idx - 1);
+    let end = char_to_byte_idx(s, idx);
+    s.replace_range(start..end, "");
+    *cursor = idx - 1;
+}
+
+fn remove_char_at(s: &mut String, cursor: &mut usize) {
+    let len = s.chars().count();
+    let idx = (*cursor).min(len);
+    if idx >= len {
+        return;
+    }
+    let start = char_to_byte_idx(s, idx);
+    let end = char_to_byte_idx(s, idx + 1);
+    s.replace_range(start..end, "");
+    *cursor = idx;
+}
+
 impl App {
-    pub fn edit_char(&mut self, c: char) {
+    fn focused_text_mut(&mut self) -> Option<(&mut String, bool)> {
         if let Some(e) = self.edit.as_mut() {
-            match e.field {
-                EditField::Protocol if c == ' ' => {
-                    e.protocol = cycle_choice(&PROTOCOL_CHOICES[1..], &e.protocol, true)
-                }
-                EditField::Protocol => {}
-                _ => focused_field_mut(e).push(c),
-            }
-        } else if let Some(a) = self.add.as_mut() {
-            match a.field {
-                AddField::Id => a.id.push(c),
-                AddField::BaseUrl => a.base_url.push(c),
-                AddField::Model => a.model.push(c),
-                AddField::ApiKey => a.api_key.push(c),
-                // Choice fields: Space steps forward, other keys are ignored.
-                AddField::Protocol if c == ' ' => {
-                    a.protocol = cycle_choice(&PROTOCOL_CHOICES, &a.protocol, true)
-                }
-                AddField::Official if c == ' ' => a.official = !a.official,
-                AddField::Protocol | AddField::Official => {}
-            }
-        } else if let Some(config) = self.config_edit.as_mut() {
-            match config.field {
-                ConfigField::Secrets if c == ' ' => {
-                    config.secrets = cycle_choice(&SECRETS_CHOICES, &config.secrets, true)
-                }
-                ConfigField::Api if c == ' ' => {
-                    config.api = cycle_choice(&API_CHOICES, &config.api, true)
-                }
-                ConfigField::Secrets | ConfigField::Api => {}
-                ConfigField::BaseUrl => config.base_url.push(c),
-                ConfigField::Model => config.model.push(c),
-                ConfigField::TtftTimeout if c.is_ascii_digit() => config.ttft_timeout_secs.push(c),
-                ConfigField::TtftTimeout => {}
-                ConfigField::IdleTimeout if c.is_ascii_digit() => config.idle_timeout_secs.push(c),
-                ConfigField::IdleTimeout => {}
-                ConfigField::RequireClientToken if c == ' ' => {
-                    config.require_client_token = !config.require_client_token;
-                }
-                ConfigField::RequireClientToken => {}
-                ConfigField::ApiKey => config.api_key.push(c),
-            }
-        } else if let Some(mm) = self.model_map.as_mut() {
+            return match e.field {
+                EditField::BaseUrl => Some((&mut e.base_url, false)),
+                EditField::Model => Some((&mut e.model, false)),
+                EditField::ApiKey => Some((&mut e.api_key, false)),
+                EditField::Protocol => None,
+            };
+        }
+        if let Some(a) = self.add.as_mut() {
+            return match a.field {
+                AddField::Id => Some((&mut a.id, false)),
+                AddField::BaseUrl => Some((&mut a.base_url, false)),
+                AddField::Model => Some((&mut a.model, false)),
+                AddField::ApiKey => Some((&mut a.api_key, false)),
+                AddField::Protocol | AddField::Official => None,
+            };
+        }
+        if let Some(config) = self.config_edit.as_mut() {
+            return match config.field {
+                ConfigField::BaseUrl => Some((&mut config.base_url, false)),
+                ConfigField::Model => Some((&mut config.model, false)),
+                ConfigField::TtftTimeout => Some((&mut config.ttft_timeout_secs, true)),
+                ConfigField::IdleTimeout => Some((&mut config.idle_timeout_secs, true)),
+                ConfigField::ApiKey => Some((&mut config.api_key, false)),
+                ConfigField::Secrets | ConfigField::Api | ConfigField::RequireClientToken => None,
+            };
+        }
+        if let Some(mm) = self.model_map.as_mut() {
             if let Some(ed) = mm.editing.as_mut() {
-                match ed.field {
-                    ModelMapField::Alias => ed.alias.push(c),
-                    // Choice field: cycled via ←/→ so only valid providers (or "*") are selected.
-                    ModelMapField::Provider => {}
-                    ModelMapField::UpstreamModel => ed.upstream_model.push(c),
+                return match ed.field {
+                    ModelMapField::Alias => Some((&mut ed.alias, false)),
+                    ModelMapField::UpstreamModel => Some((&mut ed.upstream_model, false)),
+                    ModelMapField::Provider => None,
+                };
+            }
+            if let Some(pp) = mm.profile_picker.as_mut() {
+                if let Some(name) = pp.saving_name.as_mut() {
+                    return Some((name, false));
                 }
             }
-        } else if let Some(r) = self.routes_edit.as_mut() {
+            if let Some(exp) = mm.explain_overlay.as_mut() {
+                return Some((&mut exp.query, false));
+            }
+        }
+        if let Some(r) = self.routes_edit.as_mut() {
             if r.editing_model {
                 if let Some(entry) = r.entries.get_mut(r.selected_row) {
-                    entry.model.push(c);
+                    return Some((&mut entry.model, false));
                 }
             }
         }
+        None
+    }
+
+    fn focused_uses_left_right_choice(&self) -> bool {
+        if let Some(e) = self.edit.as_ref() {
+            return matches!(e.field, EditField::Protocol)
+                || (e.field == EditField::Model && !e.available_models.is_empty());
+        }
+        if let Some(a) = self.add.as_ref() {
+            return matches!(a.field, AddField::Protocol | AddField::Official)
+                || (a.field == AddField::Model && !a.available_models.is_empty());
+        }
+        if let Some(c) = self.config_edit.as_ref() {
+            return matches!(
+                c.field,
+                ConfigField::Secrets | ConfigField::Api | ConfigField::RequireClientToken
+            );
+        }
+        if let Some(mm) = self.model_map.as_ref() {
+            if let Some(ed) = mm.editing.as_ref() {
+                return matches!(ed.field, ModelMapField::Provider)
+                    || (ed.field == ModelMapField::UpstreamModel
+                        && !ed.available_models.is_empty());
+            }
+        }
+        if let Some(r) = self.routes_edit.as_ref() {
+            if r.editing_model {
+                return r
+                    .entries
+                    .get(r.selected_row)
+                    .is_some_and(|e| !e.available_models.is_empty());
+            }
+        }
+        false
+    }
+
+    pub fn reset_cursor_to_end(&mut self) {
+        self.text_cursor = match self.focused_text_mut() {
+            Some((s, _)) => s.chars().count(),
+            None => 0,
+        };
+    }
+
+    pub fn edit_cursor_home(&mut self) {
+        self.text_cursor = 0;
+    }
+
+    pub fn edit_cursor_end(&mut self) {
+        self.reset_cursor_to_end();
+    }
+
+    pub fn edit_cursor_left(&mut self) {
+        if let Some((s, _)) = self.focused_text_mut() {
+            let len = s.chars().count();
+            self.text_cursor = self.text_cursor.min(len).saturating_sub(1);
+        }
+    }
+
+    pub fn edit_cursor_right(&mut self) {
+        if let Some((s, _)) = self.focused_text_mut() {
+            let len = s.chars().count();
+            self.text_cursor = (self.text_cursor + 1).min(len);
+        }
+    }
+
+    pub fn edit_delete_forward(&mut self) {
+        let mut cur = self.text_cursor;
+        if let Some((s, _)) = self.focused_text_mut() {
+            remove_char_at(s, &mut cur);
+        }
+        self.text_cursor = cur;
+    }
+
+    pub fn edit_clear_field(&mut self) {
+        if let Some((s, _)) = self.focused_text_mut() {
+            s.clear();
+            self.text_cursor = 0;
+        }
+    }
+
+    pub fn edit_paste(&mut self, text: &str) {
+        let mut cur = self.text_cursor;
+        if let Some((s, digits_only)) = self.focused_text_mut() {
+            insert_str_at(s, &mut cur, text, digits_only);
+            self.text_cursor = cur;
+        }
+    }
+
+    pub fn edit_left(&mut self) {
+        if self.focused_uses_left_right_choice() {
+            self.edit_cycle(false);
+        } else {
+            self.edit_cursor_left();
+        }
+    }
+
+    pub fn edit_right(&mut self) {
+        if self.focused_uses_left_right_choice() {
+            self.edit_cycle(true);
+        } else {
+            self.edit_cursor_right();
+        }
+    }
+
+    pub fn edit_char(&mut self, c: char) {
+        if let Some(e) = self.edit.as_mut() {
+            if e.field == EditField::Protocol {
+                if c == ' ' {
+                    e.protocol = cycle_choice(&PROTOCOL_CHOICES[1..], &e.protocol, true);
+                }
+                return;
+            }
+        } else if let Some(a) = self.add.as_mut() {
+            match a.field {
+                AddField::Protocol => {
+                    if c == ' ' {
+                        a.protocol = cycle_choice(&PROTOCOL_CHOICES, &a.protocol, true);
+                    }
+                    return;
+                }
+                AddField::Official => {
+                    if c == ' ' {
+                        a.official = !a.official;
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        } else if let Some(config) = self.config_edit.as_mut() {
+            match config.field {
+                ConfigField::Secrets => {
+                    if c == ' ' {
+                        config.secrets = cycle_choice(&SECRETS_CHOICES, &config.secrets, true);
+                    }
+                    return;
+                }
+                ConfigField::Api => {
+                    if c == ' ' {
+                        config.api = cycle_choice(&API_CHOICES, &config.api, true);
+                    }
+                    return;
+                }
+                ConfigField::RequireClientToken => {
+                    if c == ' ' {
+                        config.require_client_token = !config.require_client_token;
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        } else if let Some(mm) = self.model_map.as_mut() {
+            if let Some(ed) = mm.editing.as_ref() {
+                if ed.field == ModelMapField::Provider {
+                    return;
+                }
+            }
+        }
+
+        let mut cur = self.text_cursor;
+        if let Some((s, digits_only)) = self.focused_text_mut() {
+            if !digits_only || c.is_ascii_digit() {
+                insert_char_at(s, &mut cur, c);
+            }
+        }
+        self.text_cursor = cur;
     }
 
     /// Left/Right on a choice field (or a model field with probed candidates)
@@ -145,77 +357,52 @@ impl App {
                 }
             }
         }
+        // Cycling replaced the focused value; keep the caret at the new end so
+        // the next keystroke appends instead of inserting at a stale position.
+        self.reset_cursor_to_end();
     }
 
     pub fn edit_backspace(&mut self) {
         if let Some(e) = self.edit.as_mut() {
             if e.field == EditField::Protocol {
                 e.protocol = "chat".to_string();
-            } else {
-                focused_field_mut(e).pop();
+                return;
             }
         } else if let Some(a) = self.add.as_mut() {
             match a.field {
-                AddField::Id => {
-                    a.id.pop();
+                AddField::Protocol => {
+                    a.protocol.clear();
+                    return;
                 }
-                AddField::BaseUrl => {
-                    a.base_url.pop();
-                }
-                AddField::Model => {
-                    a.model.pop();
-                }
-                AddField::ApiKey => {
-                    a.api_key.pop();
-                }
-                // Choice fields: Backspace resets to the default option.
-                AddField::Protocol => a.protocol.clear(),
-                AddField::Official => {}
+                AddField::Official => return,
+                _ => {}
             }
         } else if let Some(config) = self.config_edit.as_mut() {
             match config.field {
-                // Secrets always holds a valid backend; nothing to erase.
-                ConfigField::Secrets => {}
-                ConfigField::BaseUrl => {
-                    config.base_url.pop();
-                }
-                ConfigField::Model => {
-                    config.model.pop();
-                }
-                ConfigField::Api => config.api = DEFAULT_API.to_string(),
-                ConfigField::TtftTimeout => {
-                    config.ttft_timeout_secs.pop();
-                }
-                ConfigField::IdleTimeout => {
-                    config.idle_timeout_secs.pop();
+                ConfigField::Secrets => return,
+                ConfigField::Api => {
+                    config.api = DEFAULT_API.to_string();
+                    return;
                 }
                 ConfigField::RequireClientToken => {
                     config.require_client_token = false;
+                    return;
                 }
-                ConfigField::ApiKey => {
-                    config.api_key.pop();
-                }
+                _ => {}
             }
         } else if let Some(mm) = self.model_map.as_mut() {
-            if let Some(ed) = mm.editing.as_mut() {
-                match ed.field {
-                    ModelMapField::Alias => {
-                        ed.alias.pop();
-                    }
-                    // Choice field: disallow Backspace so provider_id stays a valid choice.
-                    ModelMapField::Provider => {}
-                    ModelMapField::UpstreamModel => {
-                        ed.upstream_model.pop();
-                    }
-                }
-            }
-        } else if let Some(r) = self.routes_edit.as_mut() {
-            if r.editing_model {
-                if let Some(entry) = r.entries.get_mut(r.selected_row) {
-                    entry.model.pop();
+            if let Some(ed) = mm.editing.as_ref() {
+                if ed.field == ModelMapField::Provider {
+                    return;
                 }
             }
         }
+
+        let mut cur = self.text_cursor;
+        if let Some((s, _)) = self.focused_text_mut() {
+            remove_char_before(s, &mut cur);
+        }
+        self.text_cursor = cur;
     }
 
     pub fn edit_next_field(&mut self) {
@@ -255,6 +442,7 @@ impl App {
                 };
             }
         }
+        self.reset_cursor_to_end();
     }
 
     pub fn edit_prev_field(&mut self) {
@@ -294,6 +482,7 @@ impl App {
                 };
             }
         }
+        self.reset_cursor_to_end();
     }
 
     pub fn cancel_edit(&mut self) {

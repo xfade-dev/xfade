@@ -221,6 +221,50 @@ fn edit_updates_base_url_and_extra() {
 }
 
 #[test]
+fn edit_reapplies_active_provider_config() {
+    let home = tempfile::tempdir().unwrap();
+    xfade(home.path())
+        .args([
+            "add",
+            "--tool",
+            "claude",
+            "kimi",
+            "--base-url",
+            "https://old",
+            "--key",
+            "sk-1",
+        ])
+        .assert()
+        .success();
+    xfade(home.path())
+        .args(["use", "kimi", "--tool", "claude", "--direct"])
+        .assert()
+        .success();
+    xfade(home.path())
+        .args([
+            "edit",
+            "kimi",
+            "--tool",
+            "claude",
+            "--base-url",
+            "https://reapplied",
+            "--set",
+            "model=k3",
+            "--key",
+            "sk-2",
+        ])
+        .assert()
+        .success();
+    let s = fs::read_to_string(home.path().join(".claude/settings.json")).unwrap();
+    assert!(
+        s.contains("https://reapplied"),
+        "expected active config URL updated on disk:\n{s}"
+    );
+    assert!(s.contains("k3"), "expected active model updated:\n{s}");
+    assert!(s.contains("sk-2"), "expected active key updated:\n{s}");
+}
+
+#[test]
 fn import_and_backup_commands() {
     let home = tempfile::tempdir().unwrap();
     xfade(home.path())

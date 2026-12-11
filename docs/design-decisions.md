@@ -18,7 +18,7 @@ This file records the key architecture decisions and their rationale, extracted 
 
 | Decision | Choice |
 |---|---|
-| Circuit breaker | `FAIL_THRESHOLD=3`, `COOLDOWN=60s` |
+| Circuit breaker | `FAIL_THRESHOLD=5`, `COOLDOWN_SECS=15` |
 | Usage extraction (streaming) | 8KB tail ring buffer, parsed at stream end |
 | Route read | Re-read from DB on every request (route changes take effect immediately) |
 | Streaming usage injection | `stream_options.include_usage=true` injected for chat streaming |
@@ -30,7 +30,7 @@ This file records the key architecture decisions and their rationale, extracted 
 | Daemon manager | launchd (macOS) + systemd (Linux) |
 | GUI framework | Tauri v2 (React + TS + Vite + Tailwind) |
 | Daemon self-install | `xfade` bundled as a Tauri sidecar (`bundle.externalBin`), solving the Finder PATH issue |
-| Proxy embedding | The proxy runs in the same process as the GUI |
+| Proxy hosting | Managed launchd/systemd daemon installed via bundled `xfade` sidecar, controlled by `daemon_ctl` + `/__xfade/status` |
 
 ## Keyring migration (v0.6)
 
@@ -47,6 +47,5 @@ This file records the key architecture decisions and their rationale, extracted 
 - Multimodal image optimization (data URI passthrough only).
 - Per-provider `target_protocol` (the whole route shares one).
 - Error-response format conversion (upstream errors passed through).
-- GUI autostart toggle (spec'd, not yet implemented).
-- Tray dynamic status + 5s refresh (spec'd, not yet implemented).
+- SettingsPage UI toggle for GUI autostart (autostart plugin is currently wired via tray menu only).
 - Apple Developer ID signing + notarization (ad-hoc signing for now; Homebrew install is unaffected by Gatekeeper).

@@ -4,54 +4,67 @@ pub(super) fn draw_edit(f: &mut Frame, app: &App, area: Rect) {
     let Some(e) = app.edit.as_ref() else {
         return;
     };
-    let field_line = |label: &str, value: &str, focused: bool, masked: bool| {
-        let shown = if masked {
-            if value.is_empty() {
-                "(blank = keep current key)".to_string()
-            } else {
-                "*".repeat(value.chars().count())
-            }
-        } else {
-            value.to_string()
-        };
-        let style = if focused {
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-        };
-        Line::from(vec![
-            Span::raw(format!("{label:<10}")),
-            Span::styled(shown, style),
-            if focused {
-                Span::styled("_", Style::default().fg(Color::Yellow))
-            } else {
-                Span::raw("")
-            },
-        ])
-    };
+    let key_placeholder = e.api_key.is_empty();
+    let cursor = Some(app.text_cursor);
     let mut lines = vec![
-        field_line(
+        input_line(
             "Base URL:",
-            &e.base_url,
+            e.base_url.clone(),
             e.field == EditField::BaseUrl,
             false,
+            false,
+            cursor,
         ),
-        field_line("Model:", &e.model, e.field == EditField::Model, false),
+        input_line(
+            "Model:",
+            e.model.clone(),
+            e.field == EditField::Model,
+            false,
+            false,
+            cursor,
+        ),
         choice_line(
             "Protocol:",
             &PROTOCOL_CHOICES[1..],
             &e.protocol,
             e.field == EditField::Protocol,
         ),
-        field_line("API Key:", &e.api_key, e.field == EditField::ApiKey, true),
-        Line::from(""),
-        Line::from(Span::styled(
-            "blank Base URL = official login   ←/→ or Space on Protocol   [Tab] next   [Enter] save   [Esc] cancel",
-            Style::default().fg(Color::DarkGray),
-        )),
+        input_line(
+            "API Key:",
+            if key_placeholder {
+                "(blank = keep current key)".into()
+            } else {
+                e.api_key.clone()
+            },
+            e.field == EditField::ApiKey,
+            true,
+            key_placeholder,
+            cursor,
+        ),
     ];
+    let (focus, hint) = match e.field {
+        EditField::BaseUrl => (
+            0,
+            "blank Base URL = official login   [Tab] next   [Enter] save   [Esc] cancel",
+        ),
+        EditField::Model => (
+            1,
+            if e.available_models.is_empty() {
+                "Upstream model override (blank = clear)   [Tab] next   [Enter] save   [Esc] cancel"
+            } else {
+                "←/→ cycle probed models (or type custom)   [Tab] next   [Enter] save   [Esc] cancel"
+            },
+        ),
+        EditField::Protocol => (
+            2,
+            "←/→ or Space on Protocol   [Tab] next   [Enter] save   [Esc] cancel",
+        ),
+        EditField::ApiKey => (
+            3,
+            "blank API Key = keep current key   [Tab] next   [Enter] save   [Esc] cancel",
+        ),
+    };
+    lines.extend(hint_lines(hint));
     if e.field == EditField::Model && !e.available_models.is_empty() {
         lines.push(Line::from(Span::styled(
             format!(
@@ -61,12 +74,13 @@ pub(super) fn draw_edit(f: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(Color::Cyan),
         )));
     }
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Color::Cyan))
-        .title(format!(" Edit provider: {} ", e.provider_id));
-    f.render_widget(Paragraph::new(lines).block(block), area);
+    render_form(
+        f,
+        area,
+        format!(" Edit provider: {} ", e.provider_id),
+        lines,
+        focus,
+    );
 }
 
 pub(super) fn draw_input(f: &mut Frame, app: &App, area: Rect) {
@@ -84,13 +98,16 @@ pub(super) fn draw_input(f: &mut Frame, app: &App, area: Rect) {
 }
 
 /// One form row. `masked` hides a typed secret; `placeholder` marks `value`
-/// as hint text (dimmed) rather than something the user typed.
+/// as hint text (dimmed) rather than something the user typed. `cursor` is the
+/// character index of the edit caret into `value`; when `None` the focused row
+/// falls back to a trailing `_` (choice rows and placeholders).
 pub(super) fn input_line(
     label: &str,
     value: String,
     focused: bool,
     masked: bool,
     placeholder: bool,
+    cursor: Option<usize>,
 ) -> Line<'static> {
     let shown = if masked && !placeholder && !value.is_empty() {
         "*".repeat(value.chars().count())
@@ -106,15 +123,37 @@ pub(super) fn input_line(
     } else {
         Style::default()
     };
-    Line::from(vec![
-        Span::raw(format!("{label:<12}")),
-        Span::styled(shown, style),
-        if focused {
-            Span::styled("_", Style::default().fg(Color::Yellow))
-        } else {
-            Span::raw("")
-        },
-    ])
+    let mut spans = vec![Span::raw(format!("{label:<12}"))];
+    match cursor.filter(|_| focused && !placeholder) {
+        Some(cur) => {
+            let count = shown.chars().count();
+            let cur = cur.min(count);
+            spans.push(Span::styled(
+                shown.chars().take(cur).collect::<String>(),
+                style,
+            ));
+            let caret = Style::default().add_modifier(Modifier::REVERSED);
+            if cur < count {
+                spans.push(Span::styled(
+                    shown.chars().skip(cur).take(1).collect::<String>(),
+                    caret,
+                ));
+                spans.push(Span::styled(
+                    shown.chars().skip(cur + 1).collect::<String>(),
+                    style,
+                ));
+            } else {
+                spans.push(Span::styled(" ", caret));
+            }
+        }
+        None => {
+            spans.push(Span::styled(shown, style));
+            if focused {
+                spans.push(Span::styled("_", Style::default().fg(Color::Yellow)));
+            }
+        }
+    }
+    Line::from(spans)
 }
 
 /// Render a form, scrolling so the focused row stays visible. Short terminals
@@ -129,9 +168,9 @@ pub(super) fn wrapped_rows(line: &Line, width: usize) -> usize {
     let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
     let (mut rows, mut used) = (1usize, 0usize);
     for word in text.split_inclusive(' ') {
-        let w = word.chars().count();
+        let w = display_width(word);
         // A trailing space may hang past the edge; only the word must fit.
-        let trimmed = word.trim_end_matches(' ').chars().count();
+        let trimmed = display_width(word.trim_end_matches(' '));
         if used > 0 && used + trimmed > width {
             rows += 1;
             used = 0;
@@ -238,6 +277,7 @@ pub(super) fn draw_add(f: &mut Frame, app: &App, area: Rect) {
         (false, _) => (add.model.clone(), false),
     };
     let key_hint = add.api_key.is_empty();
+    let cursor = Some(app.text_cursor);
     let mut lines = vec![
         input_line(
             "ID:",
@@ -245,6 +285,7 @@ pub(super) fn draw_add(f: &mut Frame, app: &App, area: Rect) {
             add.field == AddField::Id,
             false,
             false,
+            cursor,
         ),
         input_line(
             "Base URL:",
@@ -252,6 +293,7 @@ pub(super) fn draw_add(f: &mut Frame, app: &App, area: Rect) {
             add.field == AddField::BaseUrl,
             false,
             url_hint,
+            cursor,
         ),
         input_line(
             "Model:",
@@ -259,6 +301,7 @@ pub(super) fn draw_add(f: &mut Frame, app: &App, area: Rect) {
             add.field == AddField::Model,
             false,
             model_hint,
+            cursor,
         ),
         input_line(
             "API Key:",
@@ -270,6 +313,7 @@ pub(super) fn draw_add(f: &mut Frame, app: &App, area: Rect) {
             add.field == AddField::ApiKey,
             true,
             key_hint,
+            cursor,
         ),
         choice_line(
             "Protocol:",
@@ -283,6 +327,7 @@ pub(super) fn draw_add(f: &mut Frame, app: &App, area: Rect) {
             add.field == AddField::Official,
             false,
             false,
+            None,
         ),
     ];
     let (focus, hint) = match add.field {
@@ -329,11 +374,14 @@ pub(super) fn draw_config(f: &mut Frame, app: &App, area: Rect) {
     let key_empty = config.api_key.is_empty();
     let key_text = if !key_empty {
         config.api_key.clone()
+    } else if config.api_key_checking {
+        "(checking…)".to_string()
     } else if config.api_key_is_set {
         "(set · blank = keep current)".to_string()
     } else {
         "(not set)".to_string()
     };
+    let cursor = Some(app.text_cursor);
     let mut lines = vec![
         choice_line(
             "Secrets:",
@@ -347,6 +395,7 @@ pub(super) fn draw_config(f: &mut Frame, app: &App, area: Rect) {
             config.field == ConfigField::BaseUrl,
             false,
             false,
+            cursor,
         ),
         input_line(
             "Model:",
@@ -354,6 +403,7 @@ pub(super) fn draw_config(f: &mut Frame, app: &App, area: Rect) {
             config.field == ConfigField::Model,
             false,
             false,
+            cursor,
         ),
         choice_line(
             "API:",
@@ -371,6 +421,7 @@ pub(super) fn draw_config(f: &mut Frame, app: &App, area: Rect) {
             config.field == ConfigField::TtftTimeout,
             false,
             config.ttft_timeout_secs.is_empty(),
+            cursor,
         ),
         input_line(
             "Idle (s):",
@@ -382,6 +433,7 @@ pub(super) fn draw_config(f: &mut Frame, app: &App, area: Rect) {
             config.field == ConfigField::IdleTimeout,
             false,
             config.idle_timeout_secs.is_empty(),
+            cursor,
         ),
         input_line(
             "Client Auth:",
@@ -393,6 +445,7 @@ pub(super) fn draw_config(f: &mut Frame, app: &App, area: Rect) {
             config.field == ConfigField::RequireClientToken,
             false,
             false,
+            None,
         ),
         input_line(
             "API Key:",
@@ -400,6 +453,7 @@ pub(super) fn draw_config(f: &mut Frame, app: &App, area: Rect) {
             config.field == ConfigField::ApiKey,
             true,
             key_empty,
+            cursor,
         ),
     ];
     let secrets_hint = if config.secrets != config.active_secrets.to_string() {

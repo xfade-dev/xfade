@@ -781,3 +781,99 @@ fn aggregate_catalog_status_merges_per_provider_outcomes() {
     assert_eq!(report.providers[1].models_count, 0);
     assert_eq!(report.providers[1].error.as_deref(), Some("timeout; 502"));
 }
+
+#[test]
+fn use_provider_preserves_custom_failover_chain_override_and_protocol() {
+    let (_dir, core) = setup();
+    for id in ["p1", "p2", "p3"] {
+        core.add_provider(
+            Provider::new(
+                id,
+                ToolKind::ClaudeCode,
+                Some(format!("https://{id}.example/v1")),
+            ),
+            Some("sk-test"),
+        )
+        .unwrap();
+    }
+
+    // Configure a custom failover chain with model_override and non-default target_protocol.
+    core.db()
+        .set_tool_routes(
+            "claude",
+            &["p1".to_string(), "p2".to_string()],
+            Some("claude-sonnet-4"),
+            "messages",
+        )
+        .unwrap();
+
+    // Switching to p2 promotes p2 to primary while preserving p1 fallback, override, and protocol.
+    core.use_provider(ToolKind::ClaudeCode, "p2", false)
+        .unwrap();
+    let (routes, ovr, proto) = core.db().get_tool_routes("claude").unwrap().unwrap();
+    assert_eq!(routes, vec!["p2".to_string(), "p1".to_string()]);
+    assert_eq!(ovr.as_deref(), Some("claude-sonnet-4"));
+    assert_eq!(proto, "messages");
+
+    // Switching to p3 promotes p3 ahead of existing failover chain.
+    core.use_provider(ToolKind::ClaudeCode, "p3", false)
+        .unwrap();
+    let (routes, ovr, proto) = core.db().get_tool_routes("claude").unwrap().unwrap();
+    assert_eq!(
+        routes,
+        vec!["p3".to_string(), "p2".to_string(), "p1".to_string()]
+    );
+    assert_eq!(ovr.as_deref(), Some("claude-sonnet-4"));
+    assert_eq!(proto, "messages");
+
+    // Single-route with custom override/protocol switches primary without inventing a fallback.
+    core.db()
+        .set_tool_routes("claude", &["p1".to_string()], Some("custom-m"), "responses")
+        .unwrap();
+    core.use_provider(ToolKind::ClaudeCode, "p2", false)
+        .unwrap();
+    let (routes, ovr, proto) = core.db().get_tool_routes("claude").unwrap().unwrap();
+    assert_eq!(routes, vec!["p2".to_string()]);
+    assert_eq!(ovr.as_deref(), Some("custom-m"));
+    assert_eq!(proto, "responses");
+
+    // Stale/deleted provider IDs in tool_routes are pruned when switching.
+    core.db()
+        .set_tool_routes(
+            "claude",
+            &[
+                "p1".to_string(),
+                "ghost-deleted".to_string(),
+                "p2".to_string(),
+            ],
+            None,
+            "chat",
+        )
+        .unwrap();
+    core.use_provider(ToolKind::ClaudeCode, "p2", false)
+        .unwrap();
+    let (routes, _, _) = core.db().get_tool_routes("claude").unwrap().unwrap();
+    assert_eq!(routes, vec!["p2".to_string(), "p1".to_string()]);
+}
+
+#[test]
+fn update_provider_preserves_original_capture_keys_when_caller_overwrites_extra() {
+    let (_dir, core) = setup();
+    let mut p = Provider::new("p1", ToolKind::Codex, Some("https://gw.example/v1".into()));
+    p.extra = json!({
+        "model": "gpt-5",
+        "_original_model": "o3",
+        "_original_context_window": 200000
+    });
+    core.add_provider(p, Some("sk-1")).unwrap();
+
+    // Simulate a caller (e.g. GUI form) overwriting `extra` without `_original_*`.
+    let mut updated = Provider::new("p1", ToolKind::Codex, Some("https://gw2.example/v1".into()));
+    updated.extra = json!({ "model": "gpt-5-mini" });
+    core.update_provider(&updated, None).unwrap();
+
+    let stored = core.db().get(ToolKind::Codex, "p1").unwrap().unwrap();
+    assert_eq!(stored.extra["model"], "gpt-5-mini");
+    assert_eq!(stored.extra["_original_model"], "o3");
+    assert_eq!(stored.extra["_original_context_window"], 200000);
+}

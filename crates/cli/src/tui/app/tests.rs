@@ -719,6 +719,8 @@ fn add_protocol_and_official_are_choices() {
     app.edit_cycle(false);
     assert_eq!(app.add.as_ref().unwrap().protocol, "");
     app.edit_cycle(false);
+    assert_eq!(app.add.as_ref().unwrap().protocol, "gemini");
+    app.edit_cycle(false);
     assert_eq!(app.add.as_ref().unwrap().protocol, "responses");
     app.edit_backspace();
     assert_eq!(app.add.as_ref().unwrap().protocol, "");
@@ -1636,4 +1638,357 @@ fn model_map_unmatched_quick_fix_commits_tier_and_override_with_undo() {
         .list_model_overrides(Some(ToolKind::ClaudeCode.as_str()))
         .unwrap()
         .is_empty());
+}
+
+#[test]
+fn protocol_choices_include_gemini_and_edit_saves_gemini() {
+    assert!(
+        PROTOCOL_CHOICES.iter().any(|(v, _)| *v == "gemini"),
+        "PROTOCOL_CHOICES should include gemini"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(
+        &core,
+        ToolKind::Agy,
+        "gem",
+        Some("https://generativelanguage.googleapis.com"),
+    );
+    let mut app = App::new(ToolKind::Agy, &core);
+
+    app.start_edit();
+    app.edit_next_field(); // -> Model
+    app.edit_next_field(); // -> Protocol
+                           // Cycle forward from "chat" until "gemini" is reached (bounded by choice count).
+    for _ in 0..PROTOCOL_CHOICES.len() {
+        if app.edit.as_ref().unwrap().protocol == "gemini" {
+            break;
+        }
+        app.edit_cycle(true);
+    }
+    assert_eq!(app.edit.as_ref().unwrap().protocol, "gemini");
+    app.submit_edit(&core);
+
+    let saved = core
+        .list(Some(ToolKind::Agy))
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == "gem")
+        .unwrap();
+    assert_eq!(saved.protocol, ProviderProtocol::Gemini);
+}
+
+#[test]
+fn import_current_captures_tool_config_into_providers() {
+    let dir = tempfile::tempdir().unwrap();
+    let claude_dir = dir.path().join("home").join(".claude");
+    std::fs::create_dir_all(&claude_dir).unwrap();
+    std::fs::write(
+        claude_dir.join("settings.json"),
+        serde_json::json!({
+            "env": {
+                "ANTHROPIC_BASE_URL": "https://imported.example/v1",
+                "ANTHROPIC_AUTH_TOKEN": "sk-imported-123"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let core = test_core(&dir);
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    assert!(app.providers.is_empty());
+
+    app.import_current(&core);
+    assert!(
+        app.providers.iter().any(|p| p.id == "imported"),
+        "expected 'imported' provider after import_current: {:?}",
+        app.providers
+    );
+    assert!(
+        app.message
+            .as_deref()
+            .is_some_and(|m| m.contains("imported")),
+        "expected import confirmation message: {:?}",
+        app.message
+    );
+}
+
+#[test]
+fn direct_switch_requires_confirmation_and_enables_direct_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(
+        &core,
+        ToolKind::ClaudeCode,
+        "custom",
+        Some("https://api.example/v1"),
+    );
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+
+    app.request_direct_switch();
+    assert_eq!(app.direct_confirm.as_deref(), Some("custom"));
+    app.confirm_direct_switch(&core, false);
+    assert!(app.direct_confirm.is_none());
+    assert!(!core.is_direct(ToolKind::ClaudeCode).unwrap());
+
+    app.request_direct_switch();
+    app.confirm_direct_switch(&core, true);
+    assert!(app.direct_confirm.is_none());
+    assert!(core.is_direct(ToolKind::ClaudeCode).unwrap());
+    assert_eq!(app.trust, xfade_core::security::TrustState::Direct);
+}
+
+#[test]
+fn backups_picker_lists_and_restores_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let claude_dir = dir.path().join("home").join(".claude");
+    std::fs::create_dir_all(&claude_dir).unwrap();
+    let settings_path = claude_dir.join("settings.json");
+    std::fs::write(
+        &settings_path,
+        r#"{"env":{"ANTHROPIC_MODEL":"orig-model"}}"#,
+    )
+    .unwrap();
+
+    let core = test_core(&dir);
+    add(
+        &core,
+        ToolKind::ClaudeCode,
+        "custom",
+        Some("https://api.example/v1"),
+    );
+    // Direct switch creates a backup of settings.json before overwriting it.
+    core.use_provider(ToolKind::ClaudeCode, "custom", true)
+        .unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.open_backups(&core);
+    let picker = app
+        .backups_picker
+        .as_ref()
+        .expect("backups_picker should open when backups exist");
+    assert!(!picker.items.is_empty());
+
+    app.request_restore_backup();
+    assert!(app.backups_picker.as_ref().unwrap().confirm_restore);
+    app.confirm_restore_backup(&core, true);
+    assert!(app.backups_picker.is_none());
+
+    let restored = std::fs::read_to_string(&settings_path).unwrap();
+    assert!(
+        restored.contains("orig-model"),
+        "expected backup restore to recover original file:\n{restored}"
+    );
+}
+
+#[test]
+fn switch_tool_resets_probe_and_model_probe_round_accumulators() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+
+    app.probe_round.ok = 2;
+    app.probe_round.fail = 1;
+    app.probe_round.worst_ms = 240;
+    app.model_probe_round.ok = 3;
+    app.model_probe_round.fail = 1;
+    app.model_probe_round.total = 42;
+    app.model_probe_round.keyring_err = true;
+
+    app.next_tool(&core);
+
+    assert_eq!(app.probe_round, ProbeRoundStats::default());
+    assert_eq!(app.model_probe_round, ModelProbeRoundStats::default());
+}
+
+#[test]
+fn template_sync_and_catalog_refresh_callbacks_clear_flags_and_update_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://gw:3000"));
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    app.model_map_open_template();
+
+    assert!(app.begin_template_sync());
+    assert!(!app.begin_template_sync(), "duplicate sync must be ignored");
+    assert!(app.is_animating());
+
+    app.apply_template_sync_result(
+        &core,
+        Ok(xfade_core::model_map_templates::TemplateSyncResult {
+            source_url: "https://openrouter.ai/api/v1/models".into(),
+            source_kind: xfade_core::model_map_templates::TemplateSyncSource::OpenRouterCatalog,
+            templates_updated: 2,
+            models_inspected: 50,
+            output_path: "/tmp/model_map_templates.json".into(),
+            templates: vec![],
+        }),
+    );
+    assert!(!app.template_syncing);
+    assert!(app
+        .message
+        .as_deref()
+        .is_some_and(|m| m.contains("Synced 2 template(s)")));
+
+    assert!(app.begin_catalog_refresh());
+    assert!(
+        !app.begin_catalog_refresh(),
+        "duplicate refresh must be ignored"
+    );
+    app.apply_catalog_refresh_result(
+        &core,
+        Ok(xfade_core::service::CatalogRefreshReport {
+            total_models: 12,
+            providers: vec![],
+        }),
+    );
+    assert!(!app.catalog_refreshing);
+    assert!(app
+        .message
+        .as_deref()
+        .is_some_and(|m| m.contains("Refreshed 12 catalog model(s)")));
+}
+
+#[test]
+fn start_config_deferred_awaits_background_key_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+
+    app.start_config_deferred(&core);
+    let cfg = app.config_edit.as_ref().unwrap();
+    assert!(cfg.api_key_checking);
+    assert!(!cfg.api_key_is_set);
+
+    app.apply_global_key_status(true);
+    let cfg = app.config_edit.as_ref().unwrap();
+    assert!(!cfg.api_key_checking);
+    assert!(cfg.api_key_is_set);
+}
+
+#[test]
+fn text_cursor_supports_mid_string_insert_delete_home_end_and_paste() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "kimi", Some("https://gw/v1"));
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_edit();
+    assert_eq!(app.active_screen(), ActiveScreen::Edit);
+
+    // Move cursor to start, insert prefix, move right, delete forward, paste suffix.
+    app.edit_cursor_home();
+    app.edit_paste("api.");
+    assert_eq!(app.edit.as_ref().unwrap().base_url, "api.https://gw/v1");
+
+    app.edit_cursor_home();
+    app.edit_delete_forward();
+    app.edit_delete_forward();
+    app.edit_delete_forward();
+    app.edit_delete_forward();
+    assert_eq!(app.edit.as_ref().unwrap().base_url, "https://gw/v1");
+
+    app.edit_cursor_end();
+    app.edit_cursor_left();
+    app.edit_cursor_left();
+    app.edit_char('2');
+    assert_eq!(app.edit.as_ref().unwrap().base_url, "https://gw/2v1");
+
+    app.edit_clear_field();
+    assert_eq!(app.edit.as_ref().unwrap().base_url, "");
+}
+
+#[test]
+fn model_map_explain_and_profile_save_reset_and_respect_text_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new(
+            "devops",
+            ToolKind::ClaudeCode,
+            Some("https://api.anthropic.com".into()),
+        ),
+        Some("sk-devops"),
+    )
+    .unwrap();
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+
+    // Opening explain sets cursor to end of default query and supports mid-string edits.
+    app.text_cursor = 0;
+    app.model_map_open_explain(&core);
+    let default_len = "claude-sonnet-5-5[1m]".chars().count();
+    assert_eq!(app.text_cursor, default_len);
+
+    app.edit_cursor_home();
+    app.edit_cursor_right();
+    app.model_map_explain_delete(&core);
+    app.model_map_explain_char(&core, 'L');
+    assert_eq!(
+        app.model_map
+            .as_ref()
+            .unwrap()
+            .explain_overlay
+            .as_ref()
+            .unwrap()
+            .query,
+        "cLaude-sonnet-5-5[1m]"
+    );
+    app.model_map_explain_clear(&core);
+    assert_eq!(
+        app.model_map
+            .as_ref()
+            .unwrap()
+            .explain_overlay
+            .as_ref()
+            .unwrap()
+            .query,
+        ""
+    );
+    assert!(app
+        .model_map
+        .as_ref()
+        .unwrap()
+        .explain_overlay
+        .as_ref()
+        .unwrap()
+        .result
+        .is_none());
+    app.model_map_close_explain();
+
+    // Starting profile save resets stale cursor to 0 and edits at cursor position.
+    app.text_cursor = 99;
+    app.model_map_open_profile(&core);
+    app.model_map_profile_start_save();
+    assert_eq!(app.text_cursor, 0);
+
+    app.model_map_profile_save_char('a');
+    app.model_map_profile_save_char('c');
+    app.edit_cursor_left();
+    app.model_map_profile_save_char('b');
+    assert_eq!(
+        app.model_map
+            .as_ref()
+            .unwrap()
+            .profile_picker
+            .as_ref()
+            .unwrap()
+            .saving_name
+            .as_deref(),
+        Some("abc")
+    );
+    app.model_map_profile_save_backspace();
+    assert_eq!(
+        app.model_map
+            .as_ref()
+            .unwrap()
+            .profile_picker
+            .as_ref()
+            .unwrap()
+            .saving_name
+            .as_deref(),
+        Some("ac")
+    );
 }

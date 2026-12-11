@@ -976,3 +976,179 @@ fn model_map_footer_fits_in_80_columns() {
         "Template Picker footer truncated at 80 cols:\n{tp_text}"
     );
 }
+
+#[test]
+fn dashboard_reflects_secrets_backend_and_real_circuit_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.update_config(Some("file"), None, None, None).unwrap();
+    core.add_provider(
+        Provider::new("p1", ToolKind::ClaudeCode, Some("http://gw:3000".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    let backend = TestBackend::new(100, 25);
+    let mut terminal = Terminal::new(backend).unwrap();
+
+    // Without a daemon snapshot, never show hardcoded "CLOSED (Healthy / Standby)" or "OS Keychain".
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text_no_snap = buffer_text(&terminal);
+    assert!(
+        text_no_snap.contains("Secrets file"),
+        "expected file secrets backend label:\n{text_no_snap}"
+    );
+    assert!(
+        !text_no_snap.contains("OS Keychain"),
+        "should not hardcode OS Keychain when file backend is active:\n{text_no_snap}"
+    );
+    assert!(
+        !text_no_snap.contains("CLOSED (Healthy / Standby)"),
+        "should not hardcode CLOSED circuit without daemon snapshot:\n{text_no_snap}"
+    );
+
+    // A tripped circuit on another tool (`codex/p1`) must not mark Claude's `p1` as OPEN.
+    let mut other_tool_open = std::collections::HashSet::new();
+    other_tool_open.insert("codex/p1".to_string());
+    app.runtime_snapshot = Some(xfade_core::service::RuntimeSnapshot {
+        open_circuit_keys: other_tool_open,
+    });
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text_other_tool = buffer_text(&terminal);
+    assert!(
+        text_other_tool.contains("CLOSED (Healthy)"),
+        "codex/p1 must not trip claude/p1:\n{text_other_tool}"
+    );
+
+    // With `claude/p1` open in the daemon snapshot, render OPEN state.
+    let mut open = std::collections::HashSet::new();
+    open.insert("claude/p1".to_string());
+    app.runtime_snapshot = Some(xfade_core::service::RuntimeSnapshot {
+        open_circuit_keys: open,
+    });
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text_open = buffer_text(&terminal);
+    assert!(
+        text_open.contains("OPEN"),
+        "expected OPEN circuit badge when tripped:\n{text_open}"
+    );
+}
+
+#[test]
+fn help_and_backups_overlay_render_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.show_help = true;
+
+    let backend = TestBackend::new(90, 26);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let help_text = buffer_text(&terminal);
+    assert!(
+        help_text.contains("direct")
+            && help_text.contains("Import")
+            && help_text.contains("Backup"),
+        "expected help overlay to document D/i/b shortcuts:\n{help_text}"
+    );
+
+    app.show_help = false;
+    app.backups_picker = Some(crate::tui::app::BackupPickerState {
+        items: vec![std::path::PathBuf::from(
+            "/tmp/settings.json.20261211-010203",
+        )],
+        selected: 0,
+        confirm_restore: false,
+    });
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let backup_text = buffer_text(&terminal);
+    assert!(
+        backup_text.contains("settings.json.20261211-010203"),
+        "expected backup filename in overlay:\n{backup_text}"
+    );
+}
+
+#[test]
+fn list_scrolls_to_keep_selected_provider_visible() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    for i in 0..20 {
+        core.add_provider(
+            Provider::new(
+                format!("prov-{i:02}"),
+                ToolKind::ClaudeCode,
+                Some(format!("https://p{i}.example/v1")),
+            ),
+            Some("sk-test"),
+        )
+        .unwrap();
+    }
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.last();
+    assert_eq!(app.selected, 19);
+
+    let backend = TestBackend::new(80, 15);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(
+        text.contains("prov-19"),
+        "expected scrolled list to keep last selected item visible:\n{text}"
+    );
+}
+
+#[test]
+fn edit_form_scrolls_to_keep_focused_field_visible_in_short_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("kimi", ToolKind::ClaudeCode, Some("https://gw/v1".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_edit();
+    app.edit_next_field(); // Model
+    app.edit_next_field(); // Protocol
+    app.edit_next_field(); // ApiKey
+
+    let backend = TestBackend::new(80, 14);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(
+        text.contains("API Key:"),
+        "expected focused API Key row to remain visible in short terminal:\n{text}"
+    );
+}
+
+#[test]
+fn cjk_wrapped_rows_and_truncate_respect_display_width() {
+    let line = Line::from("中文测试宽字符");
+    assert_eq!(super::forms::wrapped_rows(&line, 8), 2);
+    let truncated = super::truncate_display("中文测试宽字符", 7);
+    assert!(
+        unicode_width::UnicodeWidthStr::width(truncated.as_str()) <= 7,
+        "truncated width exceeded 7: {truncated}"
+    );
+    assert!(truncated.ends_with('…'));
+}
+
+#[test]
+fn help_overlay_adapts_to_active_screen_and_scrolls() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_routes(&core);
+    app.show_help = true;
+
+    let backend = TestBackend::new(80, 18);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let routes_help = buffer_text(&terminal);
+    assert!(
+        routes_help.contains("Routes"),
+        "expected context-sensitive Routes help:\n{routes_help}"
+    );
+}

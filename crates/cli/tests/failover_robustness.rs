@@ -724,3 +724,90 @@ async fn f4_f5_matrix_heterogeneous_protocol_and_tool_beats_wildcard() {
         chat_reqs[0].body
     );
 }
+
+/// End-to-end verification for `use_provider` failover preservation + `diagnosis-2026-12-10` contract:
+/// 1) With `tool_routes = ["p1", "p2"]`, switching active provider via `use_provider` preserves failover.
+/// 2) When only `use_provider` was run (`tool_routes = ["p1"]`), global `proxy use` is masked by `tool_routes`.
+#[tokio::test]
+async fn test_use_provider_preserves_tool_token_failover_chain() {
+    std::env::set_var("XFADE_TEST_SKIP_SPAWN", "1");
+    let dir = tempfile::tempdir().unwrap();
+    let up_429 = MockServer::spawn(MockAction::StatusJson(
+        StatusCode::TOO_MANY_REQUESTS,
+        r#"{"error":{"message":"rate limited"}}"#.to_string(),
+    ))
+    .await;
+    let up_ok = MockServer::spawn(MockAction::StatusJson(
+        StatusCode::OK,
+        r#"{"id":"c1","choices":[{"message":{"role":"assistant","content":"failover ok"}}],"usage":{"prompt_tokens":5,"completion_tokens":3}}"#.to_string(),
+    ))
+    .await;
+
+    let core = setup_test_core(
+        &dir,
+        &[
+            ("p1", &up_429.url, ProviderProtocol::Chat),
+            ("p2", &up_ok.url, ProviderProtocol::Chat),
+        ],
+    );
+    // setup_test_core uses ToolKind::Aider; configure tool_routes failover chain for Aider.
+    core.db()
+        .set_tool_routes("aider", &["p1".to_string(), "p2".to_string()], None, "chat")
+        .unwrap();
+    // Re-applying/switching active provider via `use_provider` must keep failover intact.
+    core.use_provider(ToolKind::Aider, "p1", false).unwrap();
+
+    let svc = ProxyService::new(core.clone());
+    let tok = svc.token_manager.get_or_create(ToolKind::Aider).unwrap();
+    let (url, _) = spawn_proxy_with_svc(svc).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("{url}/v1/messages"))
+        .header("x-api-key", &tok)
+        .header("anthropic-version", "2023-06-01")
+        .json(&serde_json::json!({
+            "model": "claude-sonnet-4",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let path_hdr = resp
+        .headers()
+        .get("x-xfade-failover-path")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        path_hdr.contains("p1") && path_hdr.contains("p2"),
+        "expected p1 -> p2 failover path, got: {path_hdr}"
+    );
+
+    // Contrast (diagnosis-2026-12-10): if tool_routes has only ["p1"], global `proxy_state.routes`
+    // is masked by tool_routes so the tool token hits p1 (429) without failing over to p2.
+    core.db()
+        .set_tool_routes("aider", &["p1".to_string()], None, "chat")
+        .unwrap();
+    core.db()
+        .set_routes_with_models(
+            &["p1".to_string(), "p2".to_string()],
+            None,
+            "chat",
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap();
+    let resp_masked = reqwest::Client::new()
+        .post(format!("{url}/v1/messages"))
+        .header("x-api-key", &tok)
+        .header("anthropic-version", "2023-06-01")
+        .json(&serde_json::json!({
+            "model": "claude-sonnet-4",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_masked.status(), StatusCode::TOO_MANY_REQUESTS);
+}
