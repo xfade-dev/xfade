@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { getConfig, setConfig } from "../api";
 import type { ConfigDto, TrustState } from "../types";
 import SecurityDoctorPanel from "../components/SecurityDoctorPanel";
-import Toast from "../components/Toast";
+import { useToast } from "../components/Toast";
 
 export type SettingsTab = "general" | "security";
 
@@ -47,11 +47,12 @@ export default function SettingsPage({
   initialTab?: SettingsTab;
   onTrustChange?: (trust?: TrustState) => void;
 }) {
+  const { showToast } = useToast();
   const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [cfg, setCfg] = useState<ConfigDto>(EMPTY);
   const [apiKey, setApiKey] = useState("");
   const [loading, setLoading] = useState(true);
-  const [toast, setToast] = useState<{ message: string; kind: "error" | "success" } | null>(null);
+  const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     setTab(initialTab);
@@ -61,15 +62,16 @@ export default function SettingsPage({
     setLoading(true);
     getConfig()
       .then(setCfg)
-      .catch((e) => setToast({ message: String(e), kind: "error" }))
+      .catch((e) => showToast(String(e), "error"))
       .finally(() => setLoading(false));
-  }, []);
+  }, [showToast]);
 
   useEffect(() => {
     refresh();
   }, [refresh]);
 
   const onSave = async () => {
+    setSaving(true);
     try {
       const updated = await setConfig({
         secrets: cfg.secrets,
@@ -82,9 +84,11 @@ export default function SettingsPage({
       });
       setCfg(updated);
       setApiKey("");
-      setToast({ message: "Saved", kind: "success" });
+      showToast("Saved", "success");
     } catch (e) {
-      setToast({ message: String(e), kind: "error" });
+      showToast(String(e), "error");
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -114,10 +118,11 @@ export default function SettingsPage({
         </div>
         {tab === "general" && (
           <button
-            className="px-3 py-1.5 text-sm rounded bg-gray-900 text-white"
+            className="px-3 py-1.5 text-sm rounded bg-gray-900 text-white disabled:opacity-40"
+            disabled={saving || loading}
             onClick={onSave}
           >
-            Save
+            {saving ? "Saving…" : "Save"}
           </button>
         )}
       </div>
@@ -234,13 +239,6 @@ export default function SettingsPage({
         </div>
       )}
 
-      {toast && (
-        <Toast
-          message={toast.message}
-          kind={toast.kind}
-          onClose={() => setToast(null)}
-        />
-      )}
     </div>
   );
 }

@@ -381,7 +381,7 @@ pub(crate) fn run(cli: Cli) -> Result<(), CoreError> {
             if !map.is_empty() {
                 p.extra = serde_json::Value::Object(map);
             }
-            core.update_provider(&p, key.as_deref())?;
+            core.update_provider_and_reapply(&p, key.as_deref())?;
             println!("updated {tool}/{name}");
             Ok(())
         }

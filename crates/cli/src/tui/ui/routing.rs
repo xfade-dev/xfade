@@ -5,21 +5,8 @@ pub(super) fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
         return;
     };
 
-    let truncate_ellipsis = |text: &str, max_chars: usize| -> String {
-        if max_chars == 0 {
-            return String::new();
-        }
-        let count = text.chars().count();
-        if count <= max_chars {
-            return text.to_string();
-        }
-        if max_chars == 1 {
-            return "…".to_string();
-        }
-        let mut out: String = text.chars().take(max_chars - 1).collect();
-        out.push('…');
-        out
-    };
+    let truncate_ellipsis =
+        |text: &str, max_cols: usize| -> String { truncate_display(text, max_cols) };
 
     let inner_h = area.height.saturating_sub(2) as usize;
     let usable_w = area.width.saturating_sub(3) as usize;
@@ -100,7 +87,7 @@ pub(super) fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
             ""
         };
         let tpl_name_budget = usable_w.saturating_sub(
-            tpl_prefix.chars().count() + count_str.chars().count() + rec_str.chars().count(),
+            display_width(tpl_prefix) + display_width(&count_str) + display_width(rec_str),
         );
         let tpl_name_disp = truncate_ellipsis(tpl_name, tpl_name_budget.max(6));
         let mut title_spans = vec![
@@ -288,7 +275,7 @@ pub(super) fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
         let max_alias = tp
             .preview
             .iter()
-            .map(|r| format_rule_label(r).chars().count())
+            .map(|r| display_width(&format_rule_label(r)))
             .max()
             .unwrap_or(12);
         let badge_w = 12usize;
@@ -372,9 +359,11 @@ pub(super) fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
                 Style::default()
             };
 
+            let alias_padded = pad_right_display(&alias_disp, alias_w);
+            let upstream_padded = pad_right_display(&upstream_disp, upstream_w);
             lines.push(Line::from(vec![
                 Span::styled(
-                    format!("{prefix}{alias_disp:<alias_w$} ->  {upstream_disp:<upstream_w$} "),
+                    format!("{prefix}{alias_padded} ->  {upstream_padded} "),
                     row_style,
                 ),
                 Span::styled(format!("[{src_label}]"), Style::default().fg(src_color)),
@@ -405,7 +394,14 @@ pub(super) fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
         ])];
         if let Some(name) = pp.saving_name.as_ref() {
             lines.push(Line::from(""));
-            lines.push(input_line("Save as:", name.clone(), true, false, false));
+            lines.push(input_line(
+                "Save as:",
+                name.clone(),
+                true,
+                false,
+                false,
+                Some(app.text_cursor),
+            ));
         }
         lines.push(Line::from(""));
         if pp.profiles.is_empty() {
@@ -444,7 +440,14 @@ pub(super) fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
 
     if let Some(ex) = mm.explain_overlay.as_ref() {
         let mut lines = vec![
-            input_line("Explain model:", ex.query.clone(), true, false, false),
+            input_line(
+                "Explain model:",
+                ex.query.clone(),
+                true,
+                false,
+                false,
+                Some(app.text_cursor),
+            ),
             Line::from(""),
         ];
         if let Some(res) = ex.result.as_ref() {
@@ -630,6 +633,7 @@ pub(super) fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
     }
 
     if let Some(ed) = mm.editing.as_ref() {
+        let cursor = Some(app.text_cursor);
         let mut lines = vec![
             input_line(
                 "Alias:",
@@ -637,6 +641,7 @@ pub(super) fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
                 ed.field == ModelMapField::Alias,
                 false,
                 false,
+                cursor,
             ),
             input_line(
                 "Provider:",
@@ -644,6 +649,7 @@ pub(super) fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
                 ed.field == ModelMapField::Provider,
                 false,
                 false,
+                None,
             ),
             input_line(
                 "Upstream:",
@@ -651,6 +657,7 @@ pub(super) fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
                 ed.field == ModelMapField::UpstreamModel,
                 false,
                 false,
+                cursor,
             ),
         ];
         let (focus, hint) = match ed.field {
@@ -835,7 +842,14 @@ pub(super) fn draw_routes(f: &mut Frame, app: &App, area: Rect) {
                         Style::default().add_modifier(Modifier::BOLD),
                     ),
                 ]),
-                input_line("Model:", entry.model.clone(), true, false, false),
+                input_line(
+                    "Model:",
+                    entry.model.clone(),
+                    true,
+                    false,
+                    false,
+                    Some(app.text_cursor),
+                ),
             ];
             let hint = if entry.available_models.is_empty() {
                 "Fixed upstream model for this route (blank = use provider/mapping default)."

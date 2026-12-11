@@ -2,13 +2,17 @@ pub mod app;
 pub mod ui;
 
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    event::{
+        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
+        KeyModifiers,
+    },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::io::{self, IsTerminal};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use xfade_core::store::db::{StatsGroupBy, StatsRow};
 use xfade_core::{Core, CoreError, Result, ToolKind};
@@ -35,36 +39,54 @@ pub fn run_tui(core: &Core, tool: ToolKind) -> Result<()> {
     // ── Terminal setup ────────────────────────────────────────────────
     enable_raw_mode().map_err(|e| CoreError::Proxy(format!("enable raw mode: {e}")))?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)
+    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)
         .map_err(|e| CoreError::Proxy(format!("enter alternate screen: {e}")))?;
 
     // Restore the terminal on panic so it never stays garbled / cursor-hidden.
     let original_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+        let _ = execute!(
+            io::stdout(),
+            DisableBracketedPaste,
+            LeaveAlternateScreen,
+            crossterm::cursor::Show
+        );
         original_hook(info);
     }));
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    {
+        let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&shutdown));
+        let _ = signal_hook::flag::register(signal_hook::consts::SIGHUP, Arc::clone(&shutdown));
+    }
 
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = match Terminal::new(backend) {
         Ok(t) => t,
         Err(e) => {
             let _ = disable_raw_mode();
-            let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+            let _ = execute!(
+                io::stdout(),
+                DisableBracketedPaste,
+                LeaveAlternateScreen,
+                crossterm::cursor::Show
+            );
             let _ = std::panic::take_hook();
             return Err(CoreError::Proxy(format!("init terminal: {e}")));
         }
     };
 
     let _hint_guard = xfade_core::store::secrets::StderrHintGuard::suppress();
-    let result = event_loop(core, tool, &mut terminal);
+    let result = event_loop(core, tool, &mut terminal, &shutdown);
 
     // ── Terminal cleanup ──────────────────────────────────────────────
     // Ensure all restoration steps execute unconditionally even if one fails.
     let _ = disable_raw_mode();
     let _ = execute!(
         terminal.backend_mut(),
+        DisableBracketedPaste,
         LeaveAlternateScreen,
         crossterm::cursor::Show
     );
@@ -89,29 +111,107 @@ fn print_plain_list(core: &Core, tool: ToolKind) -> Result<()> {
     Ok(())
 }
 
+enum BgJob {
+    SyncTemplates,
+    RefreshCatalog,
+    CheckGlobalKey,
+    RuntimeSnapshot,
+}
+
+enum BgEvent {
+    TemplateSynced(
+        std::result::Result<xfade_core::model_map_templates::TemplateSyncResult, String>,
+    ),
+    CatalogRefreshed(std::result::Result<xfade_core::service::CatalogRefreshReport, String>),
+    GlobalKeyChecked(bool),
+    RuntimeSnapshot(Option<xfade_core::service::RuntimeSnapshot>),
+}
+
+fn spawn_bg_worker(core: &Core) -> (mpsc::Sender<BgJob>, mpsc::Receiver<BgEvent>) {
+    let (job_tx, job_rx) = mpsc::channel::<BgJob>();
+    let (ev_tx, ev_rx) = mpsc::channel::<BgEvent>();
+    let core = core.clone();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok();
+        while let Ok(job) = job_rx.recv() {
+            let ev = match job {
+                BgJob::SyncTemplates => {
+                    let res = match rt.as_ref() {
+                        Some(rt) => rt
+                            .block_on(
+                                xfade_core::model_map_templates::sync_model_map_templates_with_db(
+                                    Some(core.db()),
+                                    None,
+                                    false,
+                                ),
+                            )
+                            .map_err(|e| e.to_string()),
+                        None => Err("failed to initialize tokio runtime".into()),
+                    };
+                    BgEvent::TemplateSynced(res)
+                }
+                BgJob::RefreshCatalog => {
+                    let res = match rt.as_ref() {
+                        Some(rt) => rt
+                            .block_on(core.refresh_provider_catalog(None))
+                            .map_err(|e| e.to_string()),
+                        None => Err("failed to initialize tokio runtime".into()),
+                    };
+                    BgEvent::CatalogRefreshed(res)
+                }
+                BgJob::CheckGlobalKey => BgEvent::GlobalKeyChecked(core.global_api_key().is_some()),
+                BgJob::RuntimeSnapshot => {
+                    let snap = core.runtime_snapshot(Duration::from_millis(150));
+                    BgEvent::RuntimeSnapshot(snap)
+                }
+            };
+            if ev_tx.send(ev).is_err() {
+                break;
+            }
+        }
+    });
+    (job_tx, ev_rx)
+}
+
 fn event_loop(
     core: &Core,
     tool: ToolKind,
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    shutdown: &AtomicBool,
 ) -> Result<()> {
     let mut app = App::new(tool, core);
     let mut stats = load_stats(core, &app.tool);
 
     // Latency probes run in worker threads; results arrive over this channel.
     let (probe_tx, probe_rx) = mpsc::channel::<(ToolKind, String, Option<u128>)>();
-    // Accumulators for the end-of-round summary message.
-    let (mut probe_ok, mut probe_fail, mut probe_worst) = (0u32, 0u32, 0u128);
 
     // `/v1/models` catalog probes run in worker threads; results arrive here.
     let (model_probe_tx, model_probe_rx) =
         mpsc::channel::<(ToolKind, String, std::result::Result<Vec<String>, String>)>();
-    let (mut mprobe_ok, mut mprobe_fail, mut mprobe_total, mut mprobe_keyring_err) =
-        (0u32, 0u32, 0usize, false);
+
+    // Shared background worker for async network/keyring operations so the TUI
+    // event loop never freezes on `rt.block_on` or OS Keychain prompts.
+    let (bg_job_tx, bg_rx) = spawn_bg_worker(core);
+    let mut snapshot_in_flight = bg_job_tx.send(BgJob::RuntimeSnapshot).is_ok();
+    let mut last_snapshot_at = std::time::Instant::now();
+    const RUNTIME_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 
     // Redraw only when state changed or an animation is in flight, so an idle
     // terminal doesn't repaint at the poll cadence.
     let mut dirty = true;
     loop {
+        if shutdown.load(Ordering::Relaxed) {
+            break;
+        }
+        if !snapshot_in_flight
+            && last_snapshot_at.elapsed() >= RUNTIME_REFRESH_INTERVAL
+            && bg_job_tx.send(BgJob::RuntimeSnapshot).is_ok()
+        {
+            snapshot_in_flight = true;
+        }
         let mut drained = false;
         while let Ok((t, id, ms)) = probe_rx.try_recv() {
             if t != app.tool {
@@ -121,12 +221,12 @@ fn event_loop(
             match ms {
                 Some(ms) => {
                     app.probes.insert(id.clone(), app::ProbeResult::Ms(ms));
-                    probe_ok += 1;
-                    probe_worst = probe_worst.max(ms);
+                    app.probe_round.ok += 1;
+                    app.probe_round.worst_ms = app.probe_round.worst_ms.max(ms);
                 }
                 None => {
                     app.probes.insert(id.clone(), app::ProbeResult::Failed);
-                    probe_fail += 1;
+                    app.probe_round.fail += 1;
                 }
             }
             drained = true;
@@ -137,17 +237,18 @@ fn event_loop(
         if drained {
             dirty = true;
             if app.probing.is_empty() {
-                let n = probe_ok + probe_fail;
-                app.message = Some(if probe_fail == 0 {
-                    format!("{probe_ok}/{n} ok · worst {probe_worst}ms")
-                } else if probe_ok == 0 {
+                let ok = app.probe_round.ok;
+                let fail = app.probe_round.fail;
+                let worst = app.probe_round.worst_ms;
+                let n = ok + fail;
+                app.message = Some(if fail == 0 {
+                    format!("{ok}/{n} ok · worst {worst}ms")
+                } else if ok == 0 {
                     format!("all {n} unreachable")
                 } else {
-                    format!("{probe_ok}/{n} ok · {probe_fail} down · worst {probe_worst}ms")
+                    format!("{ok}/{n} ok · {fail} down · worst {worst}ms")
                 });
-                probe_ok = 0;
-                probe_fail = 0;
-                probe_worst = 0;
+                app.probe_round = app::ProbeRoundStats::default();
             }
         }
 
@@ -159,16 +260,16 @@ fn event_loop(
             app.model_probing.remove(&id);
             match res {
                 Ok(models) => {
-                    mprobe_ok += 1;
-                    mprobe_total += models.len();
+                    app.model_probe_round.ok += 1;
+                    app.model_probe_round.total += models.len();
                     let _ = core.db().upsert_provider_catalog_batch(&id, &models);
                     app.model_probes
                         .insert(id, ModelProbeResult::Models(models));
                 }
                 Err(err) => {
-                    mprobe_fail += 1;
+                    app.model_probe_round.fail += 1;
                     if err.starts_with("keyring:") {
-                        mprobe_keyring_err = true;
+                        app.model_probe_round.keyring_err = true;
                     }
                     app.model_probes.insert(id, ModelProbeResult::Failed(err));
                 }
@@ -183,24 +284,37 @@ fn event_loop(
             }
             dirty = true;
             if app.model_probing.is_empty() {
-                let n = mprobe_ok + mprobe_fail;
-                app.message = Some(if mprobe_fail == 0 {
-                    format!("models: {mprobe_ok}/{n} ok · {mprobe_total} models")
-                } else if mprobe_ok == 0 && mprobe_keyring_err {
+                let ok = app.model_probe_round.ok;
+                let fail = app.model_probe_round.fail;
+                let total = app.model_probe_round.total;
+                let keyring_err = app.model_probe_round.keyring_err;
+                let n = ok + fail;
+                app.message = Some(if fail == 0 {
+                    format!("models: {ok}/{n} ok · {total} models")
+                } else if ok == 0 && keyring_err {
                     "models: keyring denied — run 'xfade doctor --security --fix' or use file secrets"
                         .into()
-                } else if mprobe_ok == 0 {
+                } else if ok == 0 {
                     format!("models: all {n} failed")
                 } else {
-                    format!(
-                        "models: {mprobe_ok}/{n} ok · {mprobe_fail} failed · {mprobe_total} models"
-                    )
+                    format!("models: {ok}/{n} ok · {fail} failed · {total} models")
                 });
-                mprobe_ok = 0;
-                mprobe_fail = 0;
-                mprobe_total = 0;
-                mprobe_keyring_err = false;
+                app.model_probe_round = app::ModelProbeRoundStats::default();
             }
+        }
+
+        while let Ok(ev) = bg_rx.try_recv() {
+            match ev {
+                BgEvent::TemplateSynced(res) => app.apply_template_sync_result(core, res),
+                BgEvent::CatalogRefreshed(res) => app.apply_catalog_refresh_result(core, res),
+                BgEvent::GlobalKeyChecked(is_set) => app.apply_global_key_status(is_set),
+                BgEvent::RuntimeSnapshot(snap) => {
+                    snapshot_in_flight = false;
+                    last_snapshot_at = std::time::Instant::now();
+                    app.runtime_snapshot = snap;
+                }
+            }
+            dirty = true;
         }
 
         // Repaint while the fader/spinner is animating, and on the frame where
@@ -227,14 +341,20 @@ fn event_loop(
         {
             continue;
         }
-        let Event::Key(key) =
-            event::read().map_err(|e| CoreError::Proxy(format!("read event: {e}")))?
-        else {
-            // Non-key events (notably Resize) must trigger a repaint at the
-            // new terminal size; otherwise the dirty flag never gets set and
-            // the UI keeps showing the stale layout.
-            dirty = true;
-            continue;
+        let key = match event::read().map_err(|e| CoreError::Proxy(format!("read event: {e}")))? {
+            Event::Key(key) => key,
+            Event::Resize(_, _) => {
+                dirty = true;
+                continue;
+            }
+            Event::Paste(text) => {
+                app.edit_paste(&text);
+                app.model_map_refresh_explain(core);
+                app.user_interacted = true;
+                dirty = true;
+                continue;
+            }
+            _ => continue,
         };
         if key.kind != KeyEventKind::Press {
             continue;
@@ -259,6 +379,8 @@ fn event_loop(
                 | KeyCode::Char('q')
                 | KeyCode::Enter
                 | KeyCode::Char(' ') => app.show_help = false,
+                KeyCode::Char('j') | KeyCode::Down => app.help_scroll_down(),
+                KeyCode::Char('k') | KeyCode::Up => app.help_scroll_up(),
                 _ => {}
             }
             continue;
@@ -272,6 +394,50 @@ fn event_loop(
                     app.confirm_delete(core, false)
                 }
                 _ => {}
+            }
+            continue;
+        }
+
+        if app.direct_confirm.is_some() {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    app.confirm_direct_switch(core, true);
+                    stats = load_stats(core, &app.tool);
+                    if !snapshot_in_flight && bg_job_tx.send(BgJob::RuntimeSnapshot).is_ok() {
+                        snapshot_in_flight = true;
+                    }
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Enter => {
+                    app.confirm_direct_switch(core, false)
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        if let Some(bp) = app.backups_picker.as_ref() {
+            if bp.confirm_restore {
+                match key.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') => {
+                        app.confirm_restore_backup(core, true);
+                        stats = load_stats(core, &app.tool);
+                        if !snapshot_in_flight && bg_job_tx.send(BgJob::RuntimeSnapshot).is_ok() {
+                            snapshot_in_flight = true;
+                        }
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Enter => {
+                        app.confirm_restore_backup(core, false)
+                    }
+                    _ => {}
+                }
+            } else {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => app.close_backups(),
+                    KeyCode::Char('j') | KeyCode::Down => app.backups_next(),
+                    KeyCode::Char('k') | KeyCode::Up => app.backups_prev(),
+                    KeyCode::Enter => app.request_restore_backup(),
+                    _ => {}
+                }
             }
             continue;
         }
@@ -307,9 +473,21 @@ fn event_loop(
                     KeyCode::Enter => app.submit_input(core),
                     KeyCode::Tab | KeyCode::Down => app.edit_next_field(),
                     KeyCode::BackTab | KeyCode::Up => app.edit_prev_field(),
-                    KeyCode::Left => app.edit_cycle(false),
-                    KeyCode::Right => app.edit_cycle(true),
+                    KeyCode::Left => app.edit_left(),
+                    KeyCode::Right => app.edit_right(),
+                    KeyCode::Home => app.edit_cursor_home(),
+                    KeyCode::End => app.edit_cursor_end(),
+                    KeyCode::Delete => app.edit_delete_forward(),
                     KeyCode::Backspace => app.edit_backspace(),
+                    KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        app.edit_cursor_home()
+                    }
+                    KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        app.edit_cursor_end()
+                    }
+                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        app.edit_clear_field()
+                    }
                     KeyCode::Char(c) => app.edit_char(c),
                     _ => {}
                 }
@@ -386,9 +564,8 @@ fn event_loop(
                         KeyCode::Char('p') => {
                             probe_template_target(core, &mut app, &model_probe_tx);
                         }
-                        KeyCode::Char('s') => {
-                            app.model_map_template_sync(core);
-                            app.model_map_template_refresh_plan(core);
+                        KeyCode::Char('s') if app.begin_template_sync() => {
+                            let _ = bg_job_tx.send(BgJob::SyncTemplates);
                         }
                         KeyCode::Enter => app.model_map_template_apply(core),
                         _ => {}
@@ -404,8 +581,28 @@ fn event_loop(
                     match key.code {
                         KeyCode::Esc => app.model_map_profile_cancel_save(),
                         KeyCode::Enter => app.model_map_profile_commit_save(core),
+                        KeyCode::Left => app.edit_cursor_left(),
+                        KeyCode::Right => app.edit_cursor_right(),
+                        KeyCode::Home => app.edit_cursor_home(),
+                        KeyCode::End => app.edit_cursor_end(),
+                        KeyCode::Delete => app.edit_delete_forward(),
                         KeyCode::Backspace => app.model_map_profile_save_backspace(),
-                        KeyCode::Char(c) => app.model_map_profile_save_char(c),
+                        KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            app.edit_cursor_home()
+                        }
+                        KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            app.edit_cursor_end()
+                        }
+                        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            app.edit_clear_field()
+                        }
+                        KeyCode::Char(c)
+                            if !key
+                                .modifiers
+                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                        {
+                            app.model_map_profile_save_char(c)
+                        }
                         _ => {}
                     }
                 } else {
@@ -423,8 +620,28 @@ fn event_loop(
             } else if in_explain {
                 match key.code {
                     KeyCode::Esc => app.model_map_close_explain(),
+                    KeyCode::Left => app.edit_cursor_left(),
+                    KeyCode::Right => app.edit_cursor_right(),
+                    KeyCode::Home => app.edit_cursor_home(),
+                    KeyCode::End => app.edit_cursor_end(),
+                    KeyCode::Delete => app.model_map_explain_delete(core),
                     KeyCode::Backspace => app.model_map_explain_backspace(core),
-                    KeyCode::Char(c) => app.model_map_explain_char(core, c),
+                    KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        app.edit_cursor_home()
+                    }
+                    KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        app.edit_cursor_end()
+                    }
+                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        app.model_map_explain_clear(core)
+                    }
+                    KeyCode::Char(c)
+                        if !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
+                        app.model_map_explain_char(core, c)
+                    }
                     _ => {}
                 }
             } else if in_suggest {
@@ -466,7 +683,9 @@ fn event_loop(
                     KeyCode::Char('?') => app.model_map_open_explain(core),
                     KeyCode::Char('g') => app.model_map_open_suggest(core),
                     KeyCode::Char('u') => app.model_map_undo(core),
-                    KeyCode::Char('c') => app.model_map_refresh_catalog(core),
+                    KeyCode::Char('c') if app.begin_catalog_refresh() => {
+                        let _ = bg_job_tx.send(BgJob::RefreshCatalog);
+                    }
                     _ => {}
                 }
             }
@@ -478,15 +697,28 @@ fn event_loop(
             if editing_model {
                 match key.code {
                     KeyCode::Esc | KeyCode::Enter => app.routes_finish_edit_model(),
-                    KeyCode::Left => app.edit_cycle(false),
-                    KeyCode::Right => app.edit_cycle(true),
+                    KeyCode::Left => app.edit_left(),
+                    KeyCode::Right => app.edit_right(),
+                    KeyCode::Home => app.edit_cursor_home(),
+                    KeyCode::End => app.edit_cursor_end(),
+                    KeyCode::Delete => app.edit_delete_forward(),
                     KeyCode::Backspace => app.edit_backspace(),
+                    KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        app.edit_cursor_home()
+                    }
+                    KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        app.edit_cursor_end()
+                    }
+                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        app.edit_clear_field()
+                    }
                     KeyCode::Char(c) => app.edit_char(c),
                     _ => {}
                 }
             } else {
                 match key.code {
                     KeyCode::Esc | KeyCode::Char('q') => app.cancel_edit(),
+                    KeyCode::Char('?') => app.open_help(),
                     KeyCode::Enter => app.submit_input(core),
                     KeyCode::Char('j') | KeyCode::Down => app.routes_next(),
                     KeyCode::Char('k') | KeyCode::Up => app.routes_prev(),
@@ -509,9 +741,21 @@ fn event_loop(
                 }
                 KeyCode::Tab | KeyCode::Down => app.edit_next_field(),
                 KeyCode::BackTab | KeyCode::Up => app.edit_prev_field(),
-                KeyCode::Left => app.edit_cycle(false),
-                KeyCode::Right => app.edit_cycle(true),
+                KeyCode::Left => app.edit_left(),
+                KeyCode::Right => app.edit_right(),
+                KeyCode::Home => app.edit_cursor_home(),
+                KeyCode::End => app.edit_cursor_end(),
+                KeyCode::Delete => app.edit_delete_forward(),
                 KeyCode::Backspace => app.edit_backspace(),
+                KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    app.edit_cursor_home()
+                }
+                KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    app.edit_cursor_end()
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    app.edit_clear_field()
+                }
                 KeyCode::Char(c) => app.edit_char(c),
                 _ => {}
             }
@@ -520,7 +764,7 @@ fn event_loop(
 
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => break,
-            KeyCode::Char('?') => app.show_help = true,
+            KeyCode::Char('?') => app.open_help(),
             KeyCode::Char('j') | KeyCode::Down => app.next(),
             KeyCode::Char('k') | KeyCode::Up => app.prev(),
             KeyCode::Home => app.first(),
@@ -528,27 +772,54 @@ fn event_loop(
             KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
                 app.next_tool(core);
                 stats = load_stats(core, &app.tool);
+                if !snapshot_in_flight && bg_job_tx.send(BgJob::RuntimeSnapshot).is_ok() {
+                    snapshot_in_flight = true;
+                }
             }
             KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
                 app.prev_tool(core);
                 stats = load_stats(core, &app.tool);
+                if !snapshot_in_flight && bg_job_tx.send(BgJob::RuntimeSnapshot).is_ok() {
+                    snapshot_in_flight = true;
+                }
             }
             KeyCode::Char(c @ '1'..='9') => {
                 app.select_tool(core, (c as u8 - b'1') as usize);
                 stats = load_stats(core, &app.tool);
+                if !snapshot_in_flight && bg_job_tx.send(BgJob::RuntimeSnapshot).is_ok() {
+                    snapshot_in_flight = true;
+                }
             }
             KeyCode::Char('R') => {
                 app.reload(core);
                 stats = load_stats(core, &app.tool);
+                if !snapshot_in_flight && bg_job_tx.send(BgJob::RuntimeSnapshot).is_ok() {
+                    snapshot_in_flight = true;
+                }
                 app.message = Some("Refreshed".into());
             }
             KeyCode::Enter | KeyCode::Char(' ') => {
                 app.switch_selected(core);
                 stats = load_stats(core, &app.tool);
+                if !snapshot_in_flight && bg_job_tx.send(BgJob::RuntimeSnapshot).is_ok() {
+                    snapshot_in_flight = true;
+                }
             }
+            KeyCode::Char('D') => app.request_direct_switch(),
+            KeyCode::Char('i') => {
+                app.import_current(core);
+                stats = load_stats(core, &app.tool);
+                if !snapshot_in_flight && bg_job_tx.send(BgJob::RuntimeSnapshot).is_ok() {
+                    snapshot_in_flight = true;
+                }
+            }
+            KeyCode::Char('b') => app.open_backups(core),
             KeyCode::Char('e') => app.start_edit(),
             KeyCode::Char('a') => app.start_add(core),
-            KeyCode::Char('g') => app.start_config(core),
+            KeyCode::Char('g') => {
+                app.start_config_deferred(core);
+                let _ = bg_job_tx.send(BgJob::CheckGlobalKey);
+            }
             KeyCode::Char('m') => app.start_model_map(core),
             KeyCode::Char('r') => app.start_routes(core),
             KeyCode::Char('d') => app.request_delete(),

@@ -32,6 +32,7 @@ impl App {
             api_key: String::new(),
             available_models,
         });
+        self.reset_cursor_to_end();
     }
 
     pub fn start_add(&mut self, core: &Core) {
@@ -60,11 +61,25 @@ impl App {
             available_models,
         });
         self.message = None;
+        self.reset_cursor_to_end();
     }
 
+    #[cfg(test)]
     pub fn start_config(&mut self, core: &Core) {
+        self.start_config_with_probe(core, true);
+    }
+
+    pub fn start_config_deferred(&mut self, core: &Core) {
+        self.start_config_with_probe(core, false);
+    }
+
+    fn start_config_with_probe(&mut self, core: &Core, probe_now: bool) {
         let config = core.config();
-        let api_key_is_set = core.global_api_key().is_some();
+        let (api_key_is_set, api_key_checking) = if probe_now {
+            (core.global_api_key().is_some(), false)
+        } else {
+            (false, true)
+        };
         self.config_edit = Some(ConfigState {
             field: ConfigField::Secrets,
             active_secrets: core.active_secrets_backend().unwrap_or(config.secrets),
@@ -83,8 +98,17 @@ impl App {
             require_client_token: config.require_client_token,
             api_key: String::new(),
             api_key_is_set,
+            api_key_checking,
         });
         self.message = None;
+        self.reset_cursor_to_end();
+    }
+
+    pub fn apply_global_key_status(&mut self, is_set: bool) {
+        if let Some(cfg) = self.config_edit.as_mut() {
+            cfg.api_key_is_set = is_set;
+            cfg.api_key_checking = false;
+        }
     }
 
     pub(super) fn models_for_provider_choice(
@@ -201,5 +225,149 @@ impl App {
         }
         self.last_trust_refresh = Instant::now() - std::time::Duration::from_secs(10);
         self.reload(core);
+    }
+
+    pub fn import_current(&mut self, core: &Core) {
+        match core.import(self.tool) {
+            Ok(Some(p)) => {
+                self.message = Some(format!(
+                    "Imported {} config as '{}'",
+                    self.tool.as_str(),
+                    p.id
+                ));
+                self.reload(core);
+                if let Some(idx) = self.providers.iter().position(|item| item.id == p.id) {
+                    self.selected = idx;
+                }
+            }
+            Ok(None) => {
+                self.message = Some(format!(
+                    "No existing config found for {}",
+                    self.tool.as_str()
+                ));
+            }
+            Err(e) => {
+                self.message = Some(format!("Error: {e}"));
+            }
+        }
+    }
+
+    pub fn request_direct_switch(&mut self) {
+        let Some(p) = self.selected_provider() else {
+            return;
+        };
+        if p.is_official() {
+            self.message = Some("Official provider does not use --direct mode".into());
+            return;
+        }
+        let id = p.id.clone();
+        self.direct_confirm = Some(id.clone());
+        self.message = Some(format!(
+            "Switch to {id} in DIRECT mode (writes raw key to disk)? [y/N]"
+        ));
+    }
+
+    pub fn confirm_direct_switch(&mut self, core: &Core, confirmed: bool) {
+        let Some(id) = self.direct_confirm.take() else {
+            return;
+        };
+        if confirmed {
+            self.message = Some(match core.use_provider(self.tool, &id, true) {
+                Ok(()) => {
+                    self.flash_until = Some(Instant::now() + FLASH_DURATION);
+                    format!("Switched to {id} (direct)")
+                }
+                Err(e) => format!("Error: {e}"),
+            });
+            self.last_trust_refresh = Instant::now() - std::time::Duration::from_secs(10);
+            self.reload(core);
+        } else {
+            self.message = Some("Direct switch cancelled".into());
+        }
+    }
+
+    pub fn open_backups(&mut self, core: &Core) {
+        match core.backups(self.tool) {
+            Ok(items) if items.is_empty() => {
+                self.message = Some(format!("No backups found for {}", self.tool.as_str()));
+            }
+            Ok(items) => {
+                self.backups_picker = Some(BackupPickerState {
+                    items,
+                    selected: 0,
+                    confirm_restore: false,
+                });
+                self.message = None;
+            }
+            Err(e) => {
+                self.message = Some(format!("Error: {e}"));
+            }
+        }
+    }
+
+    pub fn backups_next(&mut self) {
+        if let Some(bp) = self.backups_picker.as_mut() {
+            if !bp.items.is_empty() && !bp.confirm_restore {
+                bp.selected = (bp.selected + 1) % bp.items.len();
+            }
+        }
+    }
+
+    pub fn backups_prev(&mut self) {
+        if let Some(bp) = self.backups_picker.as_mut() {
+            if !bp.items.is_empty() && !bp.confirm_restore {
+                bp.selected = (bp.selected + bp.items.len() - 1) % bp.items.len();
+            }
+        }
+    }
+
+    pub fn request_restore_backup(&mut self) {
+        let Some(bp) = self.backups_picker.as_mut() else {
+            return;
+        };
+        let Some(path) = bp.items.get(bp.selected) else {
+            return;
+        };
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("backup");
+        bp.confirm_restore = true;
+        self.message = Some(format!("Restore {name}? [y/N]"));
+    }
+
+    pub fn confirm_restore_backup(&mut self, core: &Core, confirmed: bool) {
+        let Some(mut bp) = self.backups_picker.take() else {
+            return;
+        };
+        if !confirmed {
+            bp.confirm_restore = false;
+            self.backups_picker = Some(bp);
+            self.message = Some("Restore cancelled".into());
+            return;
+        }
+        let Some(path) = bp.items.get(bp.selected) else {
+            return;
+        };
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("backup")
+            .to_string();
+        match core.restore_backup(self.tool, path) {
+            Ok(()) => {
+                self.message = Some(format!("Restored backup {name}"));
+                self.last_trust_refresh = Instant::now() - std::time::Duration::from_secs(10);
+                self.reload(core);
+            }
+            Err(e) => {
+                self.message = Some(format!("Error: {e}"));
+            }
+        }
+    }
+
+    pub fn close_backups(&mut self) {
+        self.backups_picker = None;
+        self.message = None;
     }
 }

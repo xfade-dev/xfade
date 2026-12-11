@@ -522,17 +522,43 @@ impl Core {
     }
 
     /// Edit a provider (when `key` is `Some`, also rotate the keyring secret).
+    /// Preserves any `_original_*` keys already captured in DB if omitted from `provider.extra`.
     pub fn update_provider(&self, provider: &Provider, api_key: Option<&str>) -> Result<()> {
-        if self.db.get(provider.tool, &provider.id)?.is_none() {
-            return Err(CoreError::ProviderNotFound(format!(
-                "{}/{}",
-                provider.tool, provider.id
-            )));
+        let existing = self.db.get(provider.tool, &provider.id)?.ok_or_else(|| {
+            CoreError::ProviderNotFound(format!("{}/{}", provider.tool, provider.id))
+        })?;
+        let mut to_save = provider.clone();
+        if let Some(orig) = original_state_keys(&existing.extra) {
+            let mut extra = to_save.extra.as_object().cloned().unwrap_or_default();
+            if merge_missing(&mut extra, &orig) {
+                to_save.extra = serde_json::Value::Object(extra);
+            }
         }
         if let Some(key) = api_key {
-            self.secrets.set(&provider.key_ref, key)?;
+            self.secrets.set(&to_save.key_ref, key)?;
         }
-        self.db.upsert(provider)
+        self.db.upsert(&to_save)
+    }
+
+    /// Edit a provider and, if it is currently active for its tool, re-apply
+    /// the tool's on-disk config preserving direct vs gateway mode.
+    /// Returns `true` when the active provider was re-applied.
+    pub fn update_provider_and_reapply(
+        &self,
+        provider: &Provider,
+        api_key: Option<&str>,
+    ) -> Result<bool> {
+        let existing = self.db.get(provider.tool, &provider.id)?.ok_or_else(|| {
+            CoreError::ProviderNotFound(format!("{}/{}", provider.tool, provider.id))
+        })?;
+        let was_active = existing.is_active;
+        self.update_provider(provider, api_key)?;
+        if was_active {
+            let direct = self.is_direct(provider.tool).unwrap_or(false);
+            self.use_provider(provider.tool, &provider.id, direct)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub fn list(&self, tool: Option<ToolKind>) -> Result<Vec<Provider>> {
@@ -621,8 +647,39 @@ impl Core {
                 return Err(e);
             }
 
-            self.db
-                .set_tool_routes(tool.as_str(), &[id.to_string()], None, "chat")?;
+            match self.db.get_tool_routes(tool.as_str())? {
+                Some((existing_routes, existing_override, existing_proto))
+                    if existing_routes.len() > 1 =>
+                {
+                    let mut updated = Vec::with_capacity(existing_routes.len() + 1);
+                    updated.push(id.to_string());
+                    for r in existing_routes {
+                        if r != id && self.db.get(tool, &r)?.is_some() {
+                            updated.push(r);
+                        }
+                    }
+                    self.db.set_tool_routes(
+                        tool.as_str(),
+                        &updated,
+                        existing_override.as_deref(),
+                        &existing_proto,
+                    )?;
+                }
+                Some((_, existing_override, existing_proto))
+                    if existing_override.is_some() || existing_proto != "chat" =>
+                {
+                    self.db.set_tool_routes(
+                        tool.as_str(),
+                        &[id.to_string()],
+                        existing_override.as_deref(),
+                        &existing_proto,
+                    )?;
+                }
+                _ => {
+                    self.db
+                        .set_tool_routes(tool.as_str(), &[id.to_string()], None, "chat")?;
+                }
+            }
         }
 
         self.db.set_active(tool, id)?;

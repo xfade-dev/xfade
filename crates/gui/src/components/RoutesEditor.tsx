@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { Provider } from "../types";
 import {
   clearRoutes,
@@ -8,7 +8,9 @@ import {
   setRoutes as setRoutesApi,
   setToolRoutes as setToolRoutesApi,
 } from "../api";
-import Toast from "./Toast";
+import { createRequestGate } from "../requestGuard";
+import { useConfirm } from "./ConfirmDialog";
+import { useToast } from "./Toast";
 
 const ROUTE_TOOLS = [
   "__global__",
@@ -25,19 +27,24 @@ const ROUTE_TOOLS = [
 ];
 
 export default function RoutesEditor() {
+  const { showToast } = useToast();
+  const confirm = useConfirm();
   const [selectedTool, setSelectedTool] = useState<string>("__global__");
   const [allIds, setAllIds] = useState<string[]>([]);
   const [routes, setRoutes] = useState<string[]>([]);
   const [routeModels, setRouteModels] = useState<Record<string, string>>({});
   const [modelOverride, setModelOverride] = useState("");
   const [targetProtocol, setTargetProtocol] = useState("chat");
-  const [toast, setToast] = useState<{ message: string; kind: "error" | "success" } | null>(null);
+  const [saving, setSaving] = useState(false);
+  const loadGate = useRef(createRequestGate());
 
   const load = useCallback(() => {
+    const seq = loadGate.current.next();
     const fetchRoutes =
       selectedTool === "__global__" ? getRoutes() : getToolRoutes(selectedTool);
     Promise.all([listProviders(), fetchRoutes])
       .then(([providers, r]) => {
+        if (!loadGate.current.isCurrent(seq)) return;
         const uniqueIds = Array.from(
           new Set(providers.map((p: Provider) => p.id))
         ).sort();
@@ -54,8 +61,10 @@ export default function RoutesEditor() {
           setTargetProtocol("chat");
         }
       })
-      .catch((e) => setToast({ message: String(e), kind: "error" }));
-  }, [selectedTool]);
+      .catch((e) => {
+        if (loadGate.current.isCurrent(seq)) showToast(String(e), "error");
+      });
+  }, [selectedTool, showToast]);
 
   useEffect(() => {
     load();
@@ -92,6 +101,7 @@ export default function RoutesEditor() {
   };
 
   const save = async () => {
+    setSaving(true);
     try {
       if (selectedTool === "__global__") {
         if (routes.length === 0) {
@@ -99,7 +109,7 @@ export default function RoutesEditor() {
           setRouteModels({});
           setModelOverride("");
           setTargetProtocol("chat");
-          setToast({ message: "Global routes cleared", kind: "success" });
+          showToast("Global routes cleared", "success");
           return;
         }
         const cleanedModels: Record<string, string> = {};
@@ -121,19 +131,25 @@ export default function RoutesEditor() {
           targetProtocol
         );
       }
-      setToast({
-        message: "Routes saved (takes effect immediately)",
-        kind: "success",
-      });
+      showToast("Routes saved (takes effect immediately)", "success");
     } catch (e) {
-      setToast({ message: String(e), kind: "error" });
+      showToast(String(e), "error");
+    } finally {
+      setSaving(false);
     }
   };
 
   const clear = async () => {
     const scopeLabel =
       selectedTool === "__global__" ? "global routes" : `routes for ${selectedTool}`;
-    if (!window.confirm(`Clear ${scopeLabel}?`)) return;
+    const ok = await confirm({
+      title: "Clear Routes?",
+      message: `Clear ${scopeLabel}?`,
+      confirmLabel: "Clear",
+      destructive: true,
+    });
+    if (!ok) return;
+    setSaving(true);
     try {
       if (selectedTool === "__global__") {
         await clearRoutes();
@@ -144,9 +160,11 @@ export default function RoutesEditor() {
       setRouteModels({});
       setModelOverride("");
       setTargetProtocol("chat");
-      setToast({ message: `Cleared ${scopeLabel}`, kind: "success" });
+      showToast(`Cleared ${scopeLabel}`, "success");
     } catch (e) {
-      setToast({ message: String(e), kind: "error" });
+      showToast(String(e), "error");
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -175,13 +193,15 @@ export default function RoutesEditor() {
             ))}
           </select>
           <button
-            className="px-3 py-1.5 text-sm rounded bg-gray-900 text-white"
+            className="px-3 py-1.5 text-sm rounded bg-gray-900 text-white disabled:opacity-40"
+            disabled={saving}
             onClick={save}
           >
-            Save
+            {saving ? "Saving…" : "Save"}
           </button>
           <button
-            className="px-3 py-1.5 text-sm rounded border text-red-600"
+            className="px-3 py-1.5 text-sm rounded border text-red-600 disabled:opacity-40"
+            disabled={saving}
             onClick={clear}
           >
             Clear
@@ -299,13 +319,6 @@ export default function RoutesEditor() {
         </table>
       )}
 
-      {toast && (
-        <Toast
-          message={toast.message}
-          kind={toast.kind}
-          onClose={() => setToast(null)}
-        />
-      )}
     </div>
   );
 }
