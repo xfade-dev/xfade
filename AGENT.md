@@ -52,7 +52,7 @@ GUI: `bash crates/gui/build-sidecar.sh` first, then `cd crates/gui && npx tauri 
 - **Release & Update sync**: Whenever bumping a version or publishing an update, always update `CHANGELOG.md` **and** `docs/release-notes/vX.Y.Z.md` in sync (see `RELEASE.md`).
 - **Git / Commit hygiene**:
   - Use `xfade team <core@xfade.dev>` as commit author and committer (`user.name` / `user.email`); do not commit with personal identities.
-  - Do **not** add `Co-authored-by:` trailers (e.g. Cursor, Aider, Claude, or other bot/agent trailers) to commit messages.
+  - NEVER push a commit containing `Co-authored-by:` or AI/agent metadata trailers (such as `Amp-Thread-ID`, Amp, Claude, Cursor, Aider, or other bot trailers). Always inspect `git log -n 1 --format=fuller` before pushing; if the agent harness auto-injects trailers into `git commit`, rebuild the commit cleanly with `git commit-tree` + `git reset --soft` before pushing.
   - Merge branches/PRs locally (`git merge --no-ff` + `git push`) rather than via the GitHub Web UI so merge commits keep `xfade team <core@xfade.dev>`.
 
 ## Docs & Knowledge Base
