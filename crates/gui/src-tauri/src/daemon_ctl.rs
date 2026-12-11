@@ -48,6 +48,7 @@ fn stopped() -> ProxyStatus {
         port: None,
         host: None,
         auth_enabled: false,
+        auth_error: false,
         circuits: vec![],
     }
 }
@@ -65,6 +66,7 @@ pub fn unmanaged_status(
         port: Some(port),
         host: Some(host.to_string()),
         auth_enabled,
+        auth_error: false,
         circuits,
     }
 }
@@ -116,9 +118,19 @@ async fn status_with_managed(
                 port: Some(s.port),
                 host: Some(s.host),
                 auth_enabled: s.auth_enabled,
+                auth_error: false,
                 circuits: s.circuits,
             },
             Err(_) => stopped(),
+        },
+        Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED => ProxyStatus {
+            running: true,
+            managed,
+            port: Some(port),
+            host: Some(host.to_string()),
+            auth_enabled: true,
+            auth_error: true,
+            circuits: vec![],
         },
         _ => stopped(),
     }
@@ -166,6 +178,48 @@ pub fn uninstall_args() -> Vec<String> {
     vec!["serve".into(), "uninstall".into()]
 }
 
+fn format_sidecar_error(code: Option<i32>, stderr: &[u8], stdout: &[u8]) -> String {
+    let err_text = String::from_utf8_lossy(stderr).trim().to_string();
+    let detail = if !err_text.is_empty() {
+        err_text
+    } else {
+        String::from_utf8_lossy(stdout).trim().to_string()
+    };
+    if detail.is_empty() {
+        format!("xfade serve install failed (exit {code:?})")
+    } else {
+        format!("xfade serve install failed (exit {code:?}): {detail}")
+    }
+}
+
+/// Wait until nothing is accepting TCP connections on `host:port`, up to `timeout`.
+pub async fn wait_for_port_release(
+    host: &str,
+    port: u16,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    let addr = format!("{}:{port}", probe_host(host));
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        match tokio::time::timeout(
+            std::time::Duration::from_millis(150),
+            tokio::net::TcpStream::connect(&addr),
+        )
+        .await
+        {
+            Ok(Err(_)) => return Ok(()),
+            Ok(Ok(stream)) => drop(stream),
+            Err(_) => {}
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "timed out waiting for {addr} to be released after stopping daemon"
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
 /// Start the daemon: run `xfade serve install` via the sidecar (writes the plist + launchctl load).
 /// install is idempotent (unload-then-load inside the CLI), so it can be called repeatedly. The
 /// sidecar's current_exe points at the in-app xfade, so the plist reference is correct.
@@ -176,20 +230,21 @@ pub async fn start(
     auth_token: Option<String>,
 ) -> Result<(), String> {
     let args = install_args(&host, port, auth_token);
-    let status = app
+    let output = app
         .shell()
         .sidecar("xfade")
         .map_err(|e| e.to_string())?
         .args(&args)
-        .status()
+        .output()
         .await
         .map_err(|e| e.to_string())?;
-    if status.success() {
+    if output.status.success() {
         Ok(())
     } else {
-        Err(format!(
-            "xfade serve install failed (exit {:?})",
-            status.code()
+        Err(format_sidecar_error(
+            output.status.code(),
+            &output.stderr,
+            &output.stdout,
         ))
     }
 }
@@ -210,12 +265,14 @@ pub async fn stop() -> Result<(), String> {
 }
 
 /// Restart the managed daemon with the current `daemon.json` config (or defaults).
+/// Propagates stop errors and waits for the listening port to close before starting.
 pub async fn restart(app: &AppHandle) -> Result<(), String> {
-    let _ = stop().await;
     let cfg = tokio::task::spawn_blocking(config).await.ok().flatten();
     let (host, port, auth_token) = cfg
         .map(|c| (c.host, c.port, c.auth_token))
         .unwrap_or_else(|| ("127.0.0.1".into(), 24860, None));
+    stop().await?;
+    wait_for_port_release(&host, port, std::time::Duration::from_secs(3)).await?;
     start(app, host, port, auth_token).await
 }
 
@@ -328,5 +385,86 @@ mod tests {
         .unwrap();
         stop_in_home(&home).unwrap();
         assert!(daemon::read(&dd).is_some());
+    }
+
+    #[tokio::test]
+    async fn status_distinguishes_401_auth_mismatch_from_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::with_paths(
+            &dir.path().join("home"),
+            &dir.path().join("data"),
+            Arc::new(MockStore::default()),
+        )
+        .unwrap();
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let h = tokio::spawn(async move {
+            ProxyService::new(core)
+                .with_host_port("127.0.0.1", port)
+                .with_auth_token(Some("expected-secret".into()))
+                .serve_with_shutdown(async move {
+                    let _ = rx.await;
+                })
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+        let wrong = status("127.0.0.1", port, Some("wrong-secret")).await;
+        assert!(wrong.running, "401 must report running=true, not stopped");
+        assert!(wrong.auth_error, "401 must set auth_error=true");
+        assert!(wrong.auth_enabled);
+        assert_eq!(wrong.port, Some(port));
+
+        let missing = status("127.0.0.1", port, None).await;
+        assert!(missing.running);
+        assert!(missing.auth_error);
+
+        let ok = status("127.0.0.1", port, Some("expected-secret")).await;
+        assert!(ok.running);
+        assert!(!ok.auth_error);
+        assert!(ok.auth_enabled);
+
+        tx.send(()).unwrap();
+        h.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn format_sidecar_error_prefers_stderr_then_stdout() {
+        assert_eq!(
+            format_sidecar_error(Some(1), b"permission denied\n", b"ignored"),
+            "xfade serve install failed (exit Some(1)): permission denied"
+        );
+        assert_eq!(
+            format_sidecar_error(Some(2), b"   \n", b"stdout details\n"),
+            "xfade serve install failed (exit Some(2)): stdout details"
+        );
+        assert_eq!(
+            format_sidecar_error(None, b"", b""),
+            "xfade serve install failed (exit None)"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_port_release_succeeds_after_drop_and_errors_when_held() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        // Still bound -> times out
+        let err = wait_for_port_release("127.0.0.1", port, std::time::Duration::from_millis(200))
+            .await
+            .unwrap_err();
+        assert!(err.contains("timed out waiting"));
+
+        // Drop listener asynchronously -> succeeds once released
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            drop(listener);
+        });
+        wait_for_port_release("127.0.0.1", port, std::time::Duration::from_secs(2))
+            .await
+            .unwrap();
+        handle.await.unwrap();
     }
 }

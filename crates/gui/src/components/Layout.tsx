@@ -49,6 +49,7 @@ export default function Layout({
 }: LayoutProps) {
   const running = proxyStatus?.running ?? false;
   const managed = proxyStatus?.managed ?? false;
+  const authError = proxyStatus?.auth_error ?? false;
   const trust = trustState ? TRUST_STYLE[trustState] : null;
 
   return (
@@ -77,22 +78,30 @@ export default function Layout({
               onClick={() => onNavigate("proxy")}
               className="flex items-center gap-1.5 text-xs text-gray-600 hover:text-gray-900 truncate"
               title={
-                running
-                  ? managed
-                    ? "Proxy running (managed)"
-                    : "Running (external)"
-                  : "Proxy stopped"
+                !running
+                  ? "Proxy stopped"
+                  : authError
+                    ? "Proxy running (auth token mismatch)"
+                    : managed
+                      ? "Proxy running (managed)"
+                      : "Running (external)"
               }
             >
               <span
                 className={`inline-block w-2 h-2 rounded-full shrink-0 ${
-                  running ? "bg-emerald-500" : "bg-gray-300"
+                  !running
+                    ? "bg-gray-300"
+                    : authError
+                      ? "bg-amber-500"
+                      : "bg-emerald-500"
                 }`}
               />
               <span className="font-mono truncate">
-                {running
-                  ? `:${proxyStatus?.port ?? 24860}${managed ? "" : " ext"}`
-                  : "Stopped"}
+                {!running
+                  ? "Stopped"
+                  : authError
+                    ? `:${proxyStatus?.port ?? 24860} auth!`
+                    : `:${proxyStatus?.port ?? 24860}${managed ? "" : " ext"}`}
               </span>
             </button>
             {running && managed && (

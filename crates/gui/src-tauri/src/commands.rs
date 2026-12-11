@@ -1,7 +1,7 @@
 use crate::dto::{
     AddProviderInput, ConfigDto, ConfigInput, ModelMapDto, ModelMapProfileDto, ModelMapTemplateDto,
-    ModelMappingDto, PresetDto, ProxyStatus, RoutesDto, TemplatePreviewDto, TemplateSyncDto,
-    UpdateProviderInput,
+    ModelMappingDto, PresetDto, ProxyFlagsDto, ProxyFlagsInput, ProxyStatus, RoutesDto,
+    TemplatePreviewDto, TemplateSyncDto, UpdateProviderInput,
 };
 use crate::state::AppState;
 use std::collections::BTreeMap;
@@ -12,6 +12,7 @@ use xfade_core::presets::presets_for;
 use xfade_core::security::doctor::SecurityDoctorReport;
 use xfade_core::service::{probe_latency, probe_models_http, probe_target};
 use xfade_core::store::db::{RequestLog, StatsGroupBy, StatsRow};
+use xfade_core::Core;
 
 type CmdResult<T> = Result<T, String>;
 
@@ -83,37 +84,37 @@ pub async fn add_provider(state: State<'_, AppState>, input: AddProviderInput) -
     .map_err(err)
 }
 
+fn update_provider_core(
+    core: &Core,
+    input: UpdateProviderInput,
+) -> Result<(), xfade_core::CoreError> {
+    let mut p = core
+        .list(Some(input.tool))?
+        .into_iter()
+        .find(|p| p.id == input.id)
+        .ok_or_else(|| {
+            xfade_core::CoreError::ProviderNotFound(format!("{}/{}", input.tool, input.id))
+        })?;
+    p.base_url = input.base_url;
+    p.protocol = match input.protocol {
+        Some(proto) => proto,
+        None => Provider::new(&p.id, p.tool, p.base_url.clone()).protocol,
+    };
+    p.extra = input.extra;
+    core.update_provider_and_reapply(&p, input.key.as_deref())?;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn update_provider(
     state: State<'_, AppState>,
     input: UpdateProviderInput,
 ) -> CmdResult<()> {
     let core = state.core.clone();
-    tauri::async_runtime::spawn_blocking(move || -> Result<(), xfade_core::CoreError> {
-        let mut p = core
-            .list(Some(input.tool))?
-            .into_iter()
-            .find(|p| p.id == input.id)
-            .ok_or_else(|| {
-                xfade_core::CoreError::ProviderNotFound(format!("{}/{}", input.tool, input.id))
-            })?;
-        let was_active = p.is_active;
-        let direct = was_active && core.is_direct(p.tool).unwrap_or(false);
-        p.base_url = input.base_url;
-        p.protocol = match input.protocol {
-            Some(proto) => proto,
-            None => Provider::new(&p.id, p.tool, p.base_url.clone()).protocol,
-        };
-        p.extra = input.extra;
-        core.update_provider(&p, input.key.as_deref())?;
-        if was_active {
-            core.use_provider(p.tool, &p.id, direct)?;
-        }
-        Ok(())
-    })
-    .await
-    .map_err(err)?
-    .map_err(err)
+    tauri::async_runtime::spawn_blocking(move || update_provider_core(&core, input))
+        .await
+        .map_err(err)?
+        .map_err(err)
 }
 
 #[tauri::command]
@@ -131,6 +132,7 @@ pub async fn remove_provider(
 
 #[tauri::command]
 pub async fn use_provider(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     tool: ToolKind,
     id: String,
@@ -141,7 +143,9 @@ pub async fn use_provider(
     tauri::async_runtime::spawn_blocking(move || core.use_provider(tool, &id, direct))
         .await
         .map_err(err)?
-        .map_err(err)
+        .map_err(err)?;
+    crate::tray::trigger_refresh(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -209,67 +213,121 @@ pub async fn restore_backup(
 
 // ----- global config -----
 
+fn get_config_core(core: &Core) -> ConfigDto {
+    let cfg = core.config();
+    let api_key = core.global_api_key();
+    ConfigDto {
+        secrets: cfg.secrets.to_string(),
+        base_url: cfg.base_url,
+        model: cfg.model,
+        api: cfg.api,
+        api_key: api_key.as_ref().map(|k| mask_key(k)),
+        keychain_allow_all: cfg.keychain_allow_all,
+        require_client_token: cfg.require_client_token,
+        ttft_timeout_secs: cfg.ttft_timeout_secs,
+        idle_timeout_secs: cfg.idle_timeout_secs,
+    }
+}
+
+fn set_config_core(core: &Core, input: ConfigInput) -> Result<ConfigDto, xfade_core::CoreError> {
+    core.update_config(
+        input.secrets.as_deref(),
+        input.base_url.as_deref(),
+        input.model.as_deref(),
+        input.api.as_deref(),
+    )?;
+    if let Some(allow) = input.keychain_allow_all {
+        core.set_keychain_allow_all(allow)?;
+    }
+    if let Some(req_tok) = input.require_client_token {
+        core.set_require_client_token(req_tok)?;
+    }
+    if let Some(ttft) = input.ttft_timeout_secs {
+        core.set_ttft_timeout_secs(ttft)?;
+    }
+    if let Some(idle) = input.idle_timeout_secs {
+        core.set_idle_timeout_secs(idle)?;
+    }
+    if let Some(k) = input
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+    {
+        core.set_global_api_key(k)?;
+    }
+    Ok(get_config_core(core))
+}
+
 #[tauri::command]
 pub async fn get_config(state: State<'_, AppState>) -> CmdResult<ConfigDto> {
     let core = state.core.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let cfg = core.config();
-        let api_key = core.global_api_key();
-        ConfigDto {
-            secrets: cfg.secrets.to_string(),
-            base_url: cfg.base_url,
-            model: cfg.model,
-            api: cfg.api,
-            api_key: api_key.as_ref().map(|k| mask_key(k)),
-            keychain_allow_all: cfg.keychain_allow_all,
-            require_client_token: cfg.require_client_token,
-        }
-    })
-    .await
-    .map_err(err)
+    tauri::async_runtime::spawn_blocking(move || get_config_core(&core))
+        .await
+        .map_err(err)
 }
 
 #[tauri::command]
 pub async fn set_config(state: State<'_, AppState>, input: ConfigInput) -> CmdResult<ConfigDto> {
     let core = state.core.clone();
-    let res: Result<ConfigDto, xfade_core::CoreError> = tauri::async_runtime::spawn_blocking(
-        move || -> Result<ConfigDto, xfade_core::CoreError> {
-            core.update_config(
-                input.secrets.as_deref(),
-                input.base_url.as_deref(),
-                input.model.as_deref(),
-                input.api.as_deref(),
-            )?;
-            if let Some(allow) = input.keychain_allow_all {
-                core.set_keychain_allow_all(allow)?;
-            }
-            if let Some(req_tok) = input.require_client_token {
-                core.set_require_client_token(req_tok)?;
-            }
-            if let Some(k) = input
-                .api_key
-                .as_deref()
-                .map(str::trim)
-                .filter(|k| !k.is_empty())
-            {
-                core.set_global_api_key(k)?;
-            }
-            let cfg = core.config();
-            let api_key = core.global_api_key();
-            Ok(ConfigDto {
-                secrets: cfg.secrets.to_string(),
-                base_url: cfg.base_url,
-                model: cfg.model,
-                api: cfg.api,
-                api_key: api_key.as_ref().map(|k| mask_key(k)),
-                keychain_allow_all: cfg.keychain_allow_all,
-                require_client_token: cfg.require_client_token,
-            })
-        },
-    )
-    .await
-    .map_err(err)?;
+    let res: Result<ConfigDto, xfade_core::CoreError> =
+        tauri::async_runtime::spawn_blocking(move || set_config_core(&core, input))
+            .await
+            .map_err(err)?;
     res.map_err(err)
+}
+
+// ----- proxy runtime switches (SQLite proxy_state) -----
+
+fn get_proxy_flags_core(core: &Core) -> Result<ProxyFlagsDto, xfade_core::CoreError> {
+    let db = core.db();
+    Ok(ProxyFlagsDto {
+        smart_enabled: db.smart_enabled()?,
+        failover_4xx: db.get_failover_4xx()?,
+        handover_auto_inject: db.handover_auto_inject_enabled()?,
+        routing_v2_exec: core.routing_v2_exec_enabled()?,
+    })
+}
+
+fn set_proxy_flags_core(
+    core: &Core,
+    input: ProxyFlagsInput,
+) -> Result<ProxyFlagsDto, xfade_core::CoreError> {
+    let db = core.db();
+    if let Some(on) = input.smart_enabled {
+        db.set_smart_enabled(on)?;
+    }
+    if let Some(on) = input.failover_4xx {
+        db.set_failover_4xx(on)?;
+    }
+    if let Some(on) = input.handover_auto_inject {
+        db.set_handover_auto_inject_enabled(on)?;
+    }
+    if let Some(on) = input.routing_v2_exec {
+        core.set_routing_v2_exec_enabled(on)?;
+    }
+    get_proxy_flags_core(core)
+}
+
+#[tauri::command]
+pub async fn get_proxy_flags(state: State<'_, AppState>) -> CmdResult<ProxyFlagsDto> {
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || get_proxy_flags_core(&core))
+        .await
+        .map_err(err)?
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn set_proxy_flags(
+    state: State<'_, AppState>,
+    input: ProxyFlagsInput,
+) -> CmdResult<ProxyFlagsDto> {
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || set_proxy_flags_core(&core, input))
+        .await
+        .map_err(err)?
+        .map_err(err)
 }
 
 // ----- proxy / routes / stats / logs -----
@@ -286,16 +344,19 @@ pub async fn proxy_start(
     for _ in 0..8 {
         let s = crate::daemon_ctl::status_from_config().await;
         if s.running {
+            crate::tray::trigger_refresh(&app);
             return Ok(s);
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
+    crate::tray::trigger_refresh(&app);
     Ok(crate::daemon_ctl::status_from_config().await)
 }
 
 #[tauri::command]
-pub async fn proxy_stop() -> CmdResult<ProxyStatus> {
+pub async fn proxy_stop(app: tauri::AppHandle) -> CmdResult<ProxyStatus> {
     crate::daemon_ctl::stop().await?;
+    crate::tray::trigger_refresh(&app);
     Ok(crate::daemon_ctl::status_from_config().await)
 }
 
@@ -305,10 +366,12 @@ pub async fn proxy_restart(app: tauri::AppHandle) -> CmdResult<ProxyStatus> {
     for _ in 0..8 {
         let s = crate::daemon_ctl::status_from_config().await;
         if s.running {
+            crate::tray::trigger_refresh(&app);
             return Ok(s);
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    crate::tray::trigger_refresh(&app);
     Ok(crate::daemon_ctl::status_from_config().await)
 }
 
@@ -709,19 +772,49 @@ pub async fn preview_model_map_template(
     })
 }
 
+fn apply_model_map_template_core(
+    core: &Core,
+    entries: Vec<ModelMappingDto>,
+    replace: bool,
+    tool: Option<&str>,
+    template_id: Option<&str>,
+) -> Result<usize, xfade_core::CoreError> {
+    let pairs: Vec<(String, String, String)> = entries
+        .into_iter()
+        .map(|e| (e.alias, e.provider_id, e.upstream_model))
+        .collect();
+    let target_tool = tool.unwrap_or("*");
+    let Some(plan) = xfade_core::router::plan::build_plan_from_template_entries(
+        target_tool,
+        template_id,
+        &pairs,
+        replace,
+    ) else {
+        return Ok(0);
+    };
+    let override_count = plan.override_ops.len();
+    let receipt =
+        core.commit_route_plan(&plan, &xfade_core::router::plan::ApplyOptions::default())?;
+    Ok(receipt.applied_cells + override_count)
+}
+
 #[tauri::command]
 pub async fn apply_model_map_template(
     state: State<'_, AppState>,
     entries: Vec<ModelMappingDto>,
     replace: bool,
+    tool: Option<String>,
+    template_id: Option<String>,
 ) -> CmdResult<usize> {
     let core = state.core.clone();
-    let pairs: Vec<(String, String, String)> = entries
-        .into_iter()
-        .map(|e| (e.alias, e.provider_id, e.upstream_model))
-        .collect();
     tauri::async_runtime::spawn_blocking(move || {
-        core.db().apply_model_mappings_batch(&pairs, replace)
+        apply_model_map_template_core(
+            &core,
+            entries,
+            replace,
+            tool.as_deref(),
+            template_id.as_deref(),
+        )
     })
     .await
     .map_err(err)?
@@ -941,7 +1034,7 @@ pub async fn list_model_overrides(
     tool: Option<String>,
 ) -> CmdResult<Vec<xfade_core::store::db::ModelOverrideRow>> {
     let core = state.core.clone();
-    tauri::async_runtime::spawn_blocking(move || core.db().list_model_overrides(tool.as_deref()))
+    tauri::async_runtime::spawn_blocking(move || core.list_model_overrides(tool.as_deref()))
         .await
         .map_err(err)?
         .map_err(err)
@@ -985,5 +1078,171 @@ mod tests {
             parsed.route_models.get("ds").map(String::as_str),
             Some("deepseek-chat")
         );
+    }
+
+    fn test_core(dir: &tempfile::TempDir) -> Core {
+        Core::with_paths(
+            &dir.path().join("home"),
+            &dir.path().join("data"),
+            std::sync::Arc::new(xfade_core::store::secrets::MockStore::default()),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn update_provider_reapplies_active_config_and_preserves_original_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = test_core(&dir);
+        let mut p = Provider::new("p1", ToolKind::Codex, Some("https://old.example/v1".into()));
+        p.extra = serde_json::json!({
+            "model": "gpt-old",
+            "_original_model": "o3",
+        });
+        core.add_provider(p, Some("test-key-initial")).unwrap();
+        core.use_provider(ToolKind::Codex, "p1", true).unwrap();
+
+        update_provider_core(
+            &core,
+            UpdateProviderInput {
+                id: "p1".into(),
+                tool: ToolKind::Codex,
+                base_url: Some("https://new.example/v1".into()),
+                key: None,
+                protocol: Some(ProviderProtocol::Responses),
+                extra: serde_json::json!({ "model": "gpt-new" }),
+            },
+        )
+        .unwrap();
+
+        let saved = core.current(ToolKind::Codex).unwrap().unwrap();
+        assert_eq!(saved.base_url.as_deref(), Some("https://new.example/v1"));
+        assert_eq!(saved.protocol, ProviderProtocol::Responses);
+        assert_eq!(saved.extra["model"], "gpt-new");
+        assert_eq!(saved.extra["_original_model"], "o3");
+        let codex_cfg =
+            std::fs::read_to_string(dir.path().join("home/.codex/config.toml")).unwrap();
+        assert!(codex_cfg.contains("https://new.example/v1"));
+        assert!(codex_cfg.contains("gpt-new"));
+    }
+
+    #[test]
+    fn apply_model_map_template_writes_route_plan_v2_and_matches_explain_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = test_core(&dir);
+        let p = Provider::new(
+            "ant-a",
+            ToolKind::ClaudeCode,
+            Some("https://api.anthropic.com".into()),
+        );
+        core.add_provider(p, Some("test-ant-key")).unwrap();
+        core.set_tool_routes("claude", &["ant-a".into()], None, "messages")
+            .unwrap();
+
+        let entries = vec![
+            ModelMappingDto {
+                alias: "opus".into(),
+                provider_id: "ant-a".into(),
+                upstream_model: "claude-opus-5-5".into(),
+            },
+            ModelMappingDto {
+                alias: "sonnet".into(),
+                provider_id: "ant-a".into(),
+                upstream_model: "claude-sonnet-5-5".into(),
+            },
+            ModelMappingDto {
+                alias: "haiku".into(),
+                provider_id: "ant-a".into(),
+                upstream_model: "claude-haiku-5-5".into(),
+            },
+        ];
+
+        let applied = apply_model_map_template_core(
+            &core,
+            entries,
+            false,
+            Some("claude-code"),
+            Some("claude-code-standard"),
+        )
+        .unwrap();
+        assert_eq!(applied, 3);
+
+        let matrix = core.get_routing_matrix("claude", None).unwrap();
+        assert_eq!(matrix.cells.len(), 3);
+        let explained = core
+            .explain_route("claude", "claude-sonnet-5-5[1m]", None)
+            .unwrap();
+        assert_eq!(explained.entries.len(), 1);
+        assert_eq!(explained.entries[0].route_id, "ant-a");
+        assert_eq!(
+            explained.entries[0].model_override.as_deref(),
+            Some("claude-sonnet-5-5")
+        );
+    }
+
+    #[test]
+    fn proxy_flags_roundtrip_all_four_switches() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = test_core(&dir);
+
+        let initial = get_proxy_flags_core(&core).unwrap();
+        assert!(!initial.smart_enabled);
+        assert!(!initial.failover_4xx);
+        assert!(!initial.handover_auto_inject);
+        assert!(initial.routing_v2_exec);
+
+        let updated = set_proxy_flags_core(
+            &core,
+            ProxyFlagsInput {
+                smart_enabled: Some(true),
+                failover_4xx: Some(true),
+                handover_auto_inject: Some(true),
+                routing_v2_exec: Some(false),
+            },
+        )
+        .unwrap();
+        assert!(updated.smart_enabled);
+        assert!(updated.failover_4xx);
+        assert!(updated.handover_auto_inject);
+        assert!(!updated.routing_v2_exec);
+
+        let partial = set_proxy_flags_core(
+            &core,
+            ProxyFlagsInput {
+                failover_4xx: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(partial.smart_enabled);
+        assert!(!partial.failover_4xx);
+        assert!(partial.handover_auto_inject);
+        assert!(!partial.routing_v2_exec);
+    }
+
+    #[test]
+    fn config_timeouts_set_preserve_and_reset_to_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = test_core(&dir);
+
+        let set_input: ConfigInput =
+            serde_json::from_str(r#"{"ttft_timeout_secs": 120, "idle_timeout_secs": 75}"#).unwrap();
+        let after_set = set_config_core(&core, set_input).unwrap();
+        assert_eq!(after_set.ttft_timeout_secs, Some(120));
+        assert_eq!(after_set.idle_timeout_secs, Some(75));
+
+        let omit_input: ConfigInput = serde_json::from_str(r#"{"model": "gpt-test"}"#).unwrap();
+        let after_omit = set_config_core(&core, omit_input).unwrap();
+        assert_eq!(after_omit.ttft_timeout_secs, Some(120));
+        assert_eq!(after_omit.idle_timeout_secs, Some(75));
+
+        let reset_input: ConfigInput =
+            serde_json::from_str(r#"{"ttft_timeout_secs": null, "idle_timeout_secs": null}"#)
+                .unwrap();
+        let after_reset = set_config_core(&core, reset_input).unwrap();
+        assert_eq!(after_reset.ttft_timeout_secs, None);
+        assert_eq!(after_reset.idle_timeout_secs, None);
+
+        let zero_input: ConfigInput = serde_json::from_str(r#"{"ttft_timeout_secs": 0}"#).unwrap();
+        assert!(set_config_core(&core, zero_input).is_err());
     }
 }

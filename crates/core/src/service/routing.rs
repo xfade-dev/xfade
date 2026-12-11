@@ -339,6 +339,14 @@ impl Core {
         )
     }
 
+    pub fn list_model_overrides(
+        &self,
+        tool: Option<&str>,
+    ) -> Result<Vec<crate::store::db::ModelOverrideRow>> {
+        let canon = tool.map(Self::canonical_tool_str);
+        self.db.list_model_overrides(canon)
+    }
+
     pub fn undo_route_change(
         &self,
         tool: &str,

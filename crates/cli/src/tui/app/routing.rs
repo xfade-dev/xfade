@@ -270,85 +270,22 @@ impl App {
         tp: &TemplatePickerState,
         provider_choices: &[String],
     ) -> Option<xfade_core::router::plan::RoutePlan> {
-        use xfade_core::model_alias::Tier;
-        use xfade_core::router::plan::{
-            ApplyScope, OverrideOp, PlanOrigin, PlanRationale, RouteCellOp, RoutePlan,
-        };
-
         let tpl = tp.templates.get(tp.template_idx)?;
         let selected_provider = provider_choices
             .get(tp.provider_idx)
             .map(String::as_str)
             .unwrap_or("*");
-        let mut preset_tiers: Vec<Tier> = Vec::new();
-        let mut cell_ops = Vec::new();
-        let mut override_ops = Vec::new();
-        let mut rationale = Vec::new();
-        let mut seen: HashSet<(Tier, String)> = HashSet::new();
-
-        for r in &tp.preview {
-            if r.upstream_model.trim().is_empty() {
-                continue;
-            }
-            if !preset_tiers.contains(&r.tier) {
-                preset_tiers.push(r.tier);
-            }
-            if seen.insert((r.tier, r.provider_id.clone())) {
-                rationale.push(PlanRationale {
-                    target: format!("{}/{}", r.tier.as_str(), r.provider_id),
-                    reason: format!("template '{}' ({:?})", tpl.id, r.match_source),
-                    confidence: 0.9,
-                });
-                cell_ops.push(RouteCellOp::Upsert {
-                    tier: r.tier,
-                    provider_id: r.provider_id.clone(),
-                    upstream_model: r.upstream_model.clone(),
-                    priority: None,
-                    weight: None,
-                });
-            } else {
-                rationale.push(PlanRationale {
-                    target: format!("{}/{}", r.client_alias, r.provider_id),
-                    reason: format!("template '{}' same-tier alias", tpl.id),
-                    confidence: 0.9,
-                });
-                override_ops.push(OverrideOp::Upsert {
-                    client_model: r.client_alias.clone(),
-                    provider_id: r.provider_id.clone(),
-                    upstream_model: r.upstream_model.clone(),
-                    priority: None,
-                });
-            }
-        }
-
-        if cell_ops.is_empty() && override_ops.is_empty() {
-            return None;
-        }
-        if preset_tiers.is_empty() {
-            for r in &tpl.rules {
-                if !preset_tiers.contains(&r.tier) {
-                    preset_tiers.push(r.tier);
-                }
-            }
-        }
-        let scope = ApplyScope::from_flags(!tp.merge, false, selected_provider, &preset_tiers)
-            .unwrap_or(ApplyScope::PartialUpsert);
-        let origin = if tp.has_manual_edits {
-            PlanOrigin::Manual
-        } else {
-            PlanOrigin::Preset {
-                preset_id: tpl.id.clone(),
-            }
-        };
-        Some(RoutePlan {
-            plan_version: 1,
-            tool: tool.as_str().to_string(),
-            scope,
-            origin,
-            cell_ops,
-            override_ops,
-            rationale,
-        })
+        let fallback_tiers: Vec<xfade_core::model_alias::Tier> =
+            tpl.rules.iter().map(|r| r.tier).collect();
+        xfade_core::router::plan::build_plan_from_template_rules(
+            tool.as_str(),
+            &tpl.id,
+            &tp.preview,
+            &fallback_tiers,
+            !tp.merge,
+            selected_provider,
+            tp.has_manual_edits,
+        )
     }
 
     pub fn model_map_open_template(&mut self) {

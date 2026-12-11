@@ -1554,3 +1554,141 @@ fn list_successful_provider_models_orders_by_2xx_frequency() {
         ]
     );
 }
+
+#[test]
+fn migrate_v3_normalizes_legacy_tool_ids_and_keeps_fresher_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("legacy-tools.sqlite");
+
+    // Open once to create schema, then roll back migration v3 and seed legacy rows.
+    let db = Database::open(&db_path).unwrap();
+    {
+        let conn = db.conn();
+        conn.execute("DELETE FROM schema_migrations WHERE version = 3", [])
+            .unwrap();
+        // Legacy rows without conflict
+        conn.execute(
+            "INSERT INTO tier_routes (tool, tier, provider_id, upstream_model, priority, weight, source, updated_at)
+             VALUES ('open-code', 'balanced', 'p1', 'gpt-old', 1, NULL, 'preset', 100)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tier_routes (tool, tier, provider_id, upstream_model, priority, weight, source, updated_at)
+             VALUES ('oh-my-pi', 'fast', 'p1', 'haiku-1', 1, NULL, 'manual', 100)",
+            [],
+        )
+        .unwrap();
+        // Conflict 1: canonical row is newer (200 > 100) -> canonical wins
+        conn.execute(
+            "INSERT INTO tier_routes (tool, tier, provider_id, upstream_model, priority, weight, source, updated_at)
+             VALUES ('claude', 'flagship', 'p1', 'opus-canonical-new', 1, NULL, 'manual', 200)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tier_routes (tool, tier, provider_id, upstream_model, priority, weight, source, updated_at)
+             VALUES ('claude-code', 'flagship', 'p1', 'opus-legacy-old', 2, NULL, 'preset', 100)",
+            [],
+        )
+        .unwrap();
+        // Conflict 2: legacy row is newer (300 > 150) -> legacy wins
+        conn.execute(
+            "INSERT INTO tier_routes (tool, tier, provider_id, upstream_model, priority, weight, source, updated_at)
+             VALUES ('claude', 'balanced', 'p1', 'sonnet-canonical-old', 2, NULL, 'preset', 150)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tier_routes (tool, tier, provider_id, upstream_model, priority, weight, source, updated_at)
+             VALUES ('claude-code', 'balanced', 'p1', 'sonnet-legacy-new', 1, NULL, 'manual', 300)",
+            [],
+        )
+        .unwrap();
+        // Legacy model_overrides, tool_routes, route_snapshots, request_logs
+        conn.execute(
+            "INSERT INTO model_overrides (tool, client_model, provider_id, upstream_model, priority, source, updated_at)
+             VALUES ('open-claw', 'o3', 'p1', 'o3-pro', NULL, 'manual', 100)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tool_routes (tool, routes, model_override, target_protocol, updated_at)
+             VALUES ('antigravity', '[\"p1\"]', NULL, 'gemini', '2026-12-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO route_snapshots (id, kind, tool, name, plan_json, created_at)
+             VALUES ('snap-legacy', 'undo', 'claude-code', 'undo', '{}', 100)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO request_logs (ts, endpoint, model, provider_id, status, duration_ms, tool)
+             VALUES ('2026-12-01T00:00:00Z', '/v1/messages', 'opus', 'p1', 200, 50, 'claude-code')",
+            [],
+        )
+        .unwrap();
+    }
+    drop(db);
+
+    let migrated = Database::open(&db_path).unwrap();
+
+    // Legacy tool keys are gone
+    assert!(migrated
+        .list_tier_routes(Some("claude-code"))
+        .unwrap()
+        .is_empty());
+    assert!(migrated
+        .list_tier_routes(Some("open-code"))
+        .unwrap()
+        .is_empty());
+    assert!(migrated
+        .list_tier_routes(Some("oh-my-pi"))
+        .unwrap()
+        .is_empty());
+
+    // Canonical rows have expected winners
+    let claude_tiers = migrated.list_tier_routes(Some("claude")).unwrap();
+    assert_eq!(claude_tiers.len(), 2);
+    let flagship = claude_tiers
+        .iter()
+        .find(|r| r.tier == crate::model_alias::Tier::Flagship)
+        .unwrap();
+    assert_eq!(flagship.upstream_model, "opus-canonical-new");
+    let balanced = claude_tiers
+        .iter()
+        .find(|r| r.tier == crate::model_alias::Tier::Balanced)
+        .unwrap();
+    assert_eq!(balanced.upstream_model, "sonnet-legacy-new");
+
+    assert_eq!(
+        migrated.list_tier_routes(Some("opencode")).unwrap()[0].upstream_model,
+        "gpt-old"
+    );
+    assert_eq!(
+        migrated.list_tier_routes(Some("omp")).unwrap()[0].upstream_model,
+        "haiku-1"
+    );
+    assert_eq!(
+        migrated.list_model_overrides(Some("openclaw")).unwrap()[0].upstream_model,
+        "o3-pro"
+    );
+    assert!(migrated.get_tool_routes("agy").unwrap().is_some());
+    assert!(migrated.get_tool_routes("antigravity").unwrap().is_none());
+    assert_eq!(
+        migrated
+            .get_route_snapshot("snap-legacy")
+            .unwrap()
+            .unwrap()
+            .tool,
+        "claude"
+    );
+    assert_eq!(migrated.recent_request_logs(10).unwrap()[0].tool, "claude");
+
+    // Idempotent reopen
+    drop(migrated);
+    let reopened = Database::open(&db_path).unwrap();
+    assert_eq!(reopened.list_tier_routes(Some("claude")).unwrap().len(), 2);
+}

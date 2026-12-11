@@ -483,6 +483,216 @@ pub fn build_preset_plan(
     })
 }
 
+/// Convert resolved template rules (from TUI's preview or `resolve_template_*`)
+/// into a v2 [`RoutePlan`]. First rule per `(tier, provider_id)` becomes a
+/// `tier_routes` cell; additional aliases in the same `(tier, provider_id)`
+/// become `model_overrides`.
+pub fn build_plan_from_template_rules(
+    tool: &str,
+    template_id: &str,
+    rules: &[crate::model_map_templates::ResolvedTemplateRule],
+    preset_tiers_fallback: &[Tier],
+    replace: bool,
+    selected_provider: &str,
+    manual_origin: bool,
+) -> Option<RoutePlan> {
+    let canon_tool = crate::models::ToolKind::canonical_str(tool);
+    let mut preset_tiers: Vec<Tier> = Vec::new();
+    let mut cell_ops = Vec::new();
+    let mut override_ops = Vec::new();
+    let mut rationale = Vec::new();
+    let mut seen: HashSet<(Tier, String)> = HashSet::new();
+
+    for r in rules {
+        if r.upstream_model.trim().is_empty() || r.provider_id.trim().is_empty() {
+            continue;
+        }
+        if !preset_tiers.contains(&r.tier) {
+            preset_tiers.push(r.tier);
+        }
+        if seen.insert((r.tier, r.provider_id.clone())) {
+            rationale.push(PlanRationale {
+                target: format!("{}/{}", r.tier.as_str(), r.provider_id),
+                reason: format!("template '{template_id}' ({:?})", r.match_source),
+                confidence: 0.9,
+            });
+            cell_ops.push(RouteCellOp::Upsert {
+                tier: r.tier,
+                provider_id: r.provider_id.clone(),
+                upstream_model: r.upstream_model.clone(),
+                priority: None,
+                weight: None,
+            });
+        } else {
+            rationale.push(PlanRationale {
+                target: format!("{}/{}", r.client_alias, r.provider_id),
+                reason: format!("template '{template_id}' same-tier alias"),
+                confidence: 0.9,
+            });
+            override_ops.push(OverrideOp::Upsert {
+                client_model: r.client_alias.clone(),
+                provider_id: r.provider_id.clone(),
+                upstream_model: r.upstream_model.clone(),
+                priority: None,
+            });
+        }
+    }
+
+    if cell_ops.is_empty() && override_ops.is_empty() {
+        return None;
+    }
+    if preset_tiers.is_empty() {
+        for &t in preset_tiers_fallback {
+            if !preset_tiers.contains(&t) {
+                preset_tiers.push(t);
+            }
+        }
+    }
+    let scope = if replace && !preset_tiers.is_empty() {
+        ApplyScope::from_flags(true, false, selected_provider, &preset_tiers)
+            .unwrap_or(ApplyScope::PartialUpsert)
+    } else {
+        ApplyScope::PartialUpsert
+    };
+    let origin = if manual_origin || template_id.trim().is_empty() {
+        PlanOrigin::Manual
+    } else {
+        PlanOrigin::Preset {
+            preset_id: template_id.to_string(),
+        }
+    };
+    Some(RoutePlan {
+        plan_version: 1,
+        tool: canon_tool.to_string(),
+        scope,
+        origin,
+        cell_ops,
+        override_ops,
+        rationale,
+    })
+}
+
+/// Convert raw `(alias, provider_id, upstream_model)` template entries (e.g. from
+/// GUI `apply_model_map_template`) into a v2 [`RoutePlan`] aligned with
+/// [`build_plan_from_template_rules`].
+pub fn build_plan_from_template_entries(
+    tool: &str,
+    template_id: Option<&str>,
+    entries: &[(String, String, String)],
+    replace: bool,
+) -> Option<RoutePlan> {
+    let canon_tool = crate::models::ToolKind::canonical_str(tool);
+    let tpl = template_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(find_template);
+    let mut preset_tiers: Vec<Tier> = Vec::new();
+    let mut cell_ops = Vec::new();
+    let mut override_ops = Vec::new();
+    let mut rationale = Vec::new();
+    let mut seen: HashSet<(Tier, String)> = HashSet::new();
+    let mut distinct_providers: HashSet<String> = HashSet::new();
+    let label = template_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("template");
+
+    for (raw_alias, raw_pid, raw_upstream) in entries {
+        let alias = raw_alias.trim();
+        let pid = raw_pid.trim();
+        let upstream = raw_upstream.trim();
+        if alias.is_empty() || pid.is_empty() || upstream.is_empty() {
+            continue;
+        }
+        distinct_providers.insert(pid.to_string());
+
+        let inferred_tier = tpl
+            .as_ref()
+            .and_then(|t| {
+                t.rules
+                    .iter()
+                    .find(|r| r.client_alias.eq_ignore_ascii_case(alias))
+                    .map(|r| r.tier)
+            })
+            .or_else(|| normalize_model(canon_tool, alias).inferred_tier)
+            .or_else(
+                || match crate::model_alias::classify_for_migration(canon_tool, alias) {
+                    crate::model_alias::MigrationPlacement::MigrateToTier(t) => Some(t),
+                    crate::model_alias::MigrationPlacement::KeepAsOverride => None,
+                },
+            );
+
+        if let Some(tier) = inferred_tier {
+            if !preset_tiers.contains(&tier) {
+                preset_tiers.push(tier);
+            }
+            if seen.insert((tier, pid.to_string())) {
+                rationale.push(PlanRationale {
+                    target: format!("{}/{pid}", tier.as_str()),
+                    reason: format!("template '{label}'"),
+                    confidence: 0.9,
+                });
+                cell_ops.push(RouteCellOp::Upsert {
+                    tier,
+                    provider_id: pid.to_string(),
+                    upstream_model: upstream.to_string(),
+                    priority: None,
+                    weight: None,
+                });
+                continue;
+            }
+        }
+
+        rationale.push(PlanRationale {
+            target: format!("{alias}/{pid}"),
+            reason: format!("template '{label}' override"),
+            confidence: 0.9,
+        });
+        override_ops.push(OverrideOp::Upsert {
+            client_model: alias.to_string(),
+            provider_id: pid.to_string(),
+            upstream_model: upstream.to_string(),
+            priority: None,
+        });
+    }
+
+    if cell_ops.is_empty() && override_ops.is_empty() {
+        return None;
+    }
+
+    let selected_provider = if distinct_providers.len() == 1 {
+        distinct_providers
+            .iter()
+            .next()
+            .map(String::as_str)
+            .unwrap_or("*")
+    } else {
+        "*"
+    };
+    let scope = if replace && !preset_tiers.is_empty() {
+        ApplyScope::from_flags(true, false, selected_provider, &preset_tiers)
+            .unwrap_or(ApplyScope::PartialUpsert)
+    } else {
+        ApplyScope::PartialUpsert
+    };
+    let origin = match template_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => PlanOrigin::Preset {
+            preset_id: id.to_string(),
+        },
+        None => PlanOrigin::Manual,
+    };
+
+    Some(RoutePlan {
+        plan_version: 1,
+        tool: canon_tool.to_string(),
+        scope,
+        origin,
+        cell_ops,
+        override_ops,
+        rationale,
+    })
+}
+
 /// L1 deterministic local recommender using `provider_catalog`, pricing, and health.
 pub fn suggest_route_plan(
     db: &Database,
@@ -1563,5 +1773,44 @@ mod tests {
         .unwrap();
         assert!(preview.can_commit);
         assert!(!preview.issues.iter().any(|i| i.code == "TIER_DOWNGRADE"));
+    }
+
+    #[test]
+    fn template_rules_and_entries_builders_match() {
+        let tpl = find_template("claude-code-standard").unwrap();
+        let resolved = resolve_template_with_provider(&tpl, None, "ant-a", &[]);
+        let fallback_tiers: Vec<Tier> = tpl.rules.iter().map(|r| r.tier).collect();
+
+        let from_rules = build_plan_from_template_rules(
+            "claude-code",
+            &tpl.id,
+            &resolved,
+            &fallback_tiers,
+            true,
+            "ant-a",
+            false,
+        )
+        .expect("rules plan");
+
+        let entries: Vec<(String, String, String)> = resolved
+            .iter()
+            .map(|r| {
+                (
+                    r.client_alias.clone(),
+                    r.provider_id.clone(),
+                    r.upstream_model.clone(),
+                )
+            })
+            .collect();
+        let from_entries =
+            build_plan_from_template_entries("claude-code", Some(&tpl.id), &entries, true)
+                .expect("entries plan");
+
+        assert_eq!(from_rules.tool, "claude");
+        assert_eq!(from_entries.tool, "claude");
+        assert_eq!(from_rules.scope, from_entries.scope);
+        assert_eq!(from_rules.origin, from_entries.origin);
+        assert_eq!(from_rules.cell_ops, from_entries.cell_ops);
+        assert_eq!(from_rules.override_ops, from_entries.override_ops);
     }
 }
