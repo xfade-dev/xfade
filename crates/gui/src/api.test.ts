@@ -10,6 +10,10 @@ import {
   addProvider,
   useProvider,
   isToolDirect,
+  getConfig,
+  setConfig,
+  getProxyFlags,
+  setProxyFlags,
   proxyStart,
   proxyRestart,
   setRoutes,
@@ -64,8 +68,25 @@ describe("api", () => {
   });
 
   it("useProvider passes direct flag and isToolDirect calls is_tool_direct", async () => {
-    expect(await useProvider("claude-code", "ds", true)).toBe("use_provider");
-    expect(await isToolDirect("claude-code")).toBe("is_tool_direct");
+    expect(await useProvider("claude", "ds", true)).toBe("use_provider");
+    expect(await isToolDirect("claude")).toBe("is_tool_direct");
+  });
+
+  it("config and proxy flags wrappers call expected commands", async () => {
+    expect(await getConfig()).toBe("get_config");
+    expect(
+      await setConfig({ ttft_timeout_secs: 120, idle_timeout_secs: 75 })
+    ).toBe("set_config");
+    expect(invoke).toHaveBeenLastCalledWith("set_config", {
+      input: { ttft_timeout_secs: 120, idle_timeout_secs: 75 },
+    });
+    expect(await getProxyFlags()).toBe("get_proxy_flags");
+    expect(
+      await setProxyFlags({ smart_enabled: true, failover_4xx: true })
+    ).toBe("set_proxy_flags");
+    expect(invoke).toHaveBeenLastCalledWith("set_proxy_flags", {
+      input: { smart_enabled: true, failover_4xx: true },
+    });
   });
 
   it("proxyStart and proxyRestart call expected commands", async () => {
@@ -108,6 +129,20 @@ describe("api", () => {
         true
       )
     ).toBe("apply_model_map_template");
+    expect(
+      await applyModelMapTemplate(
+        [{ alias: "sonnet", provider_id: "ds", upstream_model: "deepseek-chat" }],
+        false,
+        "claude",
+        "claude-code-standard"
+      )
+    ).toBe("apply_model_map_template");
+    expect(invoke).toHaveBeenLastCalledWith("apply_model_map_template", {
+      entries: [{ alias: "sonnet", provider_id: "ds", upstream_model: "deepseek-chat" }],
+      replace: false,
+      tool: "claude",
+      templateId: "claude-code-standard",
+    });
     expect(await listModelMapProfiles()).toBe("list_model_map_profiles");
     expect(await saveModelMapProfile("daily", "desc")).toBe("save_model_map_profile");
     expect(await switchModelMapProfile("daily", true)).toBe("switch_model_map_profile");
@@ -120,20 +155,20 @@ describe("api", () => {
   });
 
   it("tier routing v2 wrappers call expected commands", async () => {
-    expect(await getRoutingMatrix("claude-code")).toBe("get_routing_matrix");
-    expect(await explainRoute("claude-code", "claude-sonnet-5-5[1m]")).toBe("explain_route");
+    expect(await getRoutingMatrix("claude")).toBe("get_routing_matrix");
+    expect(await explainRoute("claude", "claude-sonnet-5-5[1m]")).toBe("explain_route");
     expect(await getToolRoutes("claude")).toBe("get_tool_routes");
     expect(await setToolRoutes("claude", ["devops"], null, "chat")).toBe("set_tool_routes");
-    expect(await buildPresetPlan("claude-code-standard", "claude-code", "devops")).toBe(
+    expect(await buildPresetPlan("claude-code-standard", "claude", "devops")).toBe(
       "build_preset_plan"
     );
-    expect(await suggestRoutePlan("claude-code", "cost_first")).toBe("suggest_route_plan");
-    expect(await undoRouteChange("claude-code")).toBe("undo_route_change");
+    expect(await suggestRoutePlan("claude", "cost_first")).toBe("suggest_route_plan");
+    expect(await undoRouteChange("claude")).toBe("undo_route_change");
     expect(await refreshProviderCatalog()).toBe("refresh_provider_catalog");
-    expect(await listModelOverrides("claude-code")).toBe("list_model_overrides");
+    expect(await listModelOverrides("claude")).toBe("list_model_overrides");
     const dummyPlan = {
       plan_version: 1,
-      tool: "claude-code",
+      tool: "claude",
       scope: { kind: "partial_upsert" as const },
       origin: { kind: "manual" as const },
       cell_ops: [],

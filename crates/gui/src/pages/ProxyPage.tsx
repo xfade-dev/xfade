@@ -1,10 +1,48 @@
 import { useCallback, useEffect, useState } from "react";
-import type { ProxyStatus } from "../types";
-import { proxyRestart, proxyStart, proxyStatus, proxyStop } from "../api";
+import type { ProxyFlagsDto, ProxyFlagsInput, ProxyStatus } from "../types";
+import {
+  getProxyFlags,
+  proxyRestart,
+  proxyStart,
+  proxyStatus,
+  proxyStop,
+  setProxyFlags,
+} from "../api";
 import { circuitBadge } from "../observability";
 import RoutesEditor from "../components/RoutesEditor";
 import ModelMapEditor from "../components/ModelMapEditor";
 import { useToast } from "../components/Toast";
+
+const FLAG_ITEMS: {
+  key: keyof ProxyFlagsDto;
+  label: string;
+  description: string;
+}[] = [
+  {
+    key: "routing_v2_exec",
+    label: "Tier Routing v2 Execution",
+    description:
+      "Execute per-tool tier matrix & model overrides authoritatively (disable to fall back to legacy route order).",
+  },
+  {
+    key: "smart_enabled",
+    label: "Smart Fader",
+    description:
+      "Route light intents (error triage, checks, small edits) local-first and heavy intents cloud-first.",
+  },
+  {
+    key: "failover_4xx",
+    label: "4xx Failover",
+    description:
+      "Fail over to fallback providers on qualifying 4xx responses (401/403/model rejection) in addition to 429/5xx.",
+  },
+  {
+    key: "handover_auto_inject",
+    label: "Handover Auto-Inject",
+    description:
+      "Automatically inject handover context summaries into the next request after a mid-session model switch.",
+  },
+];
 
 export default function ProxyPage({ onStatusChange }: { onStatusChange?: () => void }) {
   const { showToast } = useToast();
@@ -12,6 +50,8 @@ export default function ProxyPage({ onStatusChange }: { onStatusChange?: () => v
   const [port, setPort] = useState(24860);
   const [authToken, setAuthToken] = useState("");
   const [status, setStatus] = useState<ProxyStatus | null>(null);
+  const [flags, setFlags] = useState<ProxyFlagsDto | null>(null);
+  const [savingFlag, setSavingFlag] = useState<keyof ProxyFlagsDto | null>(null);
   const [busy, setBusy] = useState(false);
 
   const fetchStatus = useCallback(() => {
@@ -20,15 +60,37 @@ export default function ProxyPage({ onStatusChange }: { onStatusChange?: () => v
       .catch((e) => showToast(String(e), "error"));
   }, [showToast]);
 
+  const fetchFlags = useCallback(() => {
+    getProxyFlags()
+      .then(setFlags)
+      .catch((e) => showToast(String(e), "error"));
+  }, [showToast]);
+
   useEffect(() => {
     fetchStatus();
-  }, [fetchStatus]);
+    fetchFlags();
+  }, [fetchStatus, fetchFlags]);
 
   useEffect(() => {
     if (!status?.running) return;
     const t = setInterval(fetchStatus, 2000);
     return () => clearInterval(t);
   }, [status?.running, fetchStatus]);
+
+  const toggleFlag = async (key: keyof ProxyFlagsDto, nextValue: boolean) => {
+    setSavingFlag(key);
+    try {
+      const payload: ProxyFlagsInput = { [key]: nextValue };
+      const updated = await setProxyFlags(payload);
+      setFlags(updated);
+      const label = FLAG_ITEMS.find((i) => i.key === key)?.label ?? key;
+      showToast(`${label}: ${nextValue ? "ON" : "OFF"} (immediate)`, "success");
+    } catch (e) {
+      showToast(String(e), "error");
+    } finally {
+      setSavingFlag(null);
+    }
+  };
 
   const start = async () => {
     setBusy(true);
@@ -74,6 +136,7 @@ export default function ProxyPage({ onStatusChange }: { onStatusChange?: () => v
 
   const running = status?.running ?? false;
   const managed = status?.managed ?? false;
+  const authError = status?.auth_error ?? false;
 
   return (
     <div className="space-y-4">
@@ -152,14 +215,25 @@ export default function ProxyPage({ onStatusChange }: { onStatusChange?: () => v
         <div className="mt-3 flex items-center gap-2 text-sm">
           <span
             className={`inline-block w-2.5 h-2.5 rounded-full ${
-              running ? "bg-emerald-500" : "bg-gray-300"
+              !running
+                ? "bg-gray-300"
+                : authError
+                  ? "bg-amber-500"
+                  : "bg-emerald-500"
             }`}
           />
-          {running
-            ? `Running ${status?.host}:${status?.port}${status?.auth_enabled ? " (auth)" : ""}${
-                managed ? "" : " (external)"
-              }`
-            : "Stopped"}
+          {!running ? (
+            "Stopped"
+          ) : authError ? (
+            <span className="text-amber-700">
+              Running {status?.host}:{status?.port} — auth token mismatch (check daemon.json / auth_token)
+              {managed ? "" : " (external)"}
+            </span>
+          ) : (
+            `Running ${status?.host}:${status?.port}${status?.auth_enabled ? " (auth)" : ""}${
+              managed ? "" : " (external)"
+            }`
+          )}
         </div>
 
         {running && status && status.circuits.length > 0 && (
@@ -201,6 +275,54 @@ export default function ProxyPage({ onStatusChange }: { onStatusChange?: () => v
               </tbody>
             </table>
           </div>
+        )}
+      </div>
+
+      <div className="border rounded p-4 bg-white">
+        <div className="mb-3">
+          <h3 className="font-semibold">Proxy Behavior</h3>
+          <p className="text-xs text-gray-400">
+            Live SQLite routing switches; changes take effect on the next request without restarting the daemon.
+          </p>
+        </div>
+        {flags ? (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+            {FLAG_ITEMS.map((item) => {
+              const checked = flags[item.key];
+              const isSaving = savingFlag === item.key;
+              return (
+                <label
+                  key={item.key}
+                  className="flex items-start gap-2.5 text-sm text-gray-700 bg-gray-50 border rounded p-3 cursor-pointer"
+                >
+                  <input
+                    type="checkbox"
+                    className="mt-0.5"
+                    checked={checked}
+                    disabled={isSaving}
+                    onChange={(e) => void toggleFlag(item.key, e.target.checked)}
+                  />
+                  <div>
+                    <div className="font-medium flex items-center gap-1.5">
+                      <span>{item.label}</span>
+                      <span
+                        className={`text-[10px] px-1.5 py-0.2 rounded font-mono ${
+                          checked
+                            ? "bg-emerald-100 text-emerald-700"
+                            : "bg-gray-200 text-gray-600"
+                        }`}
+                      >
+                        {checked ? "ON" : "OFF"}
+                      </span>
+                    </div>
+                    <div className="text-xs text-gray-500 mt-0.5">{item.description}</div>
+                  </div>
+                </label>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="text-sm text-gray-400">Loading switches…</div>
         )}
       </div>
 

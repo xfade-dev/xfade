@@ -3,17 +3,26 @@ use std::fmt;
 use std::str::FromStr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
 pub enum ToolKind {
+    #[serde(rename = "claude", alias = "claude-code")]
     ClaudeCode,
+    #[serde(rename = "codex")]
     Codex,
+    #[serde(rename = "opencode", alias = "open-code")]
     OpenCode,
+    #[serde(rename = "pi")]
     Pi,
+    #[serde(rename = "omp", alias = "oh-my-pi", alias = "ohmy")]
     OhMyPi,
+    #[serde(rename = "aider")]
     Aider,
+    #[serde(rename = "cline")]
     Cline,
+    #[serde(rename = "hermes")]
     Hermes,
+    #[serde(rename = "openclaw", alias = "open-claw")]
     OpenClaw,
+    #[serde(rename = "agy", alias = "antigravity")]
     Agy,
 }
 
@@ -62,16 +71,13 @@ impl ToolKind {
         }
     }
 
-    /// Normalize tool aliases (e.g. `claude-code` -> `claude`, `antigravity` -> `agy`)
-    /// while preserving unknown strings such as `"*"`.
+    /// Normalize tool aliases (e.g. `claude-code` -> `claude`, `open-code` -> `opencode`,
+    /// `antigravity` -> `agy`) while preserving unknown strings such as `"*"`.
     pub fn canonical_str(raw: &str) -> &str {
         let trimmed = raw.trim();
         match trimmed.parse::<Self>() {
             Ok(kind) => kind.as_str(),
-            Err(_) => match trimmed {
-                "open-claw" => "openclaw",
-                _ => trimmed,
-            },
+            Err(_) => trimmed,
         }
     }
 }
@@ -88,13 +94,13 @@ impl FromStr for ToolKind {
         match s {
             "claude" | "claude-code" => Ok(ToolKind::ClaudeCode),
             "codex" => Ok(ToolKind::Codex),
-            "opencode" => Ok(ToolKind::OpenCode),
+            "opencode" | "open-code" => Ok(ToolKind::OpenCode),
             "pi" => Ok(ToolKind::Pi),
             "omp" | "oh-my-pi" | "ohmy" => Ok(ToolKind::OhMyPi),
             "aider" => Ok(ToolKind::Aider),
             "cline" => Ok(ToolKind::Cline),
             "hermes" => Ok(ToolKind::Hermes),
-            "openclaw" => Ok(ToolKind::OpenClaw),
+            "openclaw" | "open-claw" => Ok(ToolKind::OpenClaw),
             "agy" | "antigravity" => Ok(ToolKind::Agy),
             _ => Err(format!(
                 "unknown tool: {s} (expected claude|codex|opencode|pi|omp|aider|cline|hermes|openclaw|agy)"
@@ -234,7 +240,31 @@ mod tests {
         for t in ToolKind::ALL {
             let s = t.as_str();
             assert_eq!(s.parse::<ToolKind>().unwrap(), t);
+            let json = serde_json::to_string(&t).unwrap();
+            assert_eq!(json, format!("\"{s}\""));
+            let back: ToolKind = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, t);
         }
+    }
+
+    #[test]
+    fn tool_kind_legacy_aliases_deserialize_and_canonicalize() {
+        let cases = [
+            ("claude-code", ToolKind::ClaudeCode, "claude"),
+            ("open-code", ToolKind::OpenCode, "opencode"),
+            ("oh-my-pi", ToolKind::OhMyPi, "omp"),
+            ("ohmy", ToolKind::OhMyPi, "omp"),
+            ("open-claw", ToolKind::OpenClaw, "openclaw"),
+            ("antigravity", ToolKind::Agy, "agy"),
+        ];
+        for (alias, expected, canon) in cases {
+            assert_eq!(alias.parse::<ToolKind>().unwrap(), expected);
+            assert_eq!(ToolKind::canonical_str(alias), canon);
+            let parsed: ToolKind = serde_json::from_str(&format!("\"{alias}\"")).unwrap();
+            assert_eq!(parsed, expected);
+        }
+        assert_eq!(ToolKind::canonical_str("*"), "*");
+        assert_eq!(ToolKind::canonical_str("  claude-code  "), "claude");
     }
 
     #[test]

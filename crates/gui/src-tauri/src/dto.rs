@@ -62,7 +62,26 @@ pub struct ProxyStatus {
     pub port: Option<u16>,
     pub host: Option<String>,
     pub auth_enabled: bool,
+    pub auth_error: bool,
     pub circuits: Vec<CircuitDto>,
+}
+
+/// Live proxy routing/failover flags stored in SQLite `proxy_state`.
+/// Changes take effect on the next request without restarting the daemon.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProxyFlagsDto {
+    pub smart_enabled: bool,
+    pub failover_4xx: bool,
+    pub handover_auto_inject: bool,
+    pub routing_v2_exec: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ProxyFlagsInput {
+    pub smart_enabled: Option<bool>,
+    pub failover_4xx: Option<bool>,
+    pub handover_auto_inject: Option<bool>,
+    pub routing_v2_exec: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -121,6 +140,16 @@ pub struct ModelMapProfileDto {
     pub updated_at: String,
 }
 
+/// Deserialize a JSON field where omission means `None` (leave unchanged),
+/// explicit `null` means `Some(None)` (reset to default), and a value means `Some(Some(v))`.
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
 /// Global config, as exposed to the frontend (`api_key` is masked).
 #[derive(Serialize)]
 pub struct ConfigDto {
@@ -132,12 +161,15 @@ pub struct ConfigDto {
     pub api_key: Option<String>,
     pub keychain_allow_all: bool,
     pub require_client_token: bool,
+    pub ttft_timeout_secs: Option<u64>,
+    pub idle_timeout_secs: Option<u64>,
 }
 
 /// Frontend → backend config update. `None` leaves a field unchanged; an empty
 /// string (`""`) clears the corresponding `base_url`/`model`/`api` field.
 /// `api_key`: `None` = unchanged, `Some("")` = unchanged, `Some(value)` = set.
-#[derive(Deserialize)]
+/// `ttft_timeout_secs` / `idle_timeout_secs`: omitted = unchanged, `null` = reset to default, number = set.
+#[derive(Deserialize, Default)]
 pub struct ConfigInput {
     pub secrets: Option<String>,
     pub base_url: Option<String>,
@@ -146,6 +178,10 @@ pub struct ConfigInput {
     pub api_key: Option<String>,
     pub keychain_allow_all: Option<bool>,
     pub require_client_token: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub ttft_timeout_secs: Option<Option<u64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub idle_timeout_secs: Option<Option<u64>>,
 }
 
 // Pass through core types that already derive Serialize: Provider / ToolKind / StatsRow / RequestLog / StatsGroupBy

@@ -5,6 +5,7 @@ mod state;
 mod tray;
 
 use state::AppState;
+use tauri::Manager;
 use tauri_plugin_autostart::MacosLauncher;
 use xfade_core::Core;
 
@@ -12,10 +13,23 @@ fn build_core() -> Result<Core, String> {
     Core::from_env().map_err(|e| e.to_string())
 }
 
+pub(crate) fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let core = build_core().expect("failed to init core");
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        show_main_window(app);
+    }));
+    let app = builder
         .manage(AppState::new(core))
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
@@ -36,6 +50,8 @@ pub fn run() {
             commands::restore_backup,
             commands::get_config,
             commands::set_config,
+            commands::get_proxy_flags,
+            commands::set_proxy_flags,
             commands::proxy_start,
             commands::proxy_stop,
             commands::proxy_restart,
@@ -107,6 +123,21 @@ pub fn run() {
             // it is NOT force-enabled here.
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    app.run(|app_handle, event| {
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Reopen {
+            has_visible_windows,
+            ..
+        } = event
+        {
+            if !has_visible_windows {
+                show_main_window(app_handle);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (app_handle, event);
+    });
 }

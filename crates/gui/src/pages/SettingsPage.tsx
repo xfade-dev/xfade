@@ -14,6 +14,8 @@ const EMPTY: ConfigDto = {
   api_key: null,
   keychain_allow_all: true,
   require_client_token: false,
+  ttft_timeout_secs: null,
+  idle_timeout_secs: null,
 };
 
 const API_CHOICES = ["openai-completions", "anthropic-messages"];
@@ -50,6 +52,8 @@ export default function SettingsPage({
   const { showToast } = useToast();
   const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [cfg, setCfg] = useState<ConfigDto>(EMPTY);
+  const [ttftInput, setTtftInput] = useState("");
+  const [idleInput, setIdleInput] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -58,19 +62,45 @@ export default function SettingsPage({
     setTab(initialTab);
   }, [initialTab]);
 
+  const applyLoadedConfig = useCallback((loaded: ConfigDto) => {
+    setCfg(loaded);
+    setTtftInput(loaded.ttft_timeout_secs != null ? String(loaded.ttft_timeout_secs) : "");
+    setIdleInput(loaded.idle_timeout_secs != null ? String(loaded.idle_timeout_secs) : "");
+  }, []);
+
   const refresh = useCallback(() => {
     setLoading(true);
     getConfig()
-      .then(setCfg)
+      .then(applyLoadedConfig)
       .catch((e) => showToast(String(e), "error"))
       .finally(() => setLoading(false));
-  }, [showToast]);
+  }, [applyLoadedConfig, showToast]);
 
   useEffect(() => {
     refresh();
   }, [refresh]);
 
+  const parseTimeoutField = (raw: string, label: string): number | null | "invalid" => {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (!/^\d+$/.test(trimmed)) {
+      showToast(`${label} must be a positive integer (seconds)`, "error");
+      return "invalid";
+    }
+    const n = Number(trimmed);
+    if (!Number.isSafeInteger(n) || n < 1) {
+      showToast(`${label} must be >= 1 second`, "error");
+      return "invalid";
+    }
+    return n;
+  };
+
   const onSave = async () => {
+    const ttft = parseTimeoutField(ttftInput, "TTFT timeout");
+    if (ttft === "invalid") return;
+    const idle = parseTimeoutField(idleInput, "Stream idle timeout");
+    if (idle === "invalid") return;
+
     setSaving(true);
     try {
       const updated = await setConfig({
@@ -81,8 +111,10 @@ export default function SettingsPage({
         api_key: apiKey.trim() || null,
         keychain_allow_all: cfg.keychain_allow_all,
         require_client_token: cfg.require_client_token,
+        ttft_timeout_secs: ttft,
+        idle_timeout_secs: idle,
       });
-      setCfg(updated);
+      applyLoadedConfig(updated);
       setApiKey("");
       showToast("Saved", "success");
     } catch (e) {
@@ -191,6 +223,37 @@ export default function SettingsPage({
               </div>
             </div>
           </label>
+
+          <div className="grid grid-cols-2 gap-3">
+            <label className="block">
+              <span className="text-sm text-gray-600">TTFT timeout (seconds)</span>
+              <input
+                type="number"
+                min={1}
+                value={ttftInput}
+                placeholder="90 (default)"
+                onChange={(e) => setTtftInput(e.target.value)}
+                className="mt-1 block w-full rounded border border-gray-300 px-3 py-2 text-sm font-mono focus:border-gray-500 focus:outline-none"
+              />
+              <span className="text-[11px] text-gray-400">
+                Time to first token; blank = 90s default (restart proxy to apply).
+              </span>
+            </label>
+            <label className="block">
+              <span className="text-sm text-gray-600">Stream idle timeout (seconds)</span>
+              <input
+                type="number"
+                min={1}
+                value={idleInput}
+                placeholder="60 (default)"
+                onChange={(e) => setIdleInput(e.target.value)}
+                className="mt-1 block w-full rounded border border-gray-300 px-3 py-2 text-sm font-mono focus:border-gray-500 focus:outline-none"
+              />
+              <span className="text-[11px] text-gray-400">
+                Max gap between stream chunks; blank = 60s default (restart proxy to apply).
+              </span>
+            </label>
+          </div>
 
           <Field
             label="Base URL"

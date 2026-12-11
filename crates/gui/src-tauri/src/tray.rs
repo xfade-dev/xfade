@@ -5,7 +5,7 @@ use std::str::FromStr;
 use tauri::menu::{
     CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu,
 };
-use tauri::tray::TrayIconBuilder;
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, Wry};
 use tauri_plugin_autostart::ManagerExt;
 use xfade_core::models::ToolKind;
@@ -16,6 +16,17 @@ const POLL_INTERVAL_SECS: u64 = 5;
 pub fn build(app: &AppHandle) -> tauri::Result<()> {
     let mut builder = TrayIconBuilder::with_id("main")
         .tooltip("Xfade")
+        .show_menu_on_left_click(false)
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                toggle_main_window(tray.app_handle());
+            }
+        })
         .on_menu_event(on_menu_event);
     if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
@@ -31,6 +42,26 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
         }
     });
     Ok(())
+}
+
+/// Trigger an immediate asynchronous tray menu refresh after state-changing actions.
+pub fn trigger_refresh(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        refresh_menu(&app).await;
+    });
+}
+
+fn toggle_main_window(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let visible = w.is_visible().unwrap_or(false);
+        let minimized = w.is_minimized().unwrap_or(false);
+        if visible && !minimized {
+            let _ = w.hide();
+        } else {
+            crate::show_main_window(app);
+        }
+    }
 }
 
 type ToolProviderMenuData = (ToolKind, Vec<xfade_core::models::Provider>, Option<String>);
@@ -65,24 +96,32 @@ async fn refresh_menu(app: &AppHandle) {
     }
 }
 
+fn format_status_label(status: &ProxyStatus) -> String {
+    if status.running {
+        let ext = if !status.managed { " (external)" } else { "" };
+        let auth = if status.auth_error {
+            " (auth mismatch)"
+        } else if status.auth_enabled {
+            " (auth)"
+        } else {
+            ""
+        };
+        match (&status.host, status.port) {
+            (Some(h), Some(p)) => format!("Running {h}:{p}{auth}{ext}"),
+            _ => format!("Running{auth}{ext}"),
+        }
+    } else {
+        "Stopped".to_string()
+    }
+}
+
 fn build_menu(
     app: &AppHandle,
     status: &ProxyStatus,
     autostart: bool,
     tool_data: &[ToolProviderMenuData],
 ) -> tauri::Result<Menu<Wry>> {
-    let status_text = if status.running {
-        let ext = if !status.managed { " (external)" } else { "" };
-        match (&status.host, status.port) {
-            (Some(h), Some(p)) => format!(
-                "Running {h}:{p}{}{ext}",
-                if status.auth_enabled { " (auth)" } else { "" }
-            ),
-            _ => format!("Running{ext}"),
-        }
-    } else {
-        "Stopped".to_string()
-    };
+    let status_text = format_status_label(status);
     let status_item = MenuItem::with_id(app, "status", status_text, false, None::<&str>)?;
     let start = MenuItem::with_id(app, "start", "Start proxy", !status.running, None::<&str>)?;
     let stop = MenuItem::with_id(
@@ -167,10 +206,7 @@ fn on_menu_event(app: &AppHandle, e: MenuEvent) {
     let id = e.id().as_ref().to_string();
     match id.as_str() {
         "show" => {
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.show();
-                let _ = w.set_focus();
-            }
+            crate::show_main_window(app);
         }
         "start" => {
             let app = app.clone();
@@ -185,23 +221,31 @@ fn on_menu_event(app: &AppHandle, e: MenuEvent) {
                     None,
                 ));
                 let _ = daemon_ctl::start(&app, h, p, t).await;
+                refresh_menu(&app).await;
             });
         }
         "stop" => {
+            let app = app.clone();
             tauri::async_runtime::spawn(async move {
                 let _ = daemon_ctl::stop().await;
+                refresh_menu(&app).await;
             });
         }
         "autostart" => {
             let app = app.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                let autolaunch = app.autolaunch();
-                let enabled = autolaunch.is_enabled().unwrap_or(false);
-                let _ = if enabled {
-                    autolaunch.disable()
-                } else {
-                    autolaunch.enable()
-                };
+            tauri::async_runtime::spawn(async move {
+                let app_for_toggle = app.clone();
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    let autolaunch = app_for_toggle.autolaunch();
+                    let enabled = autolaunch.is_enabled().unwrap_or(false);
+                    let _ = if enabled {
+                        autolaunch.disable()
+                    } else {
+                        autolaunch.enable()
+                    };
+                })
+                .await;
+                refresh_menu(&app).await;
             });
         }
         "quit" => {
@@ -216,12 +260,39 @@ fn on_menu_event(app: &AppHandle, e: MenuEvent) {
                 };
                 let id = parts[2].to_string();
                 let app = app.clone();
-                tauri::async_runtime::spawn_blocking(move || {
-                    let state = app.state::<AppState>();
-                    let _ = state.core.use_provider(tool, &id, false);
+                tauri::async_runtime::spawn(async move {
+                    let app_for_use = app.clone();
+                    let _ = tauri::async_runtime::spawn_blocking(move || {
+                        let state = app_for_use.state::<AppState>();
+                        let _ = state.core.use_provider(tool, &id, false);
+                    })
+                    .await;
+                    refresh_menu(&app).await;
                 });
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_status_label_surfaces_auth_mismatch() {
+        let s = ProxyStatus {
+            running: true,
+            managed: true,
+            port: Some(24860),
+            host: Some("127.0.0.1".into()),
+            auth_enabled: true,
+            auth_error: true,
+            circuits: vec![],
+        };
+        assert_eq!(
+            format_status_label(&s),
+            "Running 127.0.0.1:24860 (auth mismatch)"
+        );
     }
 }

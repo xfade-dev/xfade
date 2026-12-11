@@ -1,13 +1,13 @@
 export type ToolKind =
-  | "claude-code"
+  | "claude"
   | "codex"
-  | "open-code"
+  | "opencode"
   | "pi"
-  | "oh-my-pi"
+  | "omp"
   | "aider"
   | "cline"
   | "hermes"
-  | "open-claw"
+  | "openclaw"
   | "agy";
 
 export type ProviderProtocol = "chat" | "messages" | "responses" | "gemini";
@@ -43,7 +43,22 @@ export interface ProxyStatus {
   port: number | null;
   host: string | null;
   auth_enabled: boolean;
+  auth_error?: boolean;
   circuits: CircuitDto[];
+}
+
+export interface ProxyFlagsDto {
+  smart_enabled: boolean;
+  failover_4xx: boolean;
+  handover_auto_inject: boolean;
+  routing_v2_exec: boolean;
+}
+
+export interface ProxyFlagsInput {
+  smart_enabled?: boolean | null;
+  failover_4xx?: boolean | null;
+  handover_auto_inject?: boolean | null;
+  routing_v2_exec?: boolean | null;
 }
 
 export interface RoutesDto {
@@ -389,6 +404,8 @@ export interface ConfigDto {
   api_key: string | null;
   keychain_allow_all: boolean;
   require_client_token: boolean;
+  ttft_timeout_secs?: number | null;
+  idle_timeout_secs?: number | null;
 }
 
 export interface ConfigInput {
@@ -399,4 +416,6 @@ export interface ConfigInput {
   api_key?: string | null;
   keychain_allow_all?: boolean | null;
   require_client_token?: boolean | null;
+  ttft_timeout_secs?: number | null;
+  idle_timeout_secs?: number | null;
 }

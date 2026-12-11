@@ -18,15 +18,15 @@ import { useConfirm } from "../components/ConfirmDialog";
 import { useToast } from "../components/Toast";
 
 const TOOLS: { key: ToolKind; label: string }[] = [
-  { key: "claude-code", label: "Claude Code" },
+  { key: "claude", label: "Claude Code" },
   { key: "codex", label: "Codex" },
-  { key: "open-code", label: "OpenCode" },
+  { key: "opencode", label: "OpenCode" },
   { key: "pi", label: "Pi" },
-  { key: "oh-my-pi", label: "Oh My Pi" },
+  { key: "omp", label: "Oh My Pi" },
   { key: "aider", label: "Aider" },
   { key: "cline", label: "Cline" },
   { key: "hermes", label: "Hermes Agent" },
-  { key: "open-claw", label: "OpenClaw" },
+  { key: "openclaw", label: "OpenClaw" },
   { key: "agy", label: "Antigravity" },
 ];
 

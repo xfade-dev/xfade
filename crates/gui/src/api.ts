@@ -15,6 +15,8 @@ import type {
   PresetDto,
   Provider,
   ProviderProtocol,
+  ProxyFlagsDto,
+  ProxyFlagsInput,
   ProxyStatus,
   RequestLog,
   ResolvedRoute,
@@ -68,6 +70,11 @@ export const getConfig = () => invoke<ConfigDto>("get_config");
 
 export const setConfig = (input: ConfigInput) =>
   invoke<ConfigDto>("set_config", { input });
+
+export const getProxyFlags = () => invoke<ProxyFlagsDto>("get_proxy_flags");
+
+export const setProxyFlags = (input: ProxyFlagsInput) =>
+  invoke<ProxyFlagsDto>("set_proxy_flags", { input });
 
 export const proxyStart = (host: string, port: number, authToken: string | null) =>
   invoke<ProxyStatus>("proxy_start", { host, port, authToken });
@@ -179,8 +186,18 @@ export const previewModelMapTemplate = (
     probe,
   });
 
-export const applyModelMapTemplate = (entries: ModelMappingDto[], replace: boolean) =>
-  invoke<number>("apply_model_map_template", { entries, replace });
+export const applyModelMapTemplate = (
+  entries: ModelMappingDto[],
+  replace: boolean,
+  tool?: string,
+  templateId?: string
+) =>
+  invoke<number>(
+    "apply_model_map_template",
+    tool !== undefined || templateId !== undefined
+      ? { entries, replace, tool: tool ?? null, templateId: templateId ?? null }
+      : { entries, replace }
+  );
 
 export const listModelMapProfiles = () =>
   invoke<ModelMapProfileDto[]>("list_model_map_profiles");
