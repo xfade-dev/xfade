@@ -1,30 +1,62 @@
 import { useCallback, useEffect, useState } from "react";
 import { securityDoctor, securityDoctorFix } from "../api";
 import type { CheckStatus, SecurityDoctorReport, TrustState } from "../types";
-import Toast from "./Toast";
+import { useConfirm } from "./ConfirmDialog";
+import { useToast } from "./Toast";
+import {
+  AlertTriangleIcon,
+  CheckIcon,
+  RefreshIcon,
+  ShieldIcon,
+  XIcon,
+} from "./Icons";
+import { Badge, StatusDot } from "./ui";
 
-const TRUST_BADGE: Record<TrustState, string> = {
-  Guarded: "bg-emerald-50 text-emerald-700 border-emerald-200",
-  Direct: "bg-amber-50 text-amber-700 border-amber-200",
-  Exposed: "bg-red-50 text-red-700 border-red-200",
+const TRUST_TONE: Record<TrustState, "green" | "amber" | "red"> = {
+  Guarded: "green",
+  Direct: "amber",
+  Exposed: "red",
 };
 
-const CHECK_ICON: Record<CheckStatus, { icon: string; cls: string }> = {
-  Pass: { icon: "✓", cls: "text-emerald-600" },
-  Warn: { icon: "⚠", cls: "text-amber-600" },
-  Fail: { icon: "✕", cls: "text-red-600" },
+const TRUST_DESC: Record<TrustState, string> = {
+  Guarded: "Tool credentials stay isolated behind the local proxy and restrictive permissions.",
+  Direct: "One or more tools connect directly to upstream providers without local proxy mediation.",
+  Exposed: "Exposed secrets or insecure file permissions were detected. Apply fixes immediately.",
 };
+
+function CheckBadge({ status }: { status: CheckStatus }) {
+  if (status === "Pass") {
+    return (
+      <span className="w-5 h-5 rounded-full bg-[var(--success-soft)] text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0 mt-0.5">
+        <CheckIcon size={12} />
+      </span>
+    );
+  }
+  if (status === "Warn") {
+    return (
+      <span className="w-5 h-5 rounded-full bg-[var(--warning-soft)] text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0 mt-0.5">
+        <AlertTriangleIcon size={12} />
+      </span>
+    );
+  }
+  return (
+    <span className="w-5 h-5 rounded-full bg-[var(--danger-soft)] text-red-600 dark:text-red-400 flex items-center justify-center shrink-0 mt-0.5">
+      <XIcon size={12} />
+    </span>
+  );
+}
 
 export default function SecurityDoctorPanel({
   onTrustChange,
 }: {
   onTrustChange?: (trust?: TrustState) => void;
 }) {
+  const { showToast } = useToast();
+  const confirm = useConfirm();
   const [report, setReport] = useState<SecurityDoctorReport | null>(null);
   const [loading, setLoading] = useState(true);
   const [fixing, setFixing] = useState(false);
   const [actions, setActions] = useState<string[]>([]);
-  const [toast, setToast] = useState<{ message: string; kind: "error" | "success" } | null>(null);
 
   const runCheck = useCallback(() => {
     setLoading(true);
@@ -33,33 +65,33 @@ export default function SecurityDoctorPanel({
         setReport(r);
         onTrustChange?.(r.overall_trust);
       })
-      .catch((e) => setToast({ message: String(e), kind: "error" }))
+      .catch((e) => showToast(String(e), "error"))
       .finally(() => setLoading(false));
-  }, [onTrustChange]);
+  }, [onTrustChange, showToast]);
 
   useEffect(() => {
     runCheck();
   }, [runCheck]);
 
   const runFix = async () => {
-    if (
-      !window.confirm(
-        "Apply automatic security fixes?\n\nThis tightens file permissions, migrates exposed tool configs to the local gateway, and refreshes macOS Keychain ACLs (which may prompt for authorization on legacy items)."
-      )
-    ) {
-      return;
-    }
+    const ok = await confirm({
+      title: "Apply automatic security fixes?",
+      message:
+        "This tightens file permissions, migrates exposed tool configs to the local gateway, and refreshes macOS Keychain ACLs (which may prompt for authorization on legacy items).",
+      confirmLabel: "Fix issues",
+    });
+    if (!ok) return;
     setFixing(true);
     try {
       const log = await securityDoctorFix();
       setActions(log);
-      setToast({
-        message: log.length > 0 ? `Applied ${log.length} fix(es)` : "No changes needed",
-        kind: "success",
-      });
+      showToast(
+        log.length > 0 ? `Applied ${log.length} fix(es)` : "No changes needed",
+        "success"
+      );
       runCheck();
     } catch (e) {
-      setToast({ message: String(e), kind: "error" });
+      showToast(String(e), "error");
     } finally {
       setFixing(false);
     }
@@ -69,108 +101,116 @@ export default function SecurityDoctorPanel({
 
   return (
     <div className="space-y-4">
-      <div className="border rounded p-4 bg-white">
-        <div className="flex items-center justify-between mb-3">
-          <div className="flex items-center gap-3">
-            <h3 className="font-semibold">Security Doctor</h3>
-            {report && (
-              <span
-                className={`text-xs px-2 py-0.5 rounded border font-medium ${
-                  TRUST_BADGE[report.overall_trust]
-                }`}
-              >
-                {report.overall_trust.toUpperCase()}
-              </span>
-            )}
+      {/* Trust posture summary banner */}
+      <div className="console-panel p-5">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <div className="w-9 h-9 rounded-lg bg-[var(--bg-subtle)] border border-[var(--border)] flex items-center justify-center shrink-0 text-[var(--accent-ink)]">
+              <ShieldIcon size={18} />
+            </div>
+            <div>
+              <div className="flex items-center gap-2.5">
+                <h2 className="text-[15px] font-semibold text-[var(--ink-primary)]">
+                  Security Doctor
+                </h2>
+                {report && (
+                  <Badge tone={TRUST_TONE[report.overall_trust]}>
+                    <StatusDot tone={TRUST_TONE[report.overall_trust]} />
+                    <span>{report.overall_trust.toUpperCase()}</span>
+                  </Badge>
+                )}
+              </div>
+              <p className="text-xs text-[var(--ink-muted)] mt-1 max-w-lg">
+                {report
+                  ? TRUST_DESC[report.overall_trust]
+                  : "Running security audit across local configs, secrets, and proxy policies…"}
+              </p>
+            </div>
           </div>
-          <div className="flex gap-2">
+
+          <div className="flex items-center gap-2">
             <button
-              className="px-3 py-1.5 text-sm rounded border bg-white disabled:opacity-40"
+              type="button"
+              className="btn-secondary"
               disabled={loading || fixing}
               onClick={runCheck}
             >
-              {loading ? "Checking…" : "Re-check"}
+              <RefreshIcon size={13} className={loading ? "animate-spin" : ""} />
+              <span>{loading ? "Checking…" : "Re-check"}</span>
             </button>
             <button
-              className="px-3 py-1.5 text-sm rounded bg-gray-900 text-white disabled:opacity-40"
+              type="button"
+              className="btn-primary"
               disabled={!hasFixable || fixing || loading}
               onClick={runFix}
             >
-              {fixing ? "Fixing…" : "Fix Issues"}
+              {fixing ? "Fixing…" : "Fix issues"}
             </button>
           </div>
         </div>
 
-        {loading && !report ? (
-          <div className="text-sm text-gray-400">Running security audit…</div>
-        ) : report ? (
-          <div className="space-y-4">
-            {report.tool_trust.length > 0 && (
-              <div>
-                <div className="text-xs text-gray-500 mb-1.5">Tool Trust</div>
-                <div className="flex flex-wrap gap-2">
-                  {report.tool_trust.map((t) => (
-                    <span
-                      key={t.tool}
-                      title={t.summary}
-                      className={`text-xs px-2 py-1 rounded border font-mono ${
-                        TRUST_BADGE[t.trust]
-                      }`}
-                    >
-                      {t.tool}: {t.trust.toUpperCase()}
-                    </span>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            <div>
-              <div className="text-xs text-gray-500 mb-1.5">Audit Checks</div>
-              <ul className="divide-y border rounded">
-                {report.checks.map((c, idx) => {
-                  const style = CHECK_ICON[c.status];
-                  return (
-                    <li key={`${c.name}-${idx}`} className="p-2.5 text-sm flex gap-2.5">
-                      <span className={`font-bold ${style.cls}`}>{style.icon}</span>
-                      <div className="flex-1 min-w-0">
-                        <div className="flex items-center gap-2">
-                          <span className="font-medium">{c.name}</span>
-                          {c.fixable && (
-                            <span className="text-[10px] px-1.5 py-0.2 rounded bg-gray-100 text-gray-600">
-                              fixable
-                            </span>
-                          )}
-                        </div>
-                        <div className="text-xs text-gray-600 mt-0.5 break-words">
-                          {c.details}
-                        </div>
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
+        {report && report.tool_trust.length > 0 && (
+          <div className="mt-4 pt-4 border-t border-[var(--border)]">
+            <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--ink-muted)] mb-2">
+              Tool trust posture
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {report.tool_trust.map((t) => (
+                <Badge key={t.tool} tone={TRUST_TONE[t.trust]} mono>
+                  <StatusDot tone={TRUST_TONE[t.trust]} />
+                  <span title={t.summary}>
+                    {t.tool}: {t.trust.toUpperCase()}
+                  </span>
+                </Badge>
+              ))}
             </div>
           </div>
-        ) : null}
+        )}
       </div>
 
-      {actions.length > 0 && (
-        <div className="border rounded p-4 bg-white">
-          <div className="text-xs text-gray-500 mb-1.5">Remediation Log</div>
-          <ul className="text-xs font-mono space-y-1 text-gray-700">
-            {actions.map((a, i) => (
-              <li key={i}>• {a}</li>
+      {/* Audit checks */}
+      {report && (
+        <div className="console-panel overflow-hidden">
+          <div className="px-4 py-3 border-b border-[var(--border)] flex items-center justify-between">
+            <h3 className="text-[13px] font-semibold text-[var(--ink-primary)]">
+              Audit checks
+            </h3>
+            <Badge mono tone="neutral">
+              {report.checks.length} checks
+            </Badge>
+          </div>
+          <ul className="divide-y divide-[var(--border)]">
+            {report.checks.map((c, idx) => (
+              <li key={`${c.name}-${idx}`} className="px-4 py-3 flex items-start gap-3">
+                <CheckBadge status={c.status} />
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[13px] font-medium text-[var(--ink-primary)]">
+                      {c.name}
+                    </span>
+                    {c.fixable && <Badge tone="accent">Fixable</Badge>}
+                  </div>
+                  <div className="text-xs text-[var(--ink-muted)] mt-0.5 break-words">
+                    {c.details}
+                  </div>
+                </div>
+              </li>
             ))}
           </ul>
         </div>
       )}
 
-      {toast && (
-        <Toast
-          message={toast.message}
-          kind={toast.kind}
-          onClose={() => setToast(null)}
-        />
+      {actions.length > 0 && (
+        <div className="console-panel p-4">
+          <div className="text-xs font-medium text-[var(--ink-secondary)] mb-2">
+            Remediation log
+          </div>
+          <ul className="text-xs font-mono space-y-1 text-[var(--ink-secondary)]">
+            {actions.map((a, i) => (
+              <li key={i}>• {a}</li>
+            ))}
+          </ul>
+        </div>
       )}
     </div>
   );

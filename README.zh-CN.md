@@ -61,6 +61,8 @@ xfade self-update
 cargo build --release -p xfade   # 产物 target/release/xfade
 ```
 
+**Xfade Desktop** 为桌面端，应用显示名为 **Xfade**，Rust 包名为 `xfade-desktop`。**Xfade CLI** 使用 `xfade` 命令，**Xfade TUI** 通过 `xfade tui` 启动；桌面端内置 `xfade` 作为代理 sidecar。
+
 ### 发布产物与签名校验
 
 每个 Release 均包含 Sigstore 无长期私钥签名与 GitHub 构建来源证明（Build Provenance）。可在运行前独立校验：

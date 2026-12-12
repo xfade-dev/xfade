@@ -52,7 +52,7 @@ if command -v nc >/dev/null 2>&1 && nc -z 127.0.0.1 24860 >/dev/null 2>&1; then
   PREEXISTING_24860=1
 fi
 
-cargo test --workspace --exclude xfade-gui
+cargo test --workspace --exclude xfade-desktop
 
 if [ "$PREEXISTING_24860" -eq 0 ]; then
   if command -v nc >/dev/null 2>&1 && nc -z 127.0.0.1 24860 >/dev/null 2>&1; then

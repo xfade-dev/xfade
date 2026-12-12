@@ -29,11 +29,12 @@ pub const API_CHOICES: [(&str, &str); 2] = [
 ];
 /// Pre-selected API type; matches what Pi/OMP/OpenClaw fall back to when unset.
 const DEFAULT_API: &str = "openai-completions";
-pub const PROTOCOL_CHOICES: [(&str, &str); 4] = [
+pub const PROTOCOL_CHOICES: [(&str, &str); 5] = [
     ("", "auto"),
     ("chat", "chat"),
     ("messages", "messages"),
     ("responses", "responses"),
+    ("gemini", "gemini"),
 ];
 
 /// Next/previous stored value in `choices`, wrapping. A current value outside
@@ -141,6 +142,21 @@ pub enum ConfigField {
     ApiKey,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProbeRoundStats {
+    pub ok: u32,
+    pub fail: u32,
+    pub worst_ms: u128,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelProbeRoundStats {
+    pub ok: u32,
+    pub fail: u32,
+    pub total: usize,
+    pub keyring_err: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct ConfigState {
     pub field: ConfigField,
@@ -156,6 +172,7 @@ pub struct ConfigState {
     pub require_client_token: bool,
     pub api_key: String,
     pub api_key_is_set: bool,
+    pub api_key_checking: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,6 +277,32 @@ pub struct RoutesState {
     pub model_override: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveScreen {
+    Main,
+    Edit,
+    Add,
+    Config,
+    ModelMap,
+    TemplatePicker,
+    ProfilePicker,
+    Explain,
+    Suggest,
+    UnmatchedFix,
+    Routes,
+    Backups,
+    ConfirmDelete,
+    ConfirmDirect,
+    Help,
+}
+
+#[derive(Debug, Clone)]
+pub struct BackupPickerState {
+    pub items: Vec<std::path::PathBuf>,
+    pub selected: usize,
+    pub confirm_restore: bool,
+}
+
 pub struct App {
     pub tool: ToolKind,
     pub providers: Vec<Provider>,
@@ -271,8 +314,14 @@ pub struct App {
     pub model_map: Option<ModelMapState>,
     pub routes_edit: Option<RoutesState>,
     pub delete_confirm: Option<String>,
+    pub direct_confirm: Option<String>,
+    pub backups_picker: Option<BackupPickerState>,
     /// Whether the `?` keyboard shortcuts overlay is open.
     pub show_help: bool,
+    /// Vertical scroll offset for the help overlay.
+    pub help_scroll: u16,
+    /// Character index cursor inside the currently focused text field.
+    pub text_cursor: usize,
     /// provider id -> outcome of the latest `t` probe.
     pub probes: HashMap<String, ProbeResult>,
     /// Animated knob position; eased toward [`fader_target`] on every tick.
@@ -284,10 +333,22 @@ pub struct App {
     pub model_probes: HashMap<String, ModelProbeResult>,
     /// provider ids with in-flight `/v1/models` probes.
     pub model_probing: HashSet<String>,
+    /// Accumulators for the active latency probe round.
+    pub probe_round: ProbeRoundStats,
+    /// Accumulators for the active `/v1/models` probe round.
+    pub model_probe_round: ModelProbeRoundStats,
+    /// Background template sync in flight.
+    pub template_syncing: bool,
+    /// Background provider catalog refresh in flight.
+    pub catalog_refreshing: bool,
     /// Frame counter driving the braille spinner.
     pub spinner_tick: usize,
     /// Trust status of the environment
     pub trust: xfade_core::security::TrustState,
+    /// Active secrets backend used to label credentials accurately.
+    pub secrets_backend: SecretsBackend,
+    /// Tripped provider circuit snapshot from the daemon (`None` = not loaded).
+    pub runtime_snapshot: Option<xfade_core::service::RuntimeSnapshot>,
     /// Timestamp of last trust state refresh (throttles expensive security scans)
     pub last_trust_refresh: Instant,
     /// Switch-flash highlight deadline; cleared by [`tick`] once expired.
@@ -314,16 +375,28 @@ impl App {
             model_map: None,
             routes_edit: None,
             delete_confirm: None,
+            direct_confirm: None,
+            backups_picker: None,
             show_help: false,
+            help_scroll: 0,
+            text_cursor: 0,
             probes: HashMap::new(),
             fader_pos: 0.5,
             probing: HashSet::new(),
             model_probes: HashMap::new(),
             model_probing: HashSet::new(),
+            probe_round: ProbeRoundStats::default(),
+            model_probe_round: ModelProbeRoundStats::default(),
+            template_syncing: false,
+            catalog_refreshing: false,
             spinner_tick: 0,
             trust: core
                 .trust_state()
                 .unwrap_or(xfade_core::security::TrustState::Guarded),
+            secrets_backend: core
+                .active_secrets_backend()
+                .unwrap_or_else(|| core.config().secrets),
+            runtime_snapshot: None,
             last_trust_refresh: Instant::now(),
             flash_until: None,
             intro_until: None,
@@ -342,6 +415,9 @@ impl App {
     pub fn reload(&mut self, core: &Core) {
         let previous = self.selected_provider().map(|p| p.id.clone());
         self.providers = core.list(Some(self.tool)).unwrap_or_default();
+        self.secrets_backend = core
+            .active_secrets_backend()
+            .unwrap_or_else(|| core.config().secrets);
         if self.last_trust_refresh.elapsed() >= std::time::Duration::from_secs(3) {
             self.trust = core
                 .trust_state()
@@ -394,6 +470,11 @@ impl App {
         self.probing.clear();
         self.model_probes.clear();
         self.model_probing.clear();
+        self.probe_round = ProbeRoundStats::default();
+        self.model_probe_round = ModelProbeRoundStats::default();
+        self.delete_confirm = None;
+        self.direct_confirm = None;
+        self.backups_picker = None;
         self.message = None;
         self.selected = 0;
         self.reload(core);
@@ -447,6 +528,8 @@ impl App {
         (self.fader_pos - self.fader_target()).abs() > 0.005
             || !self.probing.is_empty()
             || !self.model_probing.is_empty()
+            || self.template_syncing
+            || self.catalog_refreshing
             || self.intro_until.is_some()
             || self.flash_until.is_some()
     }
@@ -527,14 +610,69 @@ impl App {
             || self.is_model_mapping()
             || self.is_routing()
     }
-}
 
-fn focused_field_mut(e: &mut EditState) -> &mut String {
-    match e.field {
-        EditField::BaseUrl => &mut e.base_url,
-        EditField::Model => &mut e.model,
-        EditField::Protocol => &mut e.protocol,
-        EditField::ApiKey => &mut e.api_key,
+    pub fn active_screen(&self) -> ActiveScreen {
+        if self.show_help {
+            return ActiveScreen::Help;
+        }
+        self.underlying_screen()
+    }
+
+    /// Screen beneath the help overlay, used to render context-sensitive help.
+    pub fn underlying_screen(&self) -> ActiveScreen {
+        if self.delete_confirm.is_some() {
+            return ActiveScreen::ConfirmDelete;
+        }
+        if self.direct_confirm.is_some() {
+            return ActiveScreen::ConfirmDirect;
+        }
+        if self.backups_picker.is_some() {
+            return ActiveScreen::Backups;
+        }
+        if self.edit.is_some() {
+            return ActiveScreen::Edit;
+        }
+        if self.add.is_some() {
+            return ActiveScreen::Add;
+        }
+        if self.config_edit.is_some() {
+            return ActiveScreen::Config;
+        }
+        if let Some(mm) = self.model_map.as_ref() {
+            if mm.template_picker.is_some() {
+                return ActiveScreen::TemplatePicker;
+            }
+            if mm.profile_picker.is_some() {
+                return ActiveScreen::ProfilePicker;
+            }
+            if mm.explain_overlay.is_some() {
+                return ActiveScreen::Explain;
+            }
+            if mm.suggest_overlay.is_some() {
+                return ActiveScreen::Suggest;
+            }
+            if mm.unmatched_overlay.is_some() {
+                return ActiveScreen::UnmatchedFix;
+            }
+            return ActiveScreen::ModelMap;
+        }
+        if self.routes_edit.is_some() {
+            return ActiveScreen::Routes;
+        }
+        ActiveScreen::Main
+    }
+
+    pub fn open_help(&mut self) {
+        self.show_help = true;
+        self.help_scroll = 0;
+    }
+
+    pub fn help_scroll_down(&mut self) {
+        self.help_scroll = self.help_scroll.saturating_add(1);
+    }
+
+    pub fn help_scroll_up(&mut self) {
+        self.help_scroll = self.help_scroll.saturating_sub(1);
     }
 }
 

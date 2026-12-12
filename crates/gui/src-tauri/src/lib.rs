@@ -5,6 +5,7 @@ mod state;
 mod tray;
 
 use state::AppState;
+use tauri::Manager;
 use tauri_plugin_autostart::MacosLauncher;
 use xfade_core::Core;
 
@@ -12,10 +13,23 @@ fn build_core() -> Result<Core, String> {
     Core::from_env().map_err(|e| e.to_string())
 }
 
+pub(crate) fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let core = build_core().expect("failed to init core");
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        show_main_window(app);
+    }));
+    let app = builder
         .manage(AppState::new(core))
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
@@ -36,6 +50,8 @@ pub fn run() {
             commands::restore_backup,
             commands::get_config,
             commands::set_config,
+            commands::get_proxy_flags,
+            commands::set_proxy_flags,
             commands::proxy_start,
             commands::proxy_stop,
             commands::proxy_restart,
@@ -82,20 +98,42 @@ pub fn run() {
         })
         .setup(|app| {
             // Register bundled `xfade` sidecar path so `Core::use_provider` /
-            // `ensure_gateway_running` never spawns `xfade-gui` itself.
+            // `ensure_gateway_running` never spawns `xfade-desktop` itself.
             xfade_core::daemon_spawner::disallow_current_exe_fallback();
             if let Ok(exe_dir) = std::env::current_exe().and_then(|p| {
                 p.parent()
                     .map(|d| d.to_path_buf())
                     .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no parent"))
             }) {
-                let sidecar_name = if cfg!(windows) { "xfade.exe" } else { "xfade" };
-                let candidate = exe_dir.join(sidecar_name);
-                if candidate.exists() {
-                    xfade_core::daemon_spawner::set_daemon_exe(candidate);
+                let candidates: &[&str] = if cfg!(windows) {
+                    &[
+                        "xfade.exe",
+                        "xfade-x86_64-pc-windows-msvc.exe",
+                        "xfade-aarch64-pc-windows-msvc.exe",
+                    ]
+                } else {
+                    &["xfade"]
+                };
+                if let Some(found) = candidates
+                    .iter()
+                    .map(|name| exe_dir.join(name))
+                    .find(|p| p.exists())
+                {
+                    xfade_core::daemon_spawner::set_daemon_exe(found);
                 }
             }
             tray::build(app.handle())?;
+            #[cfg(target_os = "macos")]
+            {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    match daemon_ctl::repair_stale_launch_agent(&handle).await {
+                        Ok(true) => log::info!("re-pointed xfade LaunchAgent at bundled sidecar"),
+                        Ok(false) => {}
+                        Err(e) => log::warn!("failed to repair xfade LaunchAgent: {e}"),
+                    }
+                });
+            }
             if cfg!(debug_assertions) {
                 app.handle().plugin(
                     tauri_plugin_log::Builder::default()
@@ -107,6 +145,38 @@ pub fn run() {
             // it is NOT force-enabled here.
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    app.run(|app_handle, event| {
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Reopen {
+            has_visible_windows,
+            ..
+        } = event
+        {
+            if !has_visible_windows {
+                show_main_window(app_handle);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (app_handle, event);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn desktop_naming_keeps_brand_and_cli_distinct() {
+        assert_eq!(env!("CARGO_PKG_NAME"), "xfade-desktop");
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(config["productName"], "Xfade");
+        assert_eq!(config["app"]["windows"][0]["title"], "Xfade");
+        assert_eq!(config["bundle"]["externalBin"][0], "binaries/xfade");
+        assert!(config.get("mainBinaryName").is_none());
+        let package: serde_json::Value =
+            serde_json::from_str(include_str!("../../package.json")).unwrap();
+        assert_eq!(package["name"], "xfade-desktop");
+    }
 }

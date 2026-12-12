@@ -1,63 +1,96 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type { ToolKind } from "../types";
 import { listBackups, restoreBackup } from "../api";
+import { useConfirm } from "./ConfirmDialog";
+import { useToast } from "./Toast";
+import { ChevronDownIcon, ChevronRightIcon } from "./Icons";
+import { Badge } from "./ui";
 
 interface BackupsPanelProps {
   tool: ToolKind;
+  onRestored?: () => void;
 }
 
-export default function BackupsPanel({ tool }: BackupsPanelProps) {
+export default function BackupsPanel({ tool, onRestored }: BackupsPanelProps) {
+  const { showToast } = useToast();
+  const confirm = useConfirm();
   const [open, setOpen] = useState(false);
   const [backups, setBackups] = useState<string[]>([]);
-  const [err, setErr] = useState<string | null>(null);
+  const [restoring, setRestoring] = useState<string | null>(null);
 
-  const refresh = () => {
+  const refresh = useCallback(() => {
     listBackups(tool)
       .then(setBackups)
-      .catch((e) => setErr(String(e)));
-  };
+      .catch((e) => showToast(String(e), "error"));
+  }, [tool, showToast]);
 
   useEffect(() => {
     if (open) refresh();
-  }, [open, tool]);
+  }, [open, refresh]);
 
   const restore = async (path: string) => {
-    if (!window.confirm(`Restore ${path}? The current tool config will be overwritten.`)) return;
-    setErr(null);
+    const ok = await confirm({
+      title: "Restore configuration backup?",
+      message: `Restore ${path}?\n\nThe current ${tool} configuration file will be overwritten.`,
+      confirmLabel: "Restore backup",
+      destructive: true,
+    });
+    if (!ok) return;
+    setRestoring(path);
     try {
       await restoreBackup(tool, path);
+      showToast(`Restored backup for ${tool}`, "success");
       refresh();
+      onRestored?.();
     } catch (e) {
-      setErr(String(e));
+      showToast(String(e), "error");
+    } finally {
+      setRestoring(null);
     }
   };
 
   return (
-    <div className="mt-6 border-t pt-4">
+    <div className="console-panel overflow-hidden">
       <button
-        className="text-sm text-gray-600 hover:text-gray-900"
+        type="button"
+        className="w-full px-4 py-3 flex items-center justify-between text-[13px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]/60 transition-colors"
         onClick={() => setOpen((o) => !o)}
       >
-        {open ? "▼" : "▶"} Backups ({tool})
+        <span className="flex items-center gap-2">
+          {open ? <ChevronDownIcon size={14} /> : <ChevronRightIcon size={14} />}
+          <span>Config backups</span>
+          <Badge mono tone="neutral">
+            {tool}
+          </Badge>
+        </span>
+        <span className="text-xs text-[var(--ink-muted)]">
+          {open ? `${backups.length} saved` : "Expand"}
+        </span>
       </button>
+
       {open && (
-        <div className="mt-2">
-          {err && <div className="text-sm text-red-600 mb-2">{err}</div>}
+        <div className="px-4 pb-4 pt-1 border-t border-[var(--border)]">
           {backups.length === 0 ? (
-            <div className="text-sm text-gray-400">No backups (auto-created on provider switch)</div>
+            <div className="py-3 text-xs text-[var(--ink-muted)]">
+              No backups yet. A snapshot is automatically captured before every provider switch.
+            </div>
           ) : (
-            <ul className="space-y-1">
+            <ul className="divide-y divide-[var(--border)]">
               {backups.map((b) => (
                 <li
                   key={b}
-                  className="flex items-center justify-between text-sm bg-gray-50 px-2 py-1 rounded"
+                  className="py-2 flex items-center justify-between gap-3 text-xs"
                 >
-                  <span className="font-mono text-xs truncate mr-2">{b}</span>
+                  <span className="font-mono text-[var(--ink-secondary)] truncate" title={b}>
+                    {b}
+                  </span>
                   <button
-                    className="text-xs px-2 py-0.5 rounded border hover:bg-gray-100"
+                    type="button"
+                    className="btn-secondary py-1 px-2.5 text-xs shrink-0"
+                    disabled={restoring !== null}
                     onClick={() => restore(b)}
                   >
-                    Restore
+                    {restoring === b ? "Restoring…" : "Restore"}
                   </button>
                 </li>
               ))}

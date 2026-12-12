@@ -1,7 +1,7 @@
 [package]
-name = "xfade-gui"
+name = "xfade-desktop"
 version.workspace = true
-description = "Xfade GUI"
+description = "Xfade"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -9,7 +9,7 @@ homepage.workspace = true
 rust-version = "1.77.2"
 
 [lib]
-name = "xfade_gui_lib"
+name = "xfade_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
@@ -26,6 +26,9 @@ tauri = { version = "2.11.3", features = ["tray-icon"] }
 tauri-plugin-log = "2"
 tauri-plugin-autostart = "2"
 tauri-plugin-shell = "2"
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-single-instance = "2"
 
 [dev-dependencies]
 tempfile = "3"

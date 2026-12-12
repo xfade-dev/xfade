@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { Provider } from "../types";
 import {
   clearRoutes,
@@ -8,7 +8,11 @@ import {
   setRoutes as setRoutesApi,
   setToolRoutes as setToolRoutesApi,
 } from "../api";
-import Toast from "./Toast";
+import { createRequestGate } from "../requestGuard";
+import { useConfirm } from "./ConfirmDialog";
+import { useToast } from "./Toast";
+import { ArrowDownIcon, ArrowUpIcon } from "./Icons";
+import { Badge, Switch } from "./ui";
 
 const ROUTE_TOOLS = [
   "__global__",
@@ -25,19 +29,24 @@ const ROUTE_TOOLS = [
 ];
 
 export default function RoutesEditor() {
+  const { showToast } = useToast();
+  const confirm = useConfirm();
   const [selectedTool, setSelectedTool] = useState<string>("__global__");
   const [allIds, setAllIds] = useState<string[]>([]);
   const [routes, setRoutes] = useState<string[]>([]);
   const [routeModels, setRouteModels] = useState<Record<string, string>>({});
   const [modelOverride, setModelOverride] = useState("");
   const [targetProtocol, setTargetProtocol] = useState("chat");
-  const [toast, setToast] = useState<{ message: string; kind: "error" | "success" } | null>(null);
+  const [saving, setSaving] = useState(false);
+  const loadGate = useRef(createRequestGate());
 
   const load = useCallback(() => {
+    const seq = loadGate.current.next();
     const fetchRoutes =
       selectedTool === "__global__" ? getRoutes() : getToolRoutes(selectedTool);
     Promise.all([listProviders(), fetchRoutes])
       .then(([providers, r]) => {
+        if (!loadGate.current.isCurrent(seq)) return;
         const uniqueIds = Array.from(
           new Set(providers.map((p: Provider) => p.id))
         ).sort();
@@ -54,8 +63,10 @@ export default function RoutesEditor() {
           setTargetProtocol("chat");
         }
       })
-      .catch((e) => setToast({ message: String(e), kind: "error" }));
-  }, [selectedTool]);
+      .catch((e) => {
+        if (loadGate.current.isCurrent(seq)) showToast(String(e), "error");
+      });
+  }, [selectedTool, showToast]);
 
   useEffect(() => {
     load();
@@ -92,6 +103,7 @@ export default function RoutesEditor() {
   };
 
   const save = async () => {
+    setSaving(true);
     try {
       if (selectedTool === "__global__") {
         if (routes.length === 0) {
@@ -99,7 +111,7 @@ export default function RoutesEditor() {
           setRouteModels({});
           setModelOverride("");
           setTargetProtocol("chat");
-          setToast({ message: "Global routes cleared", kind: "success" });
+          showToast("Global routes cleared", "success");
           return;
         }
         const cleanedModels: Record<string, string> = {};
@@ -121,19 +133,25 @@ export default function RoutesEditor() {
           targetProtocol
         );
       }
-      setToast({
-        message: "Routes saved (takes effect immediately)",
-        kind: "success",
-      });
+      showToast("Routes saved (takes effect immediately)", "success");
     } catch (e) {
-      setToast({ message: String(e), kind: "error" });
+      showToast(String(e), "error");
+    } finally {
+      setSaving(false);
     }
   };
 
   const clear = async () => {
     const scopeLabel =
       selectedTool === "__global__" ? "global routes" : `routes for ${selectedTool}`;
-    if (!window.confirm(`Clear ${scopeLabel}?`)) return;
+    const ok = await confirm({
+      title: "Clear failover routes?",
+      message: `Remove all configured ${scopeLabel}?`,
+      confirmLabel: "Clear routes",
+      destructive: true,
+    });
+    if (!ok) return;
+    setSaving(true);
     try {
       if (selectedTool === "__global__") {
         await clearRoutes();
@@ -144,9 +162,11 @@ export default function RoutesEditor() {
       setRouteModels({});
       setModelOverride("");
       setTargetProtocol("chat");
-      setToast({ message: `Cleared ${scopeLabel}`, kind: "success" });
+      showToast(`Cleared ${scopeLabel}`, "success");
     } catch (e) {
-      setToast({ message: String(e), kind: "error" });
+      showToast(String(e), "error");
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -154,17 +174,19 @@ export default function RoutesEditor() {
   const orderedIds = [...routes, ...disabledIds];
 
   return (
-    <div className="border rounded p-4 bg-white">
-      <div className="flex items-center justify-between mb-3">
+    <div className="console-panel overflow-hidden">
+      <div className="p-4 border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h3 className="font-semibold">Proxy Routes</h3>
-          <p className="text-xs text-gray-400">
-            Enable providers, set failover priority, and optionally bind a per-route upstream model.
+          <h2 className="text-[14px] font-semibold text-[var(--ink-primary)]">
+            Failover routes
+          </h2>
+          <p className="text-xs text-[var(--ink-muted)] mt-0.5">
+            Enable upstreams, order failover priority, and bind optional per-route models.
           </p>
         </div>
         <div className="flex items-center gap-2">
           <select
-            className="border rounded px-2 py-1.5 text-sm font-mono"
+            className="console-input font-mono text-xs"
             value={selectedTool}
             onChange={(e) => setSelectedTool(e.target.value)}
           >
@@ -175,136 +197,151 @@ export default function RoutesEditor() {
             ))}
           </select>
           <button
-            className="px-3 py-1.5 text-sm rounded bg-gray-900 text-white"
-            onClick={save}
-          >
-            Save
-          </button>
-          <button
-            className="px-3 py-1.5 text-sm rounded border text-red-600"
+            type="button"
+            className="btn-secondary text-[var(--danger)]"
+            disabled={saving}
             onClick={clear}
           >
             Clear
           </button>
+          <button
+            type="button"
+            className="btn-primary"
+            disabled={saving}
+            onClick={save}
+          >
+            {saving ? "Saving…" : "Save routes"}
+          </button>
         </div>
       </div>
 
-      {selectedTool === "__global__" && (
-        <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded px-2.5 py-1.5 mb-3">
-          Tools with their own per-tool routes ignore global fallback settings.
-        </p>
-      )}
+      <div className="p-4 space-y-4">
+        {selectedTool === "__global__" && (
+          <div className="rounded-lg border border-amber-500/30 bg-[var(--warning-soft)] px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+            Tools with their own per-tool routes use those routes instead of this global fallback chain.
+          </div>
+        )}
 
-      <div className="grid grid-cols-2 gap-3 mb-4">
-        <div>
-          <label className="block text-xs text-gray-500 mb-1">
-            Target protocol
-          </label>
-          <select
-            className="w-full border rounded px-2 py-1.5 text-sm"
-            value={targetProtocol}
-            onChange={(e) => setTargetProtocol(e.target.value)}
-          >
-            <option value="chat">chat (OpenAI)</option>
-            <option value="messages">messages (Anthropic)</option>
-          </select>
-        </div>
-        <div>
-          <label className="block text-xs text-gray-500 mb-1">
-            Global model override (optional)
-          </label>
-          <input
-            className="w-full border rounded px-2 py-1.5 text-sm font-mono"
-            value={modelOverride}
-            onChange={(e) => setModelOverride(e.target.value)}
-            placeholder="(none)"
-          />
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label className="block text-xs text-[var(--ink-muted)] mb-1">
+              Target protocol
+            </label>
+            <select
+              className="console-input w-full"
+              value={targetProtocol}
+              onChange={(e) => setTargetProtocol(e.target.value)}
+            >
+              <option value="chat">chat (OpenAI)</option>
+              <option value="messages">messages (Anthropic)</option>
+            </select>
+          </div>
+          <div>
+            <label className="block text-xs text-[var(--ink-muted)] mb-1">
+              Global model override (optional)
+            </label>
+            <input
+              className="console-input w-full font-mono"
+              value={modelOverride}
+              onChange={(e) => setModelOverride(e.target.value)}
+              placeholder="No override"
+            />
+          </div>
         </div>
       </div>
 
       {orderedIds.length === 0 ? (
-        <div className="text-sm text-gray-400">No configured providers</div>
+        <div className="px-4 pb-6 text-center text-xs text-[var(--ink-muted)]">
+          No providers configured yet. Add providers first to assemble a failover chain.
+        </div>
       ) : (
-        <table className="w-full text-sm">
-          <thead className="text-left text-gray-400 border-b">
-            <tr>
-              <th className="py-1.5 pr-2 w-8">On</th>
-              <th className="py-1.5 pr-2">Priority</th>
-              <th className="py-1.5 pr-2">Provider</th>
-              <th className="py-1.5 pr-2">Upstream model</th>
-              <th className="py-1.5 text-right">Order</th>
-            </tr>
-          </thead>
-          <tbody>
-            {orderedIds.map((id) => {
-              const idx = routes.indexOf(id);
-              const enabled = idx >= 0;
-              return (
-                <tr key={id} className="border-b last:border-0">
-                  <td className="py-1.5 pr-2">
-                    <input
-                      type="checkbox"
-                      checked={enabled}
-                      onChange={(e) => toggle(id, e.target.checked)}
-                    />
-                  </td>
-                  <td className="py-1.5 pr-2 text-xs">
-                    {!enabled ? (
-                      <span className="text-gray-400">—</span>
-                    ) : idx === 0 ? (
-                      <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200 font-medium">
-                        ★ Primary
-                      </span>
-                    ) : (
-                      <span className="text-gray-600">Fallback #{idx}</span>
-                    )}
-                  </td>
-                  <td className="py-1.5 pr-2 font-mono">{id}</td>
-                  <td className="py-1.5 pr-2">
-                    <input
-                      className="w-full border rounded px-2 py-1 text-xs font-mono disabled:bg-gray-50 disabled:text-gray-400"
-                      value={routeModels[id] ?? ""}
-                      disabled={!enabled || selectedTool !== "__global__"}
-                      title={
-                        selectedTool === "__global__"
-                          ? undefined
-                          : "Per-route upstream model is configured under Global (fallback)"
-                      }
-                      onChange={(e) => setUpstreamModel(id, e.target.value)}
-                      placeholder={
-                        selectedTool === "__global__" ? "(default)" : "(global only)"
-                      }
-                    />
-                  </td>
-                  <td className="py-1.5 text-right space-x-1 whitespace-nowrap">
-                    <button
-                      className="text-xs px-1.5 py-0.5 border rounded disabled:opacity-30"
-                      disabled={!enabled || idx === 0}
-                      onClick={() => move(id, -1)}
-                    >
-                      ↑
-                    </button>
-                    <button
-                      className="text-xs px-1.5 py-0.5 border rounded disabled:opacity-30"
-                      disabled={!enabled || idx === routes.length - 1}
-                      onClick={() => move(id, 1)}
-                    >
-                      ↓
-                    </button>
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      )}
-
-      {toast && (
-        <Toast
-          message={toast.message}
-          kind={toast.kind}
-          onClose={() => setToast(null)}
-        />
+        <div className="border-t border-[var(--border)] overflow-x-auto">
+          <table className="w-full text-[13px] border-collapse">
+            <thead>
+              <tr className="bg-[var(--bg-subtle)]/60 border-b border-[var(--border)] text-left text-xs font-medium text-[var(--ink-muted)]">
+                <th className="py-2 pl-4 pr-3 w-16">Route</th>
+                <th className="py-2 pr-3 w-32">Priority</th>
+                <th className="py-2 pr-3">Provider</th>
+                <th className="py-2 pr-3">Upstream model</th>
+                <th className="py-2 pl-2 pr-4 text-right w-24">Order</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[var(--border)]">
+              {orderedIds.map((id) => {
+                const idx = routes.indexOf(id);
+                const enabled = idx >= 0;
+                return (
+                  <tr
+                    key={id}
+                    className={
+                      enabled ? "hover:bg-[var(--bg-hover)]/60" : "opacity-65"
+                    }
+                  >
+                    <td className="py-2.5 pl-4 pr-3">
+                      <Switch
+                        checked={enabled}
+                        ariaLabel={`Enable ${id}`}
+                        onChange={(next) => toggle(id, next)}
+                      />
+                    </td>
+                    <td className="py-2.5 pr-3">
+                      {!enabled ? (
+                        <span className="text-xs text-[var(--ink-muted)]">—</span>
+                      ) : idx === 0 ? (
+                        <Badge tone="accent">Primary</Badge>
+                      ) : (
+                        <Badge tone="neutral" mono>
+                          Fallback #{idx}
+                        </Badge>
+                      )}
+                    </td>
+                    <td className="py-2.5 pr-3 font-mono font-medium text-[var(--ink-primary)]">
+                      {id}
+                    </td>
+                    <td className="py-2.5 pr-3">
+                      <input
+                        className="console-input w-full py-1 text-xs font-mono"
+                        value={routeModels[id] ?? ""}
+                        disabled={!enabled || selectedTool !== "__global__"}
+                        title={
+                          selectedTool === "__global__"
+                            ? undefined
+                            : "Per-route upstream model is configured under Global (fallback)"
+                        }
+                        onChange={(e) => setUpstreamModel(id, e.target.value)}
+                        placeholder={
+                          selectedTool === "__global__" ? "(default)" : "(global only)"
+                        }
+                      />
+                    </td>
+                    <td className="py-2.5 pl-2 pr-4 text-right whitespace-nowrap">
+                      <div className="inline-flex items-center gap-1">
+                        <button
+                          type="button"
+                          aria-label={`Move ${id} up`}
+                          className="p-1.5 rounded-md border border-[var(--border)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-30"
+                          disabled={!enabled || idx === 0}
+                          onClick={() => move(id, -1)}
+                        >
+                          <ArrowUpIcon size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`Move ${id} down`}
+                          className="p-1.5 rounded-md border border-[var(--border)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] disabled:opacity-30"
+                          disabled={!enabled || idx === routes.length - 1}
+                          onClick={() => move(id, 1)}
+                        >
+                          <ArrowDownIcon size={12} />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
       )}
     </div>
   );

@@ -369,6 +369,7 @@ impl Database {
         )?;
         drop(conn);
         self.migrate_tier_routing_v2()?;
+        self.migrate_canonical_tool_ids()?;
         Ok(())
     }
 
@@ -521,6 +522,131 @@ impl Database {
 
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
+            params![now_rfc3339],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Migration v3: normalize legacy kebab-case / alias tool IDs (`claude-code`,
+    /// `open-code`, `oh-my-pi`, `open-claw`, `antigravity`) to canonical
+    /// `ToolKind::as_str()` keys (`claude`, `opencode`, `omp`, `openclaw`, `agy`).
+    /// On PK conflicts, keeps whichever row has the newer `updated_at`.
+    fn migrate_canonical_tool_ids(&self) -> Result<()> {
+        const LEGACY_TOOL_ALIASES: &[(&str, &str)] = &[
+            ("claude-code", "claude"),
+            ("open-code", "opencode"),
+            ("oh-my-pi", "omp"),
+            ("ohmy", "omp"),
+            ("open-claw", "openclaw"),
+            ("antigravity", "agy"),
+        ];
+
+        let mut conn = self.conn();
+        let already: bool = conn
+            .query_row(
+                "SELECT 1 FROM schema_migrations WHERE version = 3",
+                [],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if already {
+            return Ok(());
+        }
+
+        let now_rfc3339 = OffsetDateTime::now_utc()
+            .format(&Rfc3339)
+            .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string());
+
+        let tx = conn.transaction()?;
+        for &(legacy, canon) in LEGACY_TOOL_ALIASES {
+            tx.execute(
+                "INSERT INTO tier_routes (tool, tier, provider_id, upstream_model, priority, weight, source, updated_at)
+                 SELECT ?2, tier, provider_id, upstream_model, priority, weight, source, updated_at
+                 FROM tier_routes WHERE tool = ?1
+                 ON CONFLICT(tool, tier, provider_id) DO UPDATE SET
+                    upstream_model = excluded.upstream_model,
+                    priority = excluded.priority,
+                    weight = excluded.weight,
+                    source = excluded.source,
+                    updated_at = excluded.updated_at
+                 WHERE excluded.updated_at > tier_routes.updated_at",
+                params![legacy, canon],
+            )?;
+            tx.execute("DELETE FROM tier_routes WHERE tool = ?1", params![legacy])?;
+
+            tx.execute(
+                "INSERT INTO model_overrides (tool, client_model, provider_id, upstream_model, priority, source, updated_at)
+                 SELECT ?2, client_model, provider_id, upstream_model, priority, source, updated_at
+                 FROM model_overrides WHERE tool = ?1
+                 ON CONFLICT(tool, client_model, provider_id) DO UPDATE SET
+                    upstream_model = excluded.upstream_model,
+                    priority = excluded.priority,
+                    source = excluded.source,
+                    updated_at = excluded.updated_at
+                 WHERE excluded.updated_at > model_overrides.updated_at",
+                params![legacy, canon],
+            )?;
+            tx.execute(
+                "DELETE FROM model_overrides WHERE tool = ?1",
+                params![legacy],
+            )?;
+
+            tx.execute(
+                "INSERT INTO tool_routes (tool, routes, model_override, target_protocol, updated_at)
+                 SELECT ?2, routes, model_override, target_protocol, updated_at
+                 FROM tool_routes WHERE tool = ?1
+                 ON CONFLICT(tool) DO UPDATE SET
+                    routes = excluded.routes,
+                    model_override = excluded.model_override,
+                    target_protocol = excluded.target_protocol,
+                    updated_at = excluded.updated_at
+                 WHERE excluded.updated_at > tool_routes.updated_at",
+                params![legacy, canon],
+            )?;
+            tx.execute("DELETE FROM tool_routes WHERE tool = ?1", params![legacy])?;
+
+            tx.execute(
+                "INSERT OR IGNORE INTO providers (tool, id, base_url, key_ref, protocol, extra, is_active)
+                 SELECT ?2, id, base_url, key_ref, protocol, extra, is_active
+                 FROM providers WHERE tool = ?1",
+                params![legacy, canon],
+            )?;
+            tx.execute("DELETE FROM providers WHERE tool = ?1", params![legacy])?;
+
+            tx.execute(
+                "INSERT OR IGNORE INTO client_tokens (tool, token, created_at_secs, last_used_secs)
+                 SELECT ?2, token, created_at_secs, last_used_secs
+                 FROM client_tokens WHERE tool = ?1",
+                params![legacy, canon],
+            )?;
+            tx.execute("DELETE FROM client_tokens WHERE tool = ?1", params![legacy])?;
+
+            tx.execute(
+                "UPDATE route_snapshots SET tool = ?2 WHERE tool = ?1",
+                params![legacy, canon],
+            )?;
+            tx.execute(
+                "UPDATE request_logs SET tool = ?2 WHERE tool = ?1",
+                params![legacy, canon],
+            )?;
+            tx.execute(
+                "UPDATE sessions SET tool = ?2 WHERE tool = ?1",
+                params![legacy, canon],
+            )?;
+            tx.execute(
+                "UPDATE handovers SET tool = ?2 WHERE tool = ?1",
+                params![legacy, canon],
+            )?;
+            tx.execute(
+                "UPDATE audit_logs SET client_tool = ?2 WHERE client_tool = ?1",
+                params![legacy, canon],
+            )?;
+        }
+
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (3, ?1)",
             params![now_rfc3339],
         )?;
         tx.commit()?;

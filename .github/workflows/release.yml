@@ -102,9 +102,38 @@ jobs:
             target/release/bundle/dmg/*.dmg
             target/release/bundle/macos/*.app
 
+  gui-windows:
+    name: GUI Windows (NSIS)
+    runs-on: windows-latest
+    # Best-effort alongside macOS GUI while Authenticode signing is not yet configured.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: crates/gui/package-lock.json
+      - name: build sidecar
+        shell: bash
+        run: bash crates/gui/build-sidecar.sh
+      - name: install frontend deps
+        working-directory: crates/gui
+        run: npm ci
+      - name: tauri build (NSIS)
+        working-directory: crates/gui
+        run: npx tauri build --bundles nsis
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: gui-windows-nsis
+          path: |
+            target/release/bundle/nsis/*.exe
+
   release:
     name: Publish release
-    needs: [cli, gui]
+    needs: [cli, gui, gui-windows]
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -134,6 +163,7 @@ jobs:
           mkdir -p release
           find artifacts -type f -name 'xfade-*' ! -path '*.app/*' -exec cp {} release/ \;
           find artifacts -type f -name '*.dmg' -exec cp {} release/ \;
+          find artifacts -type f -name '*-setup.exe' -exec cp {} release/ \;
           cp scripts/install.sh release/install.sh
           cd release
           find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' \
@@ -169,6 +199,7 @@ jobs:
           files: |
             release/xfade-*
             release/*.dmg
+            release/*-setup.exe
             release/install.sh
             release/xfade.cdx.json
             release/SHA256SUMS

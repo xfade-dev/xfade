@@ -71,6 +71,10 @@ pub fn set_private_dacl(path: &Path) -> std::io::Result<()> {
 
 #[cfg(windows)]
 mod win_security {
+    // The type aliases and parameter names below intentionally mirror the Win32
+    // SDK (`BOOL`, `DWORD`, `PSECURITY_DESCRIPTOR`, ...) so the `extern` signatures
+    // line up with the documented ABI; renaming them would obscure that mapping.
+    #![allow(clippy::upper_case_acronyms, non_camel_case_types)]
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
 

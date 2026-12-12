@@ -31,7 +31,7 @@ pub(super) fn draw_list(f: &mut Frame, app: &App, stats: &[StatsRow], area: Rect
     let border_color = if list_focused {
         Color::Cyan
     } else {
-        Color::DarkGray
+        BORDER_COLOR
     };
     let list_block = Block::default()
         .borders(Borders::ALL)
@@ -111,12 +111,16 @@ pub(super) fn draw_list(f: &mut Frame, app: &App, stats: &[StatsRow], area: Rect
                     Style::default().fg(color),
                 ));
             }
+            if i == app.selected {
+                for span in &mut spans {
+                    span.style = span.style.fg(Color::Cyan);
+                }
+            }
             let line = Line::from(spans);
-            // Selection uses reverse video: the canonical, theme-independent
-            // signal that survives monochrome and color-blindness (a fg-only
-            // color does not). Active providers keep the `*` mark + green fg.
             let style = if i == app.selected {
-                Style::default().add_modifier(Modifier::REVERSED)
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD | Modifier::REVERSED)
             } else if p.is_active {
                 Style::default().fg(Color::Green)
             } else {
@@ -126,22 +130,38 @@ pub(super) fn draw_list(f: &mut Frame, app: &App, stats: &[StatsRow], area: Rect
         })
         .collect();
     let list = List::new(items).block(list_block);
-    f.render_widget(list, area);
+    let mut state = ListState::default().with_selected(Some(app.selected));
+    f.render_stateful_widget(list, area, &mut state);
 }
 
 pub(super) fn draw_provider_details(f: &mut Frame, app: &App, area: Rect) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Color::DarkGray))
-        .title(match app.selected_provider() {
-            Some(p) => format!(" Provider Details: {} ", p.id),
-            None => " Provider Details ".to_string(),
-        });
+        .border_style(Style::default().fg(BORDER_COLOR))
+        .title(Line::styled(
+            match app.selected_provider() {
+                Some(p) => format!(" Provider Details: {} ", p.id),
+                None => " Provider Details ".to_string(),
+            },
+            Style::default()
+                .fg(Color::Gray)
+                .add_modifier(Modifier::BOLD),
+        ));
 
     let Some(p) = app.selected_provider() else {
-        let p = Paragraph::new("No provider selected.").block(block);
-        f.render_widget(p, area);
+        let lines = vec![
+            Line::from("Select a provider to inspect its connection."),
+            Line::from(""),
+            Line::from("Add with [a] or import your tool config with [i]."),
+        ];
+        f.render_widget(
+            Paragraph::new(lines)
+                .style(Style::default().fg(Color::DarkGray))
+                .wrap(Wrap { trim: true })
+                .block(block),
+            area,
+        );
         return;
     };
 
@@ -242,7 +262,11 @@ pub(super) fn draw_provider_details(f: &mut Frame, app: &App, area: Rect) {
         status_str,
     ]));
 
-    let key_ref = format!("OS Keychain [ref:{}]", p.key_ref);
+    let backend_label = match app.secrets_backend {
+        xfade_core::SecretsBackend::Keyring => "OS Keychain",
+        xfade_core::SecretsBackend::File => "Secrets file",
+    };
+    let key_ref = format!("{backend_label} [ref:{}]", p.key_ref);
     lines.push(Line::from(vec![
         Span::styled("  • Credential: ", Style::default().fg(Color::DarkGray)),
         Span::styled(key_ref, Style::default().fg(Color::DarkGray)),
@@ -256,16 +280,14 @@ pub(super) fn draw_gateway_metrics(f: &mut Frame, app: &App, stats: &[StatsRow],
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Color::DarkGray))
-        .title(" Gateway & Traffic Health ");
+        .border_style(Style::default().fg(BORDER_COLOR))
+        .title(Line::styled(
+            " Gateway & Traffic Health ",
+            Style::default()
+                .fg(Color::Gray)
+                .add_modifier(Modifier::BOLD),
+        ));
 
-    let Some(p) = app.selected_provider() else {
-        let p = Paragraph::new("No provider selected.").block(block);
-        f.render_widget(p, area);
-        return;
-    };
-
-    let maybe_stat = stats.iter().find(|r| r.group == p.id);
     let mut lines = Vec::new();
 
     // Trust badge line
@@ -290,6 +312,38 @@ pub(super) fn draw_gateway_metrics(f: &mut Frame, app: &App, stats: &[StatsRow],
         ),
     ]));
 
+    let Some(p) = app.selected_provider() else {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "  Traffic appears here after your first gateway request.",
+            Style::default().fg(Color::DarkGray),
+        )));
+        f.render_widget(
+            Paragraph::new(lines).wrap(Wrap { trim: true }).block(block),
+            area,
+        );
+        return;
+    };
+    let maybe_stat = stats.iter().find(|r| r.group == p.id);
+    let open_for_tool = app
+        .runtime_snapshot
+        .as_ref()
+        .map(|snap| snap.open_circuits_for_tool(app.tool.as_str()));
+    let is_circuit_open = open_for_tool
+        .as_ref()
+        .is_some_and(|open| open.contains(&p.id));
+    let circuit_span = match &open_for_tool {
+        Some(_) if is_circuit_open => Span::styled(
+            "OPEN (Tripped / Cooling down)",
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ),
+        Some(_) => Span::styled("CLOSED (Healthy)", Style::default().fg(Color::Green)),
+        None => Span::styled(
+            "Unknown (no live daemon snapshot)",
+            Style::default().fg(Color::DarkGray),
+        ),
+    };
+
     if let Some(row) = maybe_stat {
         let ok = if row.requests > 0 {
             100.0 * (1.0 - row.errors as f64 / row.requests as f64)
@@ -298,14 +352,21 @@ pub(super) fn draw_gateway_metrics(f: &mut Frame, app: &App, stats: &[StatsRow],
         };
         let ok_color = if ok >= 95.0 { Color::Green } else { Color::Red };
 
-        lines.push(Line::from(vec![
+        let mut req_spans = vec![
             Span::styled("  • Requests:   ", Style::default().fg(Color::DarkGray)),
             Span::styled(
                 format!("{} reqs", row.requests),
                 Style::default().add_modifier(Modifier::BOLD),
             ),
             Span::styled(format!(" ({ok:.1}% ok)"), Style::default().fg(ok_color)),
-        ]));
+        ];
+        if is_circuit_open {
+            req_spans.push(Span::styled(
+                " · CIRCUIT OPEN",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ));
+        }
+        lines.push(Line::from(req_spans));
 
         lines.push(Line::from(vec![
             Span::styled("  • Latency:    ", Style::default().fg(Color::DarkGray)),
@@ -358,6 +419,11 @@ pub(super) fn draw_gateway_metrics(f: &mut Frame, app: &App, stats: &[StatsRow],
                 ),
             ]));
         }
+
+        lines.push(Line::from(vec![
+            Span::styled("  • Circuit:    ", Style::default().fg(Color::DarkGray)),
+            circuit_span,
+        ]));
     } else {
         lines.push(Line::from(vec![
             Span::styled("  • Traffic:    ", Style::default().fg(Color::DarkGray)),
@@ -368,10 +434,7 @@ pub(super) fn draw_gateway_metrics(f: &mut Frame, app: &App, stats: &[StatsRow],
         ]));
         lines.push(Line::from(vec![
             Span::styled("  • Circuit:    ", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                "CLOSED (Healthy / Standby)",
-                Style::default().fg(Color::Green),
-            ),
+            circuit_span,
         ]));
     }
 

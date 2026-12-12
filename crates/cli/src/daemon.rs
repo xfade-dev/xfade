@@ -1,9 +1,30 @@
 use std::path::Path;
-use xfade_core::daemon::{self, DaemonConfig};
+use xfade_core::daemon;
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+use xfade_core::daemon::DaemonConfig;
 use xfade_core::{CoreError, Result};
 
 /// Install the daemon: macOS writes a plist, Linux writes a systemd unit, both write daemon.json.
 /// `load=true` loads immediately; `load=false` is for tests only.
+///
+/// Unsupported platforms (e.g. Windows) have no service-manager integration and
+/// return an error pointing at foreground `xfade serve` instead.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn install(
+    _home: &Path,
+    _host: &str,
+    _port: u16,
+    _auth_token: Option<String>,
+    _load: bool,
+) -> Result<()> {
+    Err(CoreError::Proxy(
+        "daemon not supported on this platform; use `xfade serve` (foreground) instead".into(),
+    ))
+}
+
+/// Install the daemon: macOS writes a plist, Linux writes a systemd unit, both write daemon.json.
+/// `load=true` loads immediately; `load=false` is for tests only.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn install(
     home: &Path,
     host: &str,
@@ -28,13 +49,6 @@ pub fn install(
     #[cfg(target_os = "linux")]
     {
         daemon::write_systemd_unit(&exe, &cfg, home)?;
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = (home, &exe, &cfg);
-        return Err(CoreError::Proxy(
-            "daemon not supported on this platform; use `xfade serve` (foreground) instead".into(),
-        ));
     }
 
     if load {

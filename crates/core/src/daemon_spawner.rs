@@ -158,7 +158,7 @@ static ALLOW_CURRENT_EXE_FALLBACK: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
 
 /// Register an explicit `xfade` CLI executable path for background daemon
-/// spawning (used by GUI hosts where `std::env::current_exe()` is `xfade-gui`).
+/// spawning (used by desktop hosts where `std::env::current_exe()` is `xfade-desktop`).
 pub fn set_daemon_exe(path: std::path::PathBuf) {
     let _ = DAEMON_EXE_OVERRIDE.set(path);
 }
@@ -195,7 +195,8 @@ fn should_skip_daemon_restart() -> bool {
 /// If already running with valid fingerprint, returns `Ok(())`.
 /// If occupied by a foreign server, returns `Err(CoreError::PortConflict(port))`.
 /// If stopped, spawns `xfade serve --port <port>` and polls up to 1500ms for health.
-pub fn ensure_gateway_running(port: u16) -> Result<()> {
+/// On Windows the spawned PID is recorded in `data_dir/daemon.pid` so the GUI can stop it.
+pub fn ensure_gateway_running(data_dir: &std::path::Path, port: u16) -> Result<()> {
     let initial_timeout = Duration::from_millis(200);
     match probe_health(port, initial_timeout) {
         ProbeResult::Healthy => {
@@ -223,8 +224,24 @@ pub fn ensure_gateway_running(port: u16) -> Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
 
     let _child = cmd.spawn()?;
+    #[cfg(target_os = "windows")]
+    {
+        std::fs::create_dir_all(data_dir)?;
+        std::fs::write(
+            crate::daemon::pid_file_path(data_dir),
+            _child.id().to_string(),
+        )?;
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = data_dir;
 
     let start = Instant::now();
     let max_wait = Duration::from_millis(1500);
@@ -325,7 +342,7 @@ mod tests {
             probe_health(port, Duration::from_millis(200)),
             ProbeResult::Healthy
         );
-        assert!(ensure_gateway_running(port).is_ok());
+        assert!(ensure_gateway_running(dir.path(), port).is_ok());
     }
 
     #[test]
@@ -363,7 +380,8 @@ mod tests {
             probe_health(port, Duration::from_millis(200)),
             ProbeResult::Conflict
         );
-        let err = ensure_gateway_running(port).unwrap_err();
+        let dir = tempfile::tempdir().unwrap();
+        let err = ensure_gateway_running(dir.path(), port).unwrap_err();
         match err {
             CoreError::PortConflict(p) => assert_eq!(p, port),
             other => panic!("expected PortConflict, got {:?}", other),
@@ -398,7 +416,8 @@ mod tests {
         drop(listener);
 
         std::env::set_var("XFADE_TEST_SKIP_SPAWN", "1");
-        assert!(ensure_gateway_running(port).is_ok());
+        let dir = tempfile::tempdir().unwrap();
+        assert!(ensure_gateway_running(dir.path(), port).is_ok());
         assert_eq!(
             probe_health(port, Duration::from_millis(50)),
             ProbeResult::Unreachable
