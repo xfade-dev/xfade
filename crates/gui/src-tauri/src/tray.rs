@@ -66,41 +66,57 @@ fn toggle_main_window(app: &AppHandle) {
 
 type ToolProviderMenuData = (ToolKind, Vec<xfade_core::models::Provider>, Option<String>);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ToolMenuSignature {
+    tool: ToolKind,
+    current: Option<String>,
+    providers: Vec<String>,
+}
+
 /// Signature of the dynamic tray-menu content. The menu is rebuilt (and
 /// re-installed via `set_menu`) only when this changes. Rebuilding it on a
 /// fixed timer regardless of content is a known source of Windows tray-menu
 /// click glitches: replacing the native `HMENU` while the user is opening or
 /// clicking the menu can drop the selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MenuSignature {
+    running: bool,
+    managed: bool,
+    auth_enabled: bool,
+    auth_error: bool,
+    host: Option<String>,
+    port: Option<u16>,
+    autostart: bool,
+    tools: Vec<ToolMenuSignature>,
+}
+
 fn menu_signature(
     status: &ProxyStatus,
     autostart: bool,
     tool_data: &[ToolProviderMenuData],
-) -> String {
-    let mut sig = format!(
-        "{}|{}|{}|{}|{}|{}|{}",
-        status.running,
-        status.managed,
-        status.auth_enabled,
-        status.auth_error,
-        status.host.as_deref().unwrap_or(""),
-        status.port.map(|p| p.to_string()).unwrap_or_default(),
+) -> MenuSignature {
+    MenuSignature {
+        running: status.running,
+        managed: status.managed,
+        auth_enabled: status.auth_enabled,
+        auth_error: status.auth_error,
+        host: status.host.clone(),
+        port: status.port,
         autostart,
-    );
-    for (tool, providers, current) in tool_data {
-        sig.push('|');
-        sig.push_str(tool.as_str());
-        sig.push(':');
-        sig.push_str(current.as_deref().unwrap_or(""));
-        for p in providers {
-            sig.push(',');
-            sig.push_str(&p.id);
-        }
+        tools: tool_data
+            .iter()
+            .map(|(tool, providers, current)| ToolMenuSignature {
+                tool: *tool,
+                current: current.clone(),
+                providers: providers.iter().map(|p| p.id.clone()).collect(),
+            })
+            .collect(),
     }
-    sig
 }
 
-fn last_menu_signature() -> &'static std::sync::Mutex<Option<String>> {
-    static LAST: std::sync::OnceLock<std::sync::Mutex<Option<String>>> = std::sync::OnceLock::new();
+fn last_menu_signature() -> &'static std::sync::Mutex<Option<MenuSignature>> {
+    static LAST: std::sync::OnceLock<std::sync::Mutex<Option<MenuSignature>>> =
+        std::sync::OnceLock::new();
     LAST.get_or_init(|| std::sync::Mutex::new(None))
 }
 
@@ -133,7 +149,7 @@ async fn refresh_menu(app: &AppHandle) {
         let mut last = last_menu_signature()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if last.as_deref() == Some(sig.as_str()) {
+        if last.as_ref() == Some(&sig) {
             return;
         }
         *last = Some(sig);
@@ -396,6 +412,24 @@ mod tests {
         let a = menu_signature(&running(24860), false, &tool_data(Some("glm")));
         let b = menu_signature(&running(24860), false, &tool_data(Some("glm")));
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn menu_signature_distinguishes_ids_containing_delimiters() {
+        let provider = |id: &str| {
+            xfade_core::models::Provider::new(id, ToolKind::ClaudeCode, Some("http://gw".into()))
+        };
+        let packed = vec![(ToolKind::ClaudeCode, vec![provider("a,b")], None)];
+        let split = vec![(
+            ToolKind::ClaudeCode,
+            vec![provider("a"), provider("b")],
+            None,
+        )];
+        assert_ne!(
+            menu_signature(&running(24860), false, &packed),
+            menu_signature(&running(24860), false, &split),
+            "provider ids must compare as values, not packed text"
+        );
     }
 
     #[test]

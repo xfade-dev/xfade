@@ -31,6 +31,16 @@ use app::{probe_latency, probe_target, App, ModelProbeResult};
 ///
 /// Terminal safety: raw mode + alternate screen are restored via a panic hook,
 /// so a panic never leaves the user with a hidden cursor / garbled terminal.
+fn leave_tui_screen<W: io::Write>(writer: &mut W) {
+    let _ = disable_raw_mode();
+    let _ = execute!(
+        writer,
+        DisableBracketedPaste,
+        LeaveAlternateScreen,
+        crossterm::cursor::Show
+    );
+}
+
 pub fn run_tui(core: &Core, tool: ToolKind) -> Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return print_plain_list(core, tool);
@@ -45,13 +55,7 @@ pub fn run_tui(core: &Core, tool: ToolKind) -> Result<()> {
     // Restore the terminal on panic so it never stays garbled / cursor-hidden.
     let original_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = disable_raw_mode();
-        let _ = execute!(
-            io::stdout(),
-            DisableBracketedPaste,
-            LeaveAlternateScreen,
-            crossterm::cursor::Show
-        );
+        leave_tui_screen(&mut io::stdout());
         original_hook(info);
     }));
 
@@ -66,13 +70,7 @@ pub fn run_tui(core: &Core, tool: ToolKind) -> Result<()> {
     let mut terminal = match Terminal::new(backend) {
         Ok(t) => t,
         Err(e) => {
-            let _ = disable_raw_mode();
-            let _ = execute!(
-                io::stdout(),
-                DisableBracketedPaste,
-                LeaveAlternateScreen,
-                crossterm::cursor::Show
-            );
+            leave_tui_screen(&mut io::stdout());
             let _ = std::panic::take_hook();
             return Err(CoreError::Proxy(format!("init terminal: {e}")));
         }
@@ -83,13 +81,7 @@ pub fn run_tui(core: &Core, tool: ToolKind) -> Result<()> {
 
     // ── Terminal cleanup ──────────────────────────────────────────────
     // Ensure all restoration steps execute unconditionally even if one fails.
-    let _ = disable_raw_mode();
-    let _ = execute!(
-        terminal.backend_mut(),
-        DisableBracketedPaste,
-        LeaveAlternateScreen,
-        crossterm::cursor::Show
-    );
+    leave_tui_screen(terminal.backend_mut());
     let _ = terminal.show_cursor();
     let _ = std::panic::take_hook();
 

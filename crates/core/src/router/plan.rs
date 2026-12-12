@@ -483,6 +483,52 @@ pub fn build_preset_plan(
     })
 }
 
+struct TemplatePlanBody {
+    cell_ops: Vec<RouteCellOp>,
+    override_ops: Vec<OverrideOp>,
+    rationale: Vec<PlanRationale>,
+}
+
+fn finalize_template_plan(
+    canon_tool: &str,
+    template_id: Option<&str>,
+    manual_origin: bool,
+    replace: bool,
+    selected_provider: &str,
+    preset_tiers: &[Tier],
+    body: TemplatePlanBody,
+) -> Option<RoutePlan> {
+    let TemplatePlanBody {
+        cell_ops,
+        override_ops,
+        rationale,
+    } = body;
+    if cell_ops.is_empty() && override_ops.is_empty() {
+        return None;
+    }
+    let scope = if replace && !preset_tiers.is_empty() {
+        ApplyScope::from_flags(true, false, selected_provider, preset_tiers)
+            .unwrap_or(ApplyScope::PartialUpsert)
+    } else {
+        ApplyScope::PartialUpsert
+    };
+    let origin = match template_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) if !manual_origin => PlanOrigin::Preset {
+            preset_id: id.to_string(),
+        },
+        _ => PlanOrigin::Manual,
+    };
+    Some(RoutePlan {
+        plan_version: 1,
+        tool: canon_tool.to_string(),
+        scope,
+        origin,
+        cell_ops,
+        override_ops,
+        rationale,
+    })
+}
+
 /// Convert resolved template rules (from TUI's preview or `resolve_template_*`)
 /// into a v2 [`RoutePlan`]. First rule per `(tier, provider_id)` becomes a
 /// `tier_routes` cell; additional aliases in the same `(tier, provider_id)`
@@ -538,9 +584,6 @@ pub fn build_plan_from_template_rules(
         }
     }
 
-    if cell_ops.is_empty() && override_ops.is_empty() {
-        return None;
-    }
     if preset_tiers.is_empty() {
         for &t in preset_tiers_fallback {
             if !preset_tiers.contains(&t) {
@@ -548,28 +591,19 @@ pub fn build_plan_from_template_rules(
             }
         }
     }
-    let scope = if replace && !preset_tiers.is_empty() {
-        ApplyScope::from_flags(true, false, selected_provider, &preset_tiers)
-            .unwrap_or(ApplyScope::PartialUpsert)
-    } else {
-        ApplyScope::PartialUpsert
-    };
-    let origin = if manual_origin || template_id.trim().is_empty() {
-        PlanOrigin::Manual
-    } else {
-        PlanOrigin::Preset {
-            preset_id: template_id.to_string(),
-        }
-    };
-    Some(RoutePlan {
-        plan_version: 1,
-        tool: canon_tool.to_string(),
-        scope,
-        origin,
-        cell_ops,
-        override_ops,
-        rationale,
-    })
+    finalize_template_plan(
+        canon_tool,
+        Some(template_id),
+        manual_origin,
+        replace,
+        selected_provider,
+        &preset_tiers,
+        TemplatePlanBody {
+            cell_ops,
+            override_ops,
+            rationale,
+        },
+    )
 }
 
 /// Convert raw `(alias, provider_id, upstream_model)` template entries (e.g. from
@@ -656,10 +690,6 @@ pub fn build_plan_from_template_entries(
         });
     }
 
-    if cell_ops.is_empty() && override_ops.is_empty() {
-        return None;
-    }
-
     let selected_provider = if distinct_providers.len() == 1 {
         distinct_providers
             .iter()
@@ -669,28 +699,19 @@ pub fn build_plan_from_template_entries(
     } else {
         "*"
     };
-    let scope = if replace && !preset_tiers.is_empty() {
-        ApplyScope::from_flags(true, false, selected_provider, &preset_tiers)
-            .unwrap_or(ApplyScope::PartialUpsert)
-    } else {
-        ApplyScope::PartialUpsert
-    };
-    let origin = match template_id.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(id) => PlanOrigin::Preset {
-            preset_id: id.to_string(),
+    finalize_template_plan(
+        canon_tool,
+        template_id,
+        false,
+        replace,
+        selected_provider,
+        &preset_tiers,
+        TemplatePlanBody {
+            cell_ops,
+            override_ops,
+            rationale,
         },
-        None => PlanOrigin::Manual,
-    };
-
-    Some(RoutePlan {
-        plan_version: 1,
-        tool: canon_tool.to_string(),
-        scope,
-        origin,
-        cell_ops,
-        override_ops,
-        rationale,
-    })
+    )
 }
 
 /// L1 deterministic local recommender using `provider_catalog`, pricing, and health.

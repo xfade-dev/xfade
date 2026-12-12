@@ -332,6 +332,21 @@ pub async fn set_proxy_flags(
 
 // ----- proxy / routes / stats / logs -----
 
+/// Give the freshly started daemon a short window to report running, so the
+/// UI does not flash "stopped" immediately after a start or restart.
+async fn wait_until_running(app: &tauri::AppHandle) -> ProxyStatus {
+    for _ in 0..8 {
+        let status = crate::daemon_ctl::status_from_config().await;
+        if status.running {
+            crate::tray::trigger_refresh(app);
+            return status;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    crate::tray::trigger_refresh(app);
+    crate::daemon_ctl::status_from_config().await
+}
+
 #[tauri::command]
 pub async fn proxy_start(
     app: tauri::AppHandle,
@@ -341,16 +356,7 @@ pub async fn proxy_start(
 ) -> CmdResult<ProxyStatus> {
     // Run `xfade serve install` via the sidecar (the GUI self-installs the daemon, no CLI pre-install needed).
     crate::daemon_ctl::start(&app, host, port, auth_token).await?;
-    for _ in 0..8 {
-        let s = crate::daemon_ctl::status_from_config().await;
-        if s.running {
-            crate::tray::trigger_refresh(&app);
-            return Ok(s);
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    }
-    crate::tray::trigger_refresh(&app);
-    Ok(crate::daemon_ctl::status_from_config().await)
+    Ok(wait_until_running(&app).await)
 }
 
 #[tauri::command]
@@ -363,16 +369,7 @@ pub async fn proxy_stop(app: tauri::AppHandle) -> CmdResult<ProxyStatus> {
 #[tauri::command]
 pub async fn proxy_restart(app: tauri::AppHandle) -> CmdResult<ProxyStatus> {
     crate::daemon_ctl::restart(&app).await?;
-    for _ in 0..8 {
-        let s = crate::daemon_ctl::status_from_config().await;
-        if s.running {
-            crate::tray::trigger_refresh(&app);
-            return Ok(s);
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    crate::tray::trigger_refresh(&app);
-    Ok(crate::daemon_ctl::status_from_config().await)
+    Ok(wait_until_running(&app).await)
 }
 
 #[tauri::command]
