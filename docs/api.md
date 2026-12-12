@@ -17,7 +17,7 @@ Queries the proxy daemon run state, route config, and per-provider circuit statu
   "model_override": "gpt-5.6-luna",
   "target_protocol": "chat",
   "models_merge": false,
-  "version": "0.18.3",
+  "version": "0.19.0",
   "circuits": [
     { "provider_id": "claude/yy", "fails": 2, "cooldown_remaining_secs": null, "state": "Closed" },
     { "provider_id": "claude/bak", "fails": 5, "cooldown_remaining_secs": 12, "state": "Open" }
@@ -110,10 +110,10 @@ xfade egress policy [registered|unrestricted] | add <domain> | rm <domain> | ls
 
 ## GUI invoke commands
 
-Registered in `crates/gui/src-tauri/src/lib.rs` (50 commands):
+Registered in `crates/gui/src-tauri/src/lib.rs` (52 commands):
 
 - **Providers & Config**: `list_providers`, `add_provider`, `update_provider`, `remove_provider`, `use_provider`, `is_tool_direct`, `current_provider`, `list_presets`, `import_provider`, `list_backups`, `restore_backup`, `get_config`, `set_config`
-- **Proxy & Stats**: `proxy_start`, `proxy_stop`, `proxy_restart`, `proxy_status`, `get_routes`, `set_routes`, `clear_routes`, `get_tool_routes`, `set_tool_routes`, `stats`, `recent_logs`
+- **Proxy & Stats**: `get_proxy_flags`, `set_proxy_flags`, `proxy_start`, `proxy_stop`, `proxy_restart`, `proxy_status`, `get_routes`, `set_routes`, `clear_routes`, `get_tool_routes`, `set_tool_routes`, `stats`, `recent_logs`
 - **Probing**: `probe_provider_latency`, `probe_provider_models`, `probe_models_adhoc`, `refresh_provider_catalog`
 - **Legacy Model Map / Templates / Profiles**: `get_model_map`, `set_model_mapping`, `remove_model_mapping`, `set_models_merge`, `list_model_map_templates`, `sync_model_map_templates`, `preview_model_map_template`, `apply_model_map_template`, `list_model_map_profiles`, `save_model_map_profile`, `switch_model_map_profile`, `delete_model_map_profile`
 - **Tier Routing v2**: `get_routing_matrix`, `explain_route`, `build_preset_plan`, `suggest_route_plan`, `preview_route_plan`, `commit_route_plan`, `undo_route_change`, `list_model_overrides`

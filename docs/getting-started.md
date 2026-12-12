@@ -10,7 +10,7 @@ xfade use <id> --tool <tool>
 xfade current
 ```
 
-`<tool>` ∈ `claude-code | codex | open-code | pi | oh-my-pi | aider`. The original config is auto-backed-up before switching (`xfade backup ls --tool <tool>` to view/restore).
+`<tool>` ∈ `claude | codex | opencode | pi | omp | aider | cline | hermes | openclaw | agy` (legacy aliases like `claude-code`, `open-code`, `oh-my-pi`, `open-claw`, and `antigravity` remain accepted). The original config is auto-backed-up before switching (`xfade backup ls --tool <tool>` to view/restore).
 
 ---
 
@@ -133,6 +133,6 @@ xfade proxy status                      # shows "models merge: on"
 
 Off by default; `xfade proxy models-merge off` restores the original single-catalog behavior. See [docs/api.md](api.md#aggregated-model-catalog-models-merge) for how selected model ids are mapped back to their owning provider.
 
-## GUI
+## Xfade Desktop (GUI)
 
-`npx tauri dev` (or install the .dmg) → the Providers page works like the CLI above; the Proxy page starts/stops the daemon and edits routes; Stats/Logs show stats and logs; the tray provides quick switching.
+`npx tauri dev` (or install the macOS `.dmg` / Windows setup installer) → the Providers page works like the CLI above; the Proxy page starts/stops the daemon, toggles live proxy flags, and edits routes; Stats/Logs show token/cost/cache observability and searchable request logs; Settings configures secrets and timeouts; the tray provides quick switching and status.

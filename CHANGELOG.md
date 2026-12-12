@@ -2,6 +2,23 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## v0.19.0 — 2026-12-13
+
+### Xfade Desktop Redesign, Windows Support & Lifecycle Hardening
+- **feat(gui,release)**: Renamed the desktop crate from `xfade-gui` to `xfade-desktop` (display name **Xfade**), added a unified theme/component/icon system (`Icons.tsx`, `ui.tsx`, `ConfirmDialog.tsx`, `theme.ts`), restyled all pages/panels (`Providers`, `Proxy`, `Stats`, `Logs`, `Settings`, `ModelMap`, `Routes`, `SecurityDoctor`, `Backups`, `Layout`, `Toast`), and wired request guards plus persistent provider probe caching.
+- **feat(gui,windows)**: Added Windows desktop packaging (`tauri.windows.conf.json` NSIS installer in `release.yml`), detached sidecar supervision with `CREATE_NO_WINDOW`, bind-based `wait_for_port_release` probing, and hard Windows/GUI CI gates.
+- **fix(gui,tray)**: Fixed Windows tray menu click glitches by rebuilding the menu only when structural state changes (with typed signature structs instead of delimiter-packed strings), fixed "Quit Xfade" exiting cleanly from `TrackPopupMenu`, added single-instance focus, macOS `Reopen` restore, tray left-click window toggle, and immediate tray refresh.
+- **feat(gui,observability)**: Added `get_proxy_flags` / `set_proxy_flags` live switches, `ttft_timeout_secs` / `idle_timeout_secs` settings, 401 auth-mismatch surfacing in `ProxyPage` and sidebar, `LogsPage` search/filter/detail/auto-refresh, and cost/cache/session/route/circuit observability views.
+
+### TUI Visual Overhaul & Ergonomics
+- **feat(tui)**: Added a dedicated `theme` module with gradient fader rendering, truecolor detection for Windows Terminal, refreshed dashboard/forms/routing views, and responsive layouts (single-pane degradation, tab overflow keeping selected tools visible, wrapped footer hints).
+- **feat(tui,ux)**: Surfaced real secrets backend and live tool/provider circuit state via background snapshot refresh, added `gemini` protocol selection, wired import/direct/backup overlays, offloaded blocking operations to a background worker, and fixed CJK display width, form scrolling, `SIGTERM`/`SIGHUP` cleanup (`leave_tui_screen`), bracketed paste, context-aware help, and unified text cursor editing.
+
+### Core Routing, Canonical Tool IDs & Store Safety
+- **feat(core,db)**: Unified `ToolKind` serde serialization to canonical short IDs (`claude`, `codex`, `opencode`, `pi`, `omp`, `aider`, `cline`, `hermes`, `openclaw`, `agy`) with legacy alias compatibility and an idempotent DB v3 migration for historical tool keys.
+- **feat(core,routing)**: Preserved multi-node, override, and protocol routes in `use_provider` while pruning stale IDs; protected `_original_*` keys in `update_provider`; deduplicated `update_provider_and_reapply` and shared `RoutePlan` v2 template builders (`build_plan_from_template_rules` / `build_plan_from_template_entries`).
+- **fix(gui,core)**: Removed dead-code warnings and MSRV-incompatible helper usage in the desktop crate, and fixed Windows-only clippy lints in `core/fsutil`, `core/daemon`, `cli/daemon`, and `security/doctor`.
+
 ## v0.18.5 — 2026-12-09
 
 ### CI Stability, Security Gate Maintenance & CLI/Docs Alignment

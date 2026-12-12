@@ -27,10 +27,10 @@ This file records the key architecture decisions and their rationale, extracted 
 
 | Decision | Choice |
 |---|---|
-| Daemon manager | launchd (macOS) + systemd (Linux) |
+| Daemon manager | launchd (macOS) + systemd (Linux) + direct-PID sidecar (Windows Desktop) |
 | GUI framework | Tauri v2 (React + TS + Vite + Tailwind) |
 | Daemon self-install | `xfade` bundled as a Tauri sidecar (`bundle.externalBin`), solving the Finder PATH issue |
-| Proxy hosting | Managed launchd/systemd daemon installed via bundled `xfade` sidecar, controlled by `daemon_ctl` + `/__xfade/status` |
+| Proxy hosting | Managed launchd/systemd daemon (or direct sidecar on Windows) installed/started via bundled `xfade`, controlled by `daemon_ctl` + `/__xfade/status` |
 
 ## Keyring migration (v0.6)
 
