@@ -192,28 +192,27 @@ fn format_sidecar_error(code: Option<i32>, stderr: &[u8], stdout: &[u8]) -> Stri
     }
 }
 
-/// Wait until nothing is accepting TCP connections on `host:port`, up to `timeout`.
+/// Wait until the daemon's listening port is released, up to `timeout`.
+///
+/// Probes by *binding* the port: binding succeeds only when nothing else holds
+/// it, which is what "released" means. A `connect`-based probe (the previous
+/// implementation) is unreliable on Windows, where connecting to a listening
+/// socket whose accept backlog has not drained can time out and be mistaken for
+/// "released".
 pub async fn wait_for_port_release(
     host: &str,
     port: u16,
     timeout: std::time::Duration,
 ) -> Result<(), String> {
-    let addr = format!("{}:{port}", probe_host(host));
+    let probe = format!("{}:{port}", probe_host(host));
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        match tokio::time::timeout(
-            std::time::Duration::from_millis(150),
-            tokio::net::TcpStream::connect(&addr),
-        )
-        .await
-        {
-            Ok(Err(_)) => return Ok(()),
-            Ok(Ok(stream)) => drop(stream),
-            Err(_) => {}
+        if tokio::net::TcpListener::bind(&probe).await.is_ok() {
+            return Ok(());
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(format!(
-                "timed out waiting for {addr} to be released after stopping daemon"
+                "timed out waiting for {probe} to be released after stopping daemon"
             ));
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;

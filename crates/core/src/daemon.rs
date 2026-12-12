@@ -298,11 +298,14 @@ pub fn load(home: &Path) -> Result<()> {
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        return Err(CoreError::Proxy(
+        Err(CoreError::Proxy(
             "daemon not supported on this platform".into(),
-        ));
+        ))
     }
-    Ok(())
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        Ok(())
+    }
 }
 
 /// Unload the running job WITHOUT removing the plist/systemd unit file.
@@ -411,11 +414,14 @@ pub fn restart() -> Result<()> {
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        return Err(CoreError::Proxy(
+        Err(CoreError::Proxy(
             "daemon not supported on this platform".into(),
-        ));
+        ))
     }
-    Ok(())
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        Ok(())
+    }
 }
 
 /// Current user id as a string, for building the launchd `gui/<uid>/<label>` target.

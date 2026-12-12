@@ -49,26 +49,39 @@ jobs:
         run: XFADE_BIN=target/debug/xfade bash scripts/e2e-test.sh
 
   # Windows is a published release target (release.yml) with a native keyring
-  # backend, but had no test coverage. Informational until the first green run
-  # establishes a baseline; then drop `continue-on-error` to make it a gate.
+  # backend. This job is a hard gate: it builds/tests the MSVC target and lints
+  # the `#[cfg(windows)]`-only code paths that the Linux `rust` job never
+  # compiles (Win32 FFI, DACL helpers, daemon platform stubs).
   windows:
     runs-on: windows-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        # Excludes the Tauri GUI (needs a sidecar + WebView2 bundle); it is
+        # linted in the `gui` job below. Linting here compiles the Windows-only
+        # `xfade-core`/`xfade` cfg blocks that Linux CI skips.
+        run: cargo clippy --all-targets --workspace --exclude xfade-gui -- -D warnings
       - name: test
         env:
           XFADE_SECRETS: file
         run: cargo test -p xfade-core -p xfade
 
-  # Lint and test the Tauri backend crate, which the `rust` job excludes.
-  # Mirrors the release.yml GUI build prerequisites. Informational for the same
-  # reason as `windows`.
+  # Lint and test the Tauri backend crate, which the `rust` job excludes. Runs on
+  # macOS and Windows (the two shipped desktop targets) since the GUI's cfg-gated
+  # platform code only compiles there. Hard gate: both platforms are green.
   gui:
-    runs-on: macos-15
-    continue-on-error: true
+    name: GUI (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-latest]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -81,6 +94,7 @@ jobs:
           cache: "npm"
           cache-dependency-path: crates/gui/package-lock.json
       - name: build sidecar
+        shell: bash
         run: bash crates/gui/build-sidecar.sh
       - name: build frontend (tauri embeds crates/gui/dist)
         working-directory: crates/gui
@@ -88,6 +102,8 @@ jobs:
       - name: clippy
         run: cargo clippy -p xfade-gui --all-targets -- -D warnings
       - name: test
+        env:
+          XFADE_SECRETS: file
         run: cargo test -p xfade-gui
 
   frontend:

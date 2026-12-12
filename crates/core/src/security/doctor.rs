@@ -260,10 +260,8 @@ impl<'a> SecurityDoctor<'a> {
             if let Ok(entries) = std::fs::read_dir(data_dir) {
                 for entry in entries.flatten() {
                     let p = entry.path();
-                    if p.is_file() {
-                        if crate::fsutil::set_private_dacl(&p).is_ok() {
-                            actions.push(format!("set DACL (owner-only) {}", p.display()));
-                        }
+                    if p.is_file() && crate::fsutil::set_private_dacl(&p).is_ok() {
+                        actions.push(format!("set DACL (owner-only) {}", p.display()));
                     }
                 }
             }
