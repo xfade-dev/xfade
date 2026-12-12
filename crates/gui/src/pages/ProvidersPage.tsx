@@ -16,6 +16,16 @@ import ProviderForm from "../components/ProviderForm";
 import BackupsPanel from "../components/BackupsPanel";
 import { useConfirm } from "../components/ConfirmDialog";
 import { useToast } from "../components/Toast";
+import {
+  ChevronDownIcon,
+  ChevronRightIcon,
+  CopyIcon,
+  DownloadIcon,
+  PlusIcon,
+  RefreshIcon,
+  ZapIcon,
+} from "../components/Icons";
+import { Badge, StatusDot, type Tone } from "../components/ui";
 
 const TOOLS: { key: ToolKind; label: string }[] = [
   { key: "claude", label: "Claude Code" },
@@ -40,11 +50,11 @@ export interface ToolProbeCache {
   models: Record<string, string[]>;
 }
 
-function latencyClass(ms: number): string {
-  if (ms <= 100) return "text-cyan-700 bg-cyan-50 border-cyan-200";
-  if (ms <= 300) return "text-emerald-700 bg-emerald-50 border-emerald-200";
-  if (ms <= 800) return "text-amber-700 bg-amber-50 border-amber-200";
-  return "text-red-700 bg-red-50 border-red-200";
+function latencyTone(ms: number): Tone {
+  if (ms <= 150) return "accent";
+  if (ms <= 350) return "green";
+  if (ms <= 800) return "amber";
+  return "red";
 }
 
 export default function ProvidersPage({
@@ -100,8 +110,6 @@ export default function ProvidersPage({
   }, [refresh]);
 
   const probeOne = async (id: string) => {
-    // Official providers have no base_url — latency probe returns null and
-    // model listing uses OAuth tokens. Skip silently to avoid a false "✖ down".
     const provider = list.find((p) => p.id === id);
     if (provider && provider.base_url === null) return;
 
@@ -147,9 +155,9 @@ export default function ProvidersPage({
   const switchTo = async (id: string, direct = false) => {
     if (direct) {
       const ok = await confirm({
-        title: `Switch ${tool} to "${id}" in DIRECT mode?`,
+        title: `Switch ${tool} to "${id}" in direct mode?`,
         message:
-          "Warning: raw upstream API keys will be written to the tool's config file on disk, and TrustState will become DIRECT.",
+          "Raw upstream API keys will be written directly to the tool config file on disk, bypassing the local gateway. Trust state will change to Direct.",
         confirmLabel: "Switch (Direct)",
         destructive: true,
       });
@@ -157,7 +165,7 @@ export default function ProvidersPage({
     }
     try {
       await useProvider(tool, id, direct);
-      showToast(`Switched to ${id}${direct ? " (direct)" : ""}`, "success");
+      showToast(`Switched ${tool} to ${id}${direct ? " (direct)" : ""}`, "success");
       refresh();
       onTrustChange?.();
     } catch (e) {
@@ -168,7 +176,7 @@ export default function ProvidersPage({
   const del = async (id: string) => {
     const ok = await confirm({
       title: `Delete "${id}"?`,
-      message: `Remove provider "${id}" from ${tool}?`,
+      message: `Remove provider "${id}" from ${tool}? Its stored credentials will no longer be referenced.`,
       confirmLabel: "Delete",
       destructive: true,
     });
@@ -185,17 +193,17 @@ export default function ProvidersPage({
   const doImport = async () => {
     try {
       const p = await importProvider(tool);
-      showToast(p ? `Imported ${p.id}` : "No config to import", "success");
+      showToast(p ? `Imported ${p.id}` : "No existing tool config found to import", "success");
       refresh();
     } catch (e) {
       showToast(String(e), "error");
     }
   };
 
-  const copyModelId = async (modelId: string) => {
+  const copyModelId = async (modelId: string, label?: string) => {
     try {
       await navigator.clipboard.writeText(modelId);
-      showToast(`Copied ${modelId}`, "success");
+      showToast(`Copied ${label ?? modelId}`, "success");
     } catch {
       showToast("Clipboard unavailable", "error");
     }
@@ -212,216 +220,297 @@ export default function ProvidersPage({
   }) => {
     if (editing) {
       await updateProvider({ ...input });
+      showToast(`Updated ${input.id}`, "success");
     } else {
       await addProvider({ ...input });
+      showToast(`Added ${input.id}`, "success");
     }
     refresh();
   };
 
-  return (
-    <div>
-      <div className="flex gap-2 mb-4 flex-wrap">
-        {TOOLS.map((t) => (
-          <button
-            key={t.key}
-            onClick={() => setTool(t.key)}
-            className={`px-3 py-1.5 rounded text-sm ${
-              tool === t.key ? "bg-gray-900 text-white" : "bg-white border"
-            }`}
-          >
-            {t.label}
-          </button>
-        ))}
-      </div>
+  const activeToolLabel = TOOLS.find((t) => t.key === tool)?.label ?? tool;
 
-      <div className="flex items-center justify-between mb-3">
-        <div className="flex items-center gap-2">
-          <h2 className="text-lg font-semibold">
-            Providers <span className="text-gray-400 text-sm">({tool})</span>
-          </h2>
-          {directMode && (
-            <span className="text-[11px] px-2 py-0.5 rounded border bg-amber-50 text-amber-700 border-amber-200 font-medium">
-              DIRECT MODE
-            </span>
-          )}
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <div className="flex items-center gap-2.5">
+            <h1 className="text-xl font-semibold tracking-tight text-[var(--ink-primary)]">
+              Providers
+            </h1>
+            <Badge mono tone="neutral">
+              {tool}
+            </Badge>
+            {directMode && <Badge tone="amber">Direct mode</Badge>}
+          </div>
+          <p className="text-[13px] text-[var(--ink-muted)] mt-0.5">
+            Manage API upstreams and active routing mode for {activeToolLabel}.
+          </p>
         </div>
-        <div className="flex gap-2">
+
+        <div className="flex items-center gap-2">
           <button
-            className="px-3 py-1.5 text-sm rounded border bg-white disabled:opacity-40"
+            type="button"
+            className="btn-secondary"
             disabled={list.length === 0}
             onClick={probeAll}
           >
-            Probe All
+            <RefreshIcon size={13} />
+            <span>Probe all</span>
+          </button>
+          <button type="button" className="btn-secondary" onClick={doImport}>
+            <DownloadIcon size={13} />
+            <span>Import</span>
           </button>
           <button
-            className="px-3 py-1.5 text-sm rounded border bg-white"
-            onClick={doImport}
-          >
-            Import from tool
-          </button>
-          <button
-            className="px-3 py-1.5 text-sm rounded bg-gray-900 text-white"
+            type="button"
+            className="btn-primary"
             onClick={() => {
               setEditing(null);
               setFormOpen(true);
             }}
           >
-            Add
+            <PlusIcon size={14} />
+            <span>Add provider</span>
           </button>
         </div>
       </div>
 
-      {loading ? (
-        <div className="text-gray-400 text-sm">Loading…</div>
-      ) : list.length === 0 ? (
-        <div className="text-gray-400 text-sm">No providers</div>
-      ) : (
-        <table className="w-full text-sm">
-          <thead className="text-left text-gray-400 border-b">
-            <tr>
-              <th className="py-2 pr-2"></th>
-              <th className="py-2 pr-2">Name</th>
-              <th className="py-2 pr-2">Base URL</th>
-              <th className="py-2 pr-2">Health / Catalog</th>
-              <th className="py-2 pr-2 text-right">Actions</th>
-            </tr>
-          </thead>
-          <tbody>
-            {list.map((p) => {
-              const lat = latencies[p.id];
-              const models = modelCache[p.id];
-              const isProbingModels = probingModels[p.id];
-              return (
-                <tr key={`${p.tool}/${p.id}`} className="border-b last:border-0">
-                  <td className="py-2 pr-2">{p.is_active ? "✅" : ""}</td>
-                  <td className="py-2 pr-2">
-                    <div className="font-mono">{p.id}</div>
-                    <div className="flex gap-1 mt-0.5">
-                      {p.base_url === null && (
-                        <span className="text-[10px] px-1.5 py-0.2 rounded bg-gray-100 text-gray-600">
-                          official
-                        </span>
-                      )}
-                      {p.protocol && (
-                        <span className="text-[10px] px-1.5 py-0.2 rounded bg-gray-100 text-gray-600">
-                          {p.protocol.toLowerCase()}
-                        </span>
-                      )}
-                    </div>
-                  </td>
-                  <td className="py-2 pr-2 text-gray-600">
-                    {p.base_url ?? "(official)"}
-                  </td>
-                  <td className="py-2 pr-2">
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      {lat?.status === "probing" && (
-                        <span className="text-xs text-gray-400">probing…</span>
-                      )}
-                      {lat?.status === "ok" && (
-                        <span
-                          className={`text-xs px-1.5 py-0.5 rounded border font-mono ${latencyClass(
-                            lat.ms
-                          )}`}
+      {/* Tool rail */}
+      <div className="console-well p-1 flex flex-wrap gap-1">
+        {TOOLS.map((t) => {
+          const active = tool === t.key;
+          return (
+            <button
+              key={t.key}
+              type="button"
+              onClick={() => setTool(t.key)}
+              className={`px-3 py-1.5 rounded-md text-[13px] font-medium transition-colors ${
+                active
+                  ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-sm"
+                  : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+              }`}
+            >
+              {t.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Providers table */}
+      <div className="console-panel overflow-hidden">
+        {loading ? (
+          <div className="p-8 text-center text-[13px] text-[var(--ink-muted)]">
+            Loading providers…
+          </div>
+        ) : list.length === 0 ? (
+          <div className="p-10 text-center space-y-3">
+            <div className="text-[14px] font-medium text-[var(--ink-primary)]">
+              No providers configured for {activeToolLabel}
+            </div>
+            <p className="text-[13px] text-[var(--ink-muted)] max-w-md mx-auto">
+              Import your existing {activeToolLabel} configuration or add an API provider to start switching.
+            </p>
+            <div className="flex justify-center gap-2 pt-1">
+              <button type="button" className="btn-secondary" onClick={doImport}>
+                Import from tool
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => {
+                  setEditing(null);
+                  setFormOpen(true);
+                }}
+              >
+                Add provider
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-[13px] border-collapse">
+              <thead>
+                <tr className="border-b border-[var(--border)] bg-[var(--bg-subtle)]/60 text-left text-xs font-medium text-[var(--ink-muted)]">
+                  <th className="py-2.5 pl-4 pr-3 w-24">Status</th>
+                  <th className="py-2.5 pr-4">Provider</th>
+                  <th className="py-2.5 pr-4">Endpoint</th>
+                  <th className="py-2.5 pr-4">Health &amp; catalog</th>
+                  <th className="py-2.5 pl-2 pr-4 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border)]">
+                {list.map((p) => {
+                  const lat = latencies[p.id];
+                  const models = modelCache[p.id];
+                  const isProbingModels = probingModels[p.id];
+                  const expanded = expandedModelsFor === p.id;
+                  return (
+                    <tr
+                      key={`${p.tool}/${p.id}`}
+                      className={`transition-colors ${
+                        p.is_active
+                          ? "bg-[var(--accent-soft)]/35"
+                          : "hover:bg-[var(--bg-hover)]/70"
+                      }`}
+                    >
+                      <td className="py-3 pl-4 pr-3 align-top">
+                        {p.is_active ? (
+                          <Badge tone="green">
+                            <StatusDot tone="green" />
+                            <span>Active</span>
+                          </Badge>
+                        ) : (
+                          <span className="inline-flex items-center gap-1.5 text-xs text-[var(--ink-muted)] pl-1">
+                            <StatusDot tone="idle" />
+                            <span>Standby</span>
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-3 pr-4 align-top">
+                        <div className="font-mono font-medium text-[var(--ink-primary)]">
+                          {p.id}
+                        </div>
+                        <div className="flex items-center gap-1.5 mt-1">
+                          {p.base_url === null && <Badge tone="neutral">official</Badge>}
+                          {p.protocol && (
+                            <Badge mono tone="neutral">
+                              {p.protocol.toLowerCase()}
+                            </Badge>
+                          )}
+                        </div>
+                      </td>
+                      <td className="py-3 pr-4 align-top">
+                        <div
+                          className="font-mono text-xs text-[var(--ink-secondary)] max-w-[260px] truncate"
+                          title={p.base_url ?? "Official first-party login"}
                         >
-                          ⚡ {lat.ms}ms
-                        </span>
-                      )}
-                      {lat?.status === "down" && (
-                        <span className="text-xs px-1.5 py-0.5 rounded border bg-red-50 text-red-700 border-red-200">
-                          ✖ down
-                        </span>
-                      )}
-                      {models && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setExpandedModelsFor((cur) => (cur === p.id ? null : p.id))
-                          }
-                          title="Click to inspect and copy probed models"
-                          className="text-xs px-1.5 py-0.5 rounded border bg-gray-50 hover:bg-gray-100 text-gray-700 border-gray-200 font-mono"
-                        >
-                          {models.length} models {expandedModelsFor === p.id ? "▾" : "▸"}
-                        </button>
-                      )}
-                      {isProbingModels && !models && (
-                        <span className="text-xs text-gray-400">models…</span>
-                      )}
-                    </div>
-                    {expandedModelsFor === p.id && models && models.length > 0 && (
-                      <div className="mt-2 p-2 rounded border bg-gray-50 max-h-36 overflow-y-auto space-y-1">
-                        <div className="flex items-center justify-between text-[11px] text-gray-500 pb-1 border-b">
-                          <span>Click a model ID to copy</span>
+                          {p.base_url ?? "Official login"}
+                        </div>
+                      </td>
+                      <td className="py-3 pr-4 align-top">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          {lat?.status === "probing" && (
+                            <span className="text-xs text-[var(--ink-muted)]">Probing…</span>
+                          )}
+                          {lat?.status === "ok" && (
+                            <Badge mono tone={latencyTone(lat.ms)}>
+                              <ZapIcon size={11} />
+                              <span>{lat.ms}ms</span>
+                            </Badge>
+                          )}
+                          {lat?.status === "down" && <Badge tone="red">Unreachable</Badge>}
+                          {models && (
+                            <button
+                              type="button"
+                              onClick={() => setExpandedModelsFor(expanded ? null : p.id)}
+                              title="Inspect and copy probed model IDs"
+                              className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-mono font-medium rounded-md border border-[var(--border)] bg-[var(--bg-subtle)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:border-[var(--border-strong)] transition-colors"
+                            >
+                              <span>{models.length} models</span>
+                              {expanded ? (
+                                <ChevronDownIcon size={11} />
+                              ) : (
+                                <ChevronRightIcon size={11} />
+                              )}
+                            </button>
+                          )}
+                          {isProbingModels && !models && (
+                            <span className="text-xs text-[var(--ink-muted)]">Catalog…</span>
+                          )}
+                          {!lat && !models && !isProbingModels && (
+                            <span className="text-xs text-[var(--ink-muted)]">—</span>
+                          )}
+                        </div>
+                        {expanded && models && models.length > 0 && (
+                          <div className="mt-2.5 p-2.5 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)]/70 max-h-40 overflow-y-auto space-y-2">
+                            <div className="flex items-center justify-between text-[11px] text-[var(--ink-muted)] pb-1.5 border-b border-[var(--border)]">
+                              <span>Click any model ID to copy</span>
+                              <button
+                                type="button"
+                                className="inline-flex items-center gap-1 font-medium text-[var(--accent-ink)] hover:underline"
+                                onClick={() =>
+                                  void copyModelId(models.join("\n"), `${models.length} models`)
+                                }
+                              >
+                                <CopyIcon size={11} />
+                                <span>Copy all</span>
+                              </button>
+                            </div>
+                            <div className="flex flex-wrap gap-1">
+                              {models.map((m) => (
+                                <button
+                                  key={m}
+                                  type="button"
+                                  onClick={() => void copyModelId(m)}
+                                  className="text-[11px] px-2 py-0.5 rounded-md bg-[var(--bg-surface)] border border-[var(--border)] hover:border-[var(--accent)] text-[var(--ink-primary)] font-mono transition-colors"
+                                >
+                                  {m}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-3 pl-2 pr-4 align-top text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1">
+                          {p.base_url !== null && (
+                            <button
+                              type="button"
+                              className="btn-ghost"
+                              onClick={() => probeOne(p.id)}
+                            >
+                              Probe
+                            </button>
+                          )}
+                          {!p.is_active && (
+                            <>
+                              <button
+                                type="button"
+                                className="px-2.5 py-1 text-xs font-medium rounded-md bg-[var(--accent)] text-white dark:text-[#0b1117] hover:bg-[var(--accent-hover)] transition-colors"
+                                onClick={() => switchTo(p.id, false)}
+                              >
+                                Switch
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-ghost text-amber-700 dark:text-amber-300"
+                                onClick={() => switchTo(p.id, true)}
+                                title="Write raw API key to tool config (bypasses proxy)"
+                              >
+                                Direct
+                              </button>
+                            </>
+                          )}
                           <button
                             type="button"
-                            className="text-blue-600 hover:underline"
-                            onClick={() => void copyModelId(models.join("\n"))}
+                            className="btn-ghost"
+                            onClick={() => {
+                              setEditing(p);
+                              setFormOpen(true);
+                            }}
                           >
-                            Copy all
+                            Edit
                           </button>
-                        </div>
-                        <div className="flex flex-wrap gap-1 pt-1">
-                          {models.map((m) => (
+                          {!p.is_active && (
                             <button
-                              key={m}
                               type="button"
-                              onClick={() => void copyModelId(m)}
-                              className="text-[11px] px-1.5 py-0.5 rounded bg-white border hover:border-blue-400 font-mono"
+                              className="btn-ghost text-[var(--danger)]"
+                              onClick={() => del(p.id)}
                             >
-                              {m}
+                              Delete
                             </button>
-                          ))}
+                          )}
                         </div>
-                      </div>
-                    )}
-                  </td>
-                  <td className="py-2 pr-2 text-right space-x-1 whitespace-nowrap">
-                    <button
-                      className="text-xs px-2 py-0.5 rounded border"
-                      onClick={() => probeOne(p.id)}
-                    >
-                      Probe
-                    </button>
-                    {!p.is_active && (
-                      <>
-                        <button
-                          className="text-xs px-2 py-0.5 rounded border bg-gray-900 text-white border-gray-900"
-                          onClick={() => switchTo(p.id, false)}
-                        >
-                          Switch
-                        </button>
-                        <button
-                          className="text-xs px-2 py-0.5 rounded border text-amber-700 border-amber-300"
-                          onClick={() => switchTo(p.id, true)}
-                          title="Write raw API key to tool config (bypasses proxy)"
-                        >
-                          Direct
-                        </button>
-                      </>
-                    )}
-                    <button
-                      className="text-xs px-2 py-0.5 rounded border"
-                      onClick={() => {
-                        setEditing(p);
-                        setFormOpen(true);
-                      }}
-                    >
-                      Edit
-                    </button>
-                    {!p.is_active && (
-                      <button
-                        className="text-xs px-2 py-0.5 rounded border text-red-600"
-                        onClick={() => del(p.id)}
-                      >
-                        Delete
-                      </button>
-                    )}
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
 
       <BackupsPanel
         tool={tool}

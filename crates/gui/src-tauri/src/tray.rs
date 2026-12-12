@@ -66,8 +66,46 @@ fn toggle_main_window(app: &AppHandle) {
 
 type ToolProviderMenuData = (ToolKind, Vec<xfade_core::models::Provider>, Option<String>);
 
+/// Signature of the dynamic tray-menu content. The menu is rebuilt (and
+/// re-installed via `set_menu`) only when this changes. Rebuilding it on a
+/// fixed timer regardless of content is a known source of Windows tray-menu
+/// click glitches: replacing the native `HMENU` while the user is opening or
+/// clicking the menu can drop the selection.
+fn menu_signature(
+    status: &ProxyStatus,
+    autostart: bool,
+    tool_data: &[ToolProviderMenuData],
+) -> String {
+    let mut sig = format!(
+        "{}|{}|{}|{}|{}|{}|{}",
+        status.running,
+        status.managed,
+        status.auth_enabled,
+        status.auth_error,
+        status.host.as_deref().unwrap_or(""),
+        status.port.map(|p| p.to_string()).unwrap_or_default(),
+        autostart,
+    );
+    for (tool, providers, current) in tool_data {
+        sig.push('|');
+        sig.push_str(tool.as_str());
+        sig.push(':');
+        sig.push_str(current.as_deref().unwrap_or(""));
+        for p in providers {
+            sig.push(',');
+            sig.push_str(&p.id);
+        }
+    }
+    sig
+}
+
+fn last_menu_signature() -> &'static std::sync::Mutex<Option<String>> {
+    static LAST: std::sync::OnceLock<std::sync::Mutex<Option<String>>> = std::sync::OnceLock::new();
+    LAST.get_or_init(|| std::sync::Mutex::new(None))
+}
+
 /// Query the daemon status, autostart state, and provider list off the async
-/// executor, then rebuild the tray menu in place.
+/// executor, then rebuild the tray menu in place **if its content changed**.
 async fn refresh_menu(app: &AppHandle) {
     let status = daemon_ctl::status_from_config().await;
     let core = app.state::<AppState>().core.clone();
@@ -88,6 +126,19 @@ async fn refresh_menu(app: &AppHandle) {
     else {
         return;
     };
+
+    // Skip rebuilding the native menu when nothing visible changed.
+    let sig = menu_signature(&status, autostart, &tool_data);
+    {
+        let mut last = last_menu_signature()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if last.as_deref() == Some(sig.as_str()) {
+            return;
+        }
+        *last = Some(sig);
+    }
+
     let Ok(menu) = build_menu(app, &status, autostart, &tool_data) else {
         return;
     };
@@ -141,8 +192,8 @@ fn build_menu(
     )?;
     let sep1 = PredefinedMenuItem::separator(app)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
-    let show = MenuItem::with_id(app, "show", "Show window", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit GUI", true, None::<&str>)?;
+    let show = MenuItem::with_id(app, "show", "Open Xfade", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit Xfade", true, None::<&str>)?;
     let provider_submenus: Vec<Submenu<Wry>> = tool_data
         .iter()
         .map(|(tool, providers, current_id)| {
@@ -249,7 +300,19 @@ fn on_menu_event(app: &AppHandle, e: MenuEvent) {
             });
         }
         "quit" => {
-            app.exit(0);
+            // Exit immediately instead of relying on the event loop to pump
+            // `RunEvent::ExitRequested`. On Windows the tray menu selection is
+            // dispatched synchronously from inside `TrackPopupMenu`'s nested
+            // modal loop, so an `app.exit(0)` request only takes effect once the
+            // outer event loop next runs — which made "Quit" appear to do
+            // nothing. Exit the process directly here.
+            //
+            // Do NOT call `cleanup_before_exit()` first: it clears the tray
+            // icons, and we are still on the stack of that tray's `HMENU`
+            // dispatch. A background `xfade serve` the user started stays
+            // running by design (use "Stop proxy" to stop it); the OS reclaims
+            // the GUI process's own resources.
+            std::process::exit(0);
         }
         s if s.starts_with("use:") => {
             let parts: Vec<&str> = s.splitn(3, ':').collect();
@@ -293,6 +356,65 @@ mod tests {
         assert_eq!(
             format_status_label(&s),
             "Running 127.0.0.1:24860 (auth mismatch)"
+        );
+    }
+
+    fn running(port: u16) -> ProxyStatus {
+        ProxyStatus {
+            running: true,
+            managed: true,
+            port: Some(port),
+            host: Some("127.0.0.1".into()),
+            auth_enabled: false,
+            auth_error: false,
+            circuits: vec![],
+        }
+    }
+
+    fn tool_data(current: Option<&str>) -> Vec<ToolProviderMenuData> {
+        vec![(
+            ToolKind::ClaudeCode,
+            vec![
+                xfade_core::models::Provider::new(
+                    "glm",
+                    ToolKind::ClaudeCode,
+                    Some("http://gw".into()),
+                ),
+                xfade_core::models::Provider::new(
+                    "kimi",
+                    ToolKind::ClaudeCode,
+                    Some("http://gw2".into()),
+                ),
+            ],
+            current.map(|s| s.to_string()),
+        )]
+    }
+
+    #[test]
+    fn menu_signature_is_stable_for_identical_state() {
+        // The 5s poll must not rebuild the native menu when nothing changed.
+        let a = menu_signature(&running(24860), false, &tool_data(Some("glm")));
+        let b = menu_signature(&running(24860), false, &tool_data(Some("glm")));
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn menu_signature_changes_on_observable_state() {
+        let base = menu_signature(&running(24860), false, &tool_data(Some("glm")));
+        // run state / port
+        assert_ne!(
+            base,
+            menu_signature(&running(24999), false, &tool_data(Some("glm")))
+        );
+        // autostart
+        assert_ne!(
+            base,
+            menu_signature(&running(24860), true, &tool_data(Some("glm")))
+        );
+        // active provider (checkmark moves)
+        assert_ne!(
+            base,
+            menu_signature(&running(24860), false, &tool_data(Some("kimi")))
         );
     }
 }

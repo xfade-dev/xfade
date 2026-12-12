@@ -8,7 +8,6 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
     Frame,
 };
-use std::sync::OnceLock;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use xfade_core::store::db::StatsRow;
 use xfade_core::ToolKind;
@@ -35,6 +34,15 @@ pub const DUAL_PANE_MIN_WIDTH: u16 = 70;
 pub const DUAL_PANE_MIN_HEIGHT: u16 = 18;
 
 pub fn draw(f: &mut Frame, app: &App, stats: &[StatsRow]) {
+    draw_with_theme(f, app, stats, gradient_mode());
+}
+
+fn draw_with_theme(f: &mut Frame, app: &App, stats: &[StatsRow], mode: GradientMode) {
+    draw_content(f, app, stats, mode);
+    apply_theme(f.buffer_mut(), mode);
+}
+
+fn draw_content(f: &mut Frame, app: &App, stats: &[StatsRow], mode: GradientMode) {
     let area = f.area();
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
         draw_too_small(f, area);
@@ -51,12 +59,15 @@ pub fn draw(f: &mut Frame, app: &App, stats: &[StatsRow]) {
         ])
         .split(area);
 
-    draw_fader(f, app, stats, chunks[0]);
+    draw_fader(f, app, stats, chunks[0], mode);
 
     if area.width >= DUAL_PANE_MIN_WIDTH && area.height >= DUAL_PANE_MIN_HEIGHT {
         let cols = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
+            .constraints([
+                Constraint::Length((chunks[1].width as u32 * 38 / 100).clamp(30, 50) as u16),
+                Constraint::Min(1),
+            ])
             .split(chunks[1]);
 
         draw_list(f, app, stats, cols[0]);
@@ -102,22 +113,43 @@ fn draw_too_small(f: &mut Frame, area: Rect) {
     f.render_widget(paragraph, area);
 }
 
-/// Mini tab bar over all tools; the current one is inverted.
-fn tool_tabs(app: &App) -> Line<'static> {
-    let spans = ToolKind::ALL
-        .iter()
-        .map(|t| {
-            let style = if *t == app.tool {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::DarkGray)
-            };
-            Span::styled(format!(" {} ", t.as_str()), style)
-        })
-        .collect::<Vec<_>>();
+fn tool_tabs(app: &App, width: u16) -> Line<'static> {
+    let tools = ToolKind::ALL;
+    let tab_width = |t: &ToolKind| display_width(t.as_str()) + 2;
+    let total: usize = tools.iter().map(tab_width).sum();
+    let (mut start, mut end) = (0, tools.len());
+    if total > width as usize {
+        let selected = tools.iter().position(|t| *t == app.tool).unwrap_or(0);
+        start = selected;
+        end = selected + 1;
+        let available = width.saturating_sub(4) as usize;
+        let mut used = tab_width(&tools[selected]);
+        while start > 0 && used + tab_width(&tools[start - 1]) <= available {
+            start -= 1;
+            used += tab_width(&tools[start]);
+        }
+        while end < tools.len() && used + tab_width(&tools[end]) <= available {
+            used += tab_width(&tools[end]);
+            end += 1;
+        }
+    }
+    let mut spans = Vec::new();
+    if start > 0 {
+        spans.push(Span::styled("‹ ", Style::default().fg(Color::DarkGray)));
+    }
+    for t in &tools[start..end] {
+        let style = if *t == app.tool {
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        spans.push(Span::styled(format!(" {} ", t.as_str()), style));
+    }
+    if end < tools.len() {
+        spans.push(Span::styled(" ›", Style::default().fg(Color::DarkGray)));
+    }
     Line::from(spans)
 }
 
@@ -125,18 +157,17 @@ mod dashboard;
 mod fader;
 mod forms;
 mod routing;
+mod theme;
 
 use dashboard::*;
 use fader::*;
 use forms::*;
 use routing::*;
+use theme::*;
 
 fn keycap_line(pairs: &[(&str, &str)]) -> Line<'static> {
-    let mode = gradient_mode();
-    let total_keys: usize = pairs.iter().map(|(k, _)| k.split('/').count()).sum();
     let mut spans = Vec::with_capacity(pairs.len() * 4);
     let dim_style = Style::default().fg(Color::DarkGray);
-    let mut key_idx = 0usize;
 
     for (i, (key, desc)) in pairs.iter().enumerate() {
         if i > 0 {
@@ -146,16 +177,9 @@ fn keycap_line(pairs: &[(&str, &str)]) -> Line<'static> {
             if j > 0 {
                 spans.push(Span::styled("/", dim_style));
             }
-            let t = if total_keys <= 1 {
-                0.0
-            } else {
-                key_idx as f32 / (total_keys - 1) as f32
-            };
-            key_idx += 1;
-
             let is_single_lower = part.len() == 1 && part.chars().all(|c| c.is_ascii_lowercase());
             let mut style = Style::default()
-                .fg(gradient_color(mode, t, 1.0))
+                .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD);
             if is_single_lower {
                 style = style.add_modifier(Modifier::UNDERLINED);
@@ -286,16 +310,28 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             ("q", "quit"),
         ])
     };
-    let mut lines = vec![hint_line];
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(0),
+            Constraint::Length(u16::from(app.message.is_some())),
+        ])
+        .split(area);
+    f.render_widget(
+        Paragraph::new(hint_line).wrap(Wrap { trim: false }),
+        rows[0],
+    );
     if let Some(m) = &app.message {
-        lines.push(Line::from(Span::styled(
-            m.clone(),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        )));
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                m.clone(),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            rows[1],
+        );
     }
-    f.render_widget(Paragraph::new(lines), area);
 }
 
 fn draw_backups_overlay(f: &mut Frame, app: &App, area: Rect) {

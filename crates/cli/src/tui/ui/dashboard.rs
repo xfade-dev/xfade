@@ -31,7 +31,7 @@ pub(super) fn draw_list(f: &mut Frame, app: &App, stats: &[StatsRow], area: Rect
     let border_color = if list_focused {
         Color::Cyan
     } else {
-        Color::DarkGray
+        BORDER_COLOR
     };
     let list_block = Block::default()
         .borders(Borders::ALL)
@@ -111,12 +111,16 @@ pub(super) fn draw_list(f: &mut Frame, app: &App, stats: &[StatsRow], area: Rect
                     Style::default().fg(color),
                 ));
             }
+            if i == app.selected {
+                for span in &mut spans {
+                    span.style = span.style.fg(Color::Cyan);
+                }
+            }
             let line = Line::from(spans);
-            // Selection uses reverse video: the canonical, theme-independent
-            // signal that survives monochrome and color-blindness (a fg-only
-            // color does not). Active providers keep the `*` mark + green fg.
             let style = if i == app.selected {
-                Style::default().add_modifier(Modifier::REVERSED)
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD | Modifier::REVERSED)
             } else if p.is_active {
                 Style::default().fg(Color::Green)
             } else {
@@ -134,15 +138,30 @@ pub(super) fn draw_provider_details(f: &mut Frame, app: &App, area: Rect) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Color::DarkGray))
-        .title(match app.selected_provider() {
-            Some(p) => format!(" Provider Details: {} ", p.id),
-            None => " Provider Details ".to_string(),
-        });
+        .border_style(Style::default().fg(BORDER_COLOR))
+        .title(Line::styled(
+            match app.selected_provider() {
+                Some(p) => format!(" Provider Details: {} ", p.id),
+                None => " Provider Details ".to_string(),
+            },
+            Style::default()
+                .fg(Color::Gray)
+                .add_modifier(Modifier::BOLD),
+        ));
 
     let Some(p) = app.selected_provider() else {
-        let p = Paragraph::new("No provider selected.").block(block);
-        f.render_widget(p, area);
+        let lines = vec![
+            Line::from("Select a provider to inspect its connection."),
+            Line::from(""),
+            Line::from("Add with [a] or import your tool config with [i]."),
+        ];
+        f.render_widget(
+            Paragraph::new(lines)
+                .style(Style::default().fg(Color::DarkGray))
+                .wrap(Wrap { trim: true })
+                .block(block),
+            area,
+        );
         return;
     };
 
@@ -261,16 +280,14 @@ pub(super) fn draw_gateway_metrics(f: &mut Frame, app: &App, stats: &[StatsRow],
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Color::DarkGray))
-        .title(" Gateway & Traffic Health ");
+        .border_style(Style::default().fg(BORDER_COLOR))
+        .title(Line::styled(
+            " Gateway & Traffic Health ",
+            Style::default()
+                .fg(Color::Gray)
+                .add_modifier(Modifier::BOLD),
+        ));
 
-    let Some(p) = app.selected_provider() else {
-        let p = Paragraph::new("No provider selected.").block(block);
-        f.render_widget(p, area);
-        return;
-    };
-
-    let maybe_stat = stats.iter().find(|r| r.group == p.id);
     let mut lines = Vec::new();
 
     // Trust badge line
@@ -295,6 +312,19 @@ pub(super) fn draw_gateway_metrics(f: &mut Frame, app: &App, stats: &[StatsRow],
         ),
     ]));
 
+    let Some(p) = app.selected_provider() else {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "  Traffic appears here after your first gateway request.",
+            Style::default().fg(Color::DarkGray),
+        )));
+        f.render_widget(
+            Paragraph::new(lines).wrap(Wrap { trim: true }).block(block),
+            area,
+        );
+        return;
+    };
+    let maybe_stat = stats.iter().find(|r| r.group == p.id);
     let open_for_tool = app
         .runtime_snapshot
         .as_ref()

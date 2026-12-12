@@ -12,6 +12,15 @@ import { circuitBadge } from "../observability";
 import RoutesEditor from "../components/RoutesEditor";
 import ModelMapEditor from "../components/ModelMapEditor";
 import { useToast } from "../components/Toast";
+import {
+  AlertTriangleIcon,
+  PlayIcon,
+  RefreshIcon,
+  SquareIcon,
+} from "../components/Icons";
+import { Badge, SegmentedControl, StatusDot, Switch } from "../components/ui";
+
+type ProxyTab = "overview" | "routes" | "matrix";
 
 const FLAG_ITEMS: {
   key: keyof ProxyFlagsDto;
@@ -20,32 +29,33 @@ const FLAG_ITEMS: {
 }[] = [
   {
     key: "routing_v2_exec",
-    label: "Tier Routing v2 Execution",
+    label: "Tier Routing v2 execution",
     description:
-      "Execute per-tool tier matrix & model overrides authoritatively (disable to fall back to legacy route order).",
+      "Execute per-tool tier matrix and model overrides authoritatively instead of static route order.",
   },
   {
     key: "smart_enabled",
     label: "Smart Fader",
     description:
-      "Route light intents (error triage, checks, small edits) local-first and heavy intents cloud-first.",
+      "Route lightweight tasks (triage, checks, small edits) local-first and heavy refactors cloud-first.",
   },
   {
     key: "failover_4xx",
-    label: "4xx Failover",
+    label: "4xx failover",
     description:
-      "Fail over to fallback providers on qualifying 4xx responses (401/403/model rejection) in addition to 429/5xx.",
+      "Fail over to backup providers on qualifying 4xx errors (401, 403, model rejection) in addition to 429 and 5xx.",
   },
   {
     key: "handover_auto_inject",
-    label: "Handover Auto-Inject",
+    label: "Handover auto-inject",
     description:
-      "Automatically inject handover context summaries into the next request after a mid-session model switch.",
+      "Inject compact session context automatically on the next request after switching models mid-session.",
   },
 ];
 
 export default function ProxyPage({ onStatusChange }: { onStatusChange?: () => void }) {
   const { showToast } = useToast();
+  const [subTab, setSubTab] = useState<ProxyTab>("overview");
   const [host, setHost] = useState("127.0.0.1");
   const [port, setPort] = useState(24860);
   const [authToken, setAuthToken] = useState("");
@@ -84,7 +94,7 @@ export default function ProxyPage({ onStatusChange }: { onStatusChange?: () => v
       const updated = await setProxyFlags(payload);
       setFlags(updated);
       const label = FLAG_ITEMS.find((i) => i.key === key)?.label ?? key;
-      showToast(`${label}: ${nextValue ? "ON" : "OFF"} (immediate)`, "success");
+      showToast(`${label}: ${nextValue ? "On" : "Off"}`, "success");
     } catch (e) {
       showToast(String(e), "error");
     } finally {
@@ -97,7 +107,7 @@ export default function ProxyPage({ onStatusChange }: { onStatusChange?: () => v
     try {
       const s = await proxyStart(host, port, authToken.trim() || null);
       setStatus(s);
-      showToast(`Proxy started :${port}`, "success");
+      showToast(`Proxy started on :${port}`, "success");
       onStatusChange?.();
     } catch (e) {
       showToast(String(e), "error");
@@ -139,195 +149,276 @@ export default function ProxyPage({ onStatusChange }: { onStatusChange?: () => v
   const authError = status?.auth_error ?? false;
 
   return (
-    <div className="space-y-4">
-      <div className="border rounded p-4 bg-white">
-        <h2 className="text-lg font-semibold mb-3">Local proxy</h2>
-        <div className="flex items-center gap-3 flex-wrap">
-          <div>
-            <label className="block text-xs text-gray-500">Host</label>
-            <input
-              className="border rounded px-2 py-1 text-sm w-32"
-              value={host}
-              disabled={running}
-              onChange={(e) => setHost(e.target.value)}
-            />
-          </div>
-          <div>
-            <label className="block text-xs text-gray-500">Port</label>
-            <input
-              className="border rounded px-2 py-1 text-sm w-20"
-              type="number"
-              value={port}
-              disabled={running}
-              onChange={(e) => setPort(Number(e.target.value))}
-            />
-          </div>
-          <div className="flex-1 min-w-[180px]">
-            <label className="block text-xs text-gray-500">Auth Token (optional)</label>
-            <input
-              className="border rounded px-2 py-1 text-sm w-full"
-              type="password"
-              value={authToken}
-              disabled={running}
-              onChange={(e) => setAuthToken(e.target.value)}
-              placeholder="(no auth check if unset)"
-            />
-          </div>
-          <div className="self-end flex gap-2">
-            {running ? (
-              <>
-                <button
-                  className="px-3 py-1.5 text-sm rounded border bg-white hover:bg-gray-50 disabled:opacity-40"
-                  disabled={!managed || busy}
-                  onClick={restart}
-                  title={
-                    managed
-                      ? "Restart OS daemon"
-                      : "External proxy process cannot be restarted from GUI"
-                  }
-                >
-                  Restart
-                </button>
-                <button
-                  className="px-4 py-1.5 text-sm rounded bg-red-600 text-white disabled:opacity-40"
-                  disabled={!managed || busy}
-                  onClick={stop}
-                  title={
-                    managed
-                      ? "Stop OS daemon"
-                      : "External proxy process was started outside OS service"
-                  }
-                >
-                  Stop
-                </button>
-              </>
+    <div className="space-y-5">
+      {/* Page header */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <div className="flex items-center gap-2.5">
+            <h1 className="text-xl font-semibold tracking-tight text-[var(--ink-primary)]">
+              Local proxy
+            </h1>
+            {!running ? (
+              <Badge tone="neutral">
+                <StatusDot tone="idle" />
+                <span>Stopped</span>
+              </Badge>
+            ) : authError ? (
+              <Badge tone="amber">
+                <StatusDot tone="amber" />
+                <span>Auth mismatch</span>
+              </Badge>
             ) : (
+              <Badge tone="green" mono>
+                <StatusDot tone="green" pulse />
+                <span>
+                  {status?.host}:{status?.port}
+                  {status?.auth_enabled ? " (auth)" : ""}
+                  {managed ? "" : " external"}
+                </span>
+              </Badge>
+            )}
+          </div>
+          <p className="text-[13px] text-[var(--ink-muted)] mt-0.5">
+            Control the local gateway daemon, live routing switches, failover chains, and tier matrix.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2">
+          {running ? (
+            <>
               <button
-                className="px-4 py-1.5 text-sm rounded bg-emerald-600 text-white disabled:opacity-40"
-                disabled={busy}
-                onClick={start}
+                type="button"
+                className="btn-secondary"
+                disabled={!managed || busy}
+                onClick={restart}
+                title={
+                  managed
+                    ? "Restart managed OS daemon"
+                    : "External proxy process cannot be restarted from Xfade"
+                }
               >
-                Start
+                <RefreshIcon size={13} className={busy ? "animate-spin" : ""} />
+                <span>Restart</span>
               </button>
+              <button
+                type="button"
+                className="btn-danger"
+                disabled={!managed || busy}
+                onClick={stop}
+                title={
+                  managed
+                    ? "Stop managed OS daemon"
+                    : "External proxy process was started outside OS service"
+                }
+              >
+                <SquareIcon size={11} />
+                <span>Stop</span>
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="btn-primary"
+              disabled={busy}
+              onClick={start}
+            >
+              <PlayIcon size={12} />
+              <span>Start proxy</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Auth mismatch alert banner */}
+      {running && authError && (
+        <div className="rounded-lg border border-amber-500/35 bg-[var(--warning-soft)] px-4 py-3 flex items-start gap-3 text-[13px] text-amber-800 dark:text-amber-200">
+          <AlertTriangleIcon size={16} className="shrink-0 mt-0.5 text-amber-500" />
+          <div>
+            <div className="font-medium">
+              Running on {status?.host}:{status?.port} — auth token mismatch
+            </div>
+            <div className="text-xs opacity-85 mt-0.5">
+              The daemon rejected the token in <code className="font-mono">daemon.json</code> /{" "}
+              <code className="font-mono">auth_token</code>. Restart the managed daemon or align the configured bearer token.
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Sub-navigation bar */}
+      <div className="flex items-center justify-between gap-3 flex-wrap">
+        <SegmentedControl
+          value={subTab}
+          onChange={setSubTab}
+          options={[
+            { value: "overview", label: "Overview & behavior" },
+            { value: "routes", label: "Failover routes" },
+            { value: "matrix", label: "Routing matrix" },
+          ]}
+        />
+      </div>
+
+      {subTab === "overview" && (
+        <div className="space-y-4">
+          {/* Listener parameters */}
+          <div className="console-panel p-4">
+            <div className="text-[13px] font-semibold text-[var(--ink-primary)] mb-3">
+              Listener configuration
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+              <div className="sm:col-span-4">
+                <label className="block text-xs text-[var(--ink-muted)] mb-1">Host</label>
+                <input
+                  className="console-input w-full font-mono"
+                  value={host}
+                  disabled={running}
+                  onChange={(e) => setHost(e.target.value)}
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block text-xs text-[var(--ink-muted)] mb-1">Port</label>
+                <input
+                  className="console-input w-full font-mono tabular-nums"
+                  type="number"
+                  value={port}
+                  disabled={running}
+                  onChange={(e) => setPort(Number(e.target.value))}
+                />
+              </div>
+              <div className="sm:col-span-6">
+                <label className="block text-xs text-[var(--ink-muted)] mb-1">
+                  Auth token (optional)
+                </label>
+                <input
+                  className="console-input w-full font-mono"
+                  type="password"
+                  value={authToken}
+                  disabled={running}
+                  onChange={(e) => setAuthToken(e.target.value)}
+                  placeholder="No static bearer token required if left blank"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* Live Proxy Behavior switches */}
+          <div className="console-panel p-4">
+            <div className="flex items-center justify-between gap-2 mb-3">
+              <div>
+                <h2 className="text-[13px] font-semibold text-[var(--ink-primary)]">
+                  Proxy behavior
+                </h2>
+                <p className="text-xs text-[var(--ink-muted)] mt-0.5">
+                  Live SQLite routing switches — applied on the next request without restarting the daemon.
+                </p>
+              </div>
+            </div>
+            {flags ? (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {FLAG_ITEMS.map((item) => {
+                  const checked = flags[item.key];
+                  const isSaving = savingFlag === item.key;
+                  return (
+                    <div
+                      key={item.key}
+                      className="console-well p-3.5 flex items-start justify-between gap-3"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="text-[13px] font-medium text-[var(--ink-primary)]">
+                            {item.label}
+                          </span>
+                          <Badge tone={checked ? "green" : "neutral"} mono>
+                            {checked ? "ON" : "OFF"}
+                          </Badge>
+                        </div>
+                        <p className="text-xs text-[var(--ink-muted)] mt-1 leading-relaxed">
+                          {item.description}
+                        </p>
+                      </div>
+                      <div className="pt-0.5">
+                        <Switch
+                          checked={checked}
+                          disabled={isSaving}
+                          ariaLabel={item.label}
+                          onChange={(next) => void toggleFlag(item.key, next)}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="text-xs text-[var(--ink-muted)] py-2">Loading switches…</div>
+            )}
+          </div>
+
+          {/* Circuit breakers */}
+          <div className="console-panel overflow-hidden">
+            <div className="px-4 py-3 border-b border-[var(--border)] flex items-center justify-between">
+              <div>
+                <h2 className="text-[13px] font-semibold text-[var(--ink-primary)]">
+                  Circuit breakers
+                </h2>
+                <p className="text-xs text-[var(--ink-muted)] mt-0.5">
+                  Live per-tool provider failure counters and cooldown windows.
+                </p>
+              </div>
+              {running && status && (
+                <Badge mono tone="neutral">
+                  {status.circuits.length} tracked
+                </Badge>
+              )}
+            </div>
+            {!running ? (
+              <div className="px-4 py-6 text-center text-xs text-[var(--ink-muted)]">
+                Start the local proxy to inspect live circuit breaker state.
+              </div>
+            ) : status && status.circuits.length > 0 ? (
+              <table className="w-full text-[13px] border-collapse">
+                <thead>
+                  <tr className="bg-[var(--bg-subtle)]/60 border-b border-[var(--border)] text-left text-xs font-medium text-[var(--ink-muted)]">
+                    <th className="py-2 pl-4 pr-4">Provider</th>
+                    <th className="py-2 pr-4">State</th>
+                    <th className="py-2 pr-4 text-right">Consecutive fails</th>
+                    <th className="py-2 pl-2 pr-4 text-right">Cooldown remaining</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border)]">
+                  {status.circuits.map((c) => {
+                    const badge = circuitBadge(c);
+                    return (
+                      <tr key={c.provider_id} className="hover:bg-[var(--bg-hover)]/60">
+                        <td className="py-2.5 pl-4 pr-4 font-mono text-xs text-[var(--ink-primary)]">
+                          {c.provider_id}
+                        </td>
+                        <td className="py-2.5 pr-4">
+                          <Badge tone={badge.tone}>{badge.label}</Badge>
+                        </td>
+                        <td className="py-2.5 pr-4 text-right font-mono tabular-nums text-xs text-[var(--ink-secondary)]">
+                          {c.fails}
+                        </td>
+                        <td className="py-2.5 pl-2 pr-4 text-right font-mono tabular-nums text-xs text-[var(--ink-secondary)]">
+                          {c.cooldown_remaining_secs != null
+                            ? `${c.cooldown_remaining_secs}s`
+                            : "—"}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            ) : (
+              <div className="px-4 py-6 text-center text-xs text-[var(--ink-muted)]">
+                All circuits healthy — no recent upstream failures recorded.
+              </div>
             )}
           </div>
         </div>
-        <div className="mt-3 flex items-center gap-2 text-sm">
-          <span
-            className={`inline-block w-2.5 h-2.5 rounded-full ${
-              !running
-                ? "bg-gray-300"
-                : authError
-                  ? "bg-amber-500"
-                  : "bg-emerald-500"
-            }`}
-          />
-          {!running ? (
-            "Stopped"
-          ) : authError ? (
-            <span className="text-amber-700">
-              Running {status?.host}:{status?.port} — auth token mismatch (check daemon.json / auth_token)
-              {managed ? "" : " (external)"}
-            </span>
-          ) : (
-            `Running ${status?.host}:${status?.port}${status?.auth_enabled ? " (auth)" : ""}${
-              managed ? "" : " (external)"
-            }`
-          )}
-        </div>
+      )}
 
-        {running && status && status.circuits.length > 0 && (
-          <div className="mt-4">
-            <div className="text-xs text-gray-500 mb-1">Circuit status</div>
-            <table className="text-sm">
-              <thead className="text-left text-gray-400">
-                <tr>
-                  <th className="pr-4 py-1">provider</th>
-                  <th className="pr-4 py-1">state</th>
-                  <th className="pr-4 py-1">fails</th>
-                  <th className="pr-4 py-1">Cooldown remaining (s)</th>
-                </tr>
-              </thead>
-              <tbody>
-                {status.circuits.map((c) => {
-                  const badge = circuitBadge(c);
-                  const pillCls =
-                    badge.tone === "red"
-                      ? "bg-red-100 text-red-700"
-                      : badge.tone === "amber"
-                        ? "bg-amber-100 text-amber-800"
-                        : "bg-emerald-100 text-emerald-700";
-                  return (
-                    <tr key={c.provider_id} className="font-mono">
-                      <td className="pr-4 py-1">{c.provider_id}</td>
-                      <td className="pr-4 py-1">
-                        <span className={`px-1.5 py-0.5 rounded text-xs font-sans font-medium ${pillCls}`}>
-                          {badge.label}
-                        </span>
-                      </td>
-                      <td className="pr-4 py-1">{c.fails}</td>
-                      <td className="pr-4 py-1">
-                        {c.cooldown_remaining_secs ?? "—"}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
-
-      <div className="border rounded p-4 bg-white">
-        <div className="mb-3">
-          <h3 className="font-semibold">Proxy Behavior</h3>
-          <p className="text-xs text-gray-400">
-            Live SQLite routing switches; changes take effect on the next request without restarting the daemon.
-          </p>
-        </div>
-        {flags ? (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-            {FLAG_ITEMS.map((item) => {
-              const checked = flags[item.key];
-              const isSaving = savingFlag === item.key;
-              return (
-                <label
-                  key={item.key}
-                  className="flex items-start gap-2.5 text-sm text-gray-700 bg-gray-50 border rounded p-3 cursor-pointer"
-                >
-                  <input
-                    type="checkbox"
-                    className="mt-0.5"
-                    checked={checked}
-                    disabled={isSaving}
-                    onChange={(e) => void toggleFlag(item.key, e.target.checked)}
-                  />
-                  <div>
-                    <div className="font-medium flex items-center gap-1.5">
-                      <span>{item.label}</span>
-                      <span
-                        className={`text-[10px] px-1.5 py-0.2 rounded font-mono ${
-                          checked
-                            ? "bg-emerald-100 text-emerald-700"
-                            : "bg-gray-200 text-gray-600"
-                        }`}
-                      >
-                        {checked ? "ON" : "OFF"}
-                      </span>
-                    </div>
-                    <div className="text-xs text-gray-500 mt-0.5">{item.description}</div>
-                  </div>
-                </label>
-              );
-            })}
-          </div>
-        ) : (
-          <div className="text-sm text-gray-400">Loading switches…</div>
-        )}
-      </div>
-
-      <RoutesEditor />
-      <ModelMapEditor />
+      {subTab === "routes" && <RoutesEditor />}
+      {subTab === "matrix" && <ModelMapEditor />}
     </div>
   );
 }

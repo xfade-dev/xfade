@@ -60,6 +60,8 @@ xfade self-update
 cargo build --release -p xfade   # output in target/release/xfade
 ```
 
+**Xfade Desktop** is the desktop app, displayed as **Xfade** and built from the `xfade-desktop` package. **Xfade CLI** uses the `xfade` command; **Xfade TUI** runs with `xfade tui`. The desktop app bundles `xfade` as its proxy sidecar.
+
 ### Cryptographic Verification
 
 Every release includes a keyless Sigstore signature and GitHub build provenance. Verify before running:

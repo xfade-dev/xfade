@@ -1,4 +1,13 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import { AlertTriangleIcon } from "./Icons";
 
 export interface ConfirmOptions {
   title: string;
@@ -53,24 +62,38 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
       {children}
       {pending && (
         <div
-          className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-black/45 backdrop-blur-sm flex items-center justify-center p-4"
           onClick={() => finish(false)}
         >
           <div
             role="dialog"
             aria-modal="true"
             aria-labelledby="confirm-dialog-title"
-            className="bg-white rounded-lg shadow-xl max-w-md w-full p-5 space-y-3"
+            className="console-panel shadow-2xl max-w-md w-full p-5 space-y-4"
             onClick={(e) => e.stopPropagation()}
           >
-            <h3 id="confirm-dialog-title" className="text-base font-semibold text-gray-900">
-              {pending.title}
-            </h3>
-            <p className="text-sm text-gray-600 whitespace-pre-line">{pending.message}</p>
-            <div className="flex justify-end gap-2 pt-2">
+            <div className="flex items-start gap-3">
+              {pending.destructive && (
+                <div className="p-2 rounded-lg bg-[var(--danger-soft)] text-[var(--danger)] shrink-0">
+                  <AlertTriangleIcon size={18} />
+                </div>
+              )}
+              <div className="space-y-1.5 min-w-0">
+                <h3
+                  id="confirm-dialog-title"
+                  className="text-[15px] font-semibold text-[var(--ink-primary)]"
+                >
+                  {pending.title}
+                </h3>
+                <p className="text-[13px] leading-relaxed text-[var(--ink-secondary)] whitespace-pre-line">
+                  {pending.message}
+                </p>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-1">
               <button
                 type="button"
-                className="px-3 py-1.5 text-sm rounded border bg-white hover:bg-gray-50"
+                className="btn-secondary"
                 onClick={() => finish(false)}
               >
                 Cancel
@@ -78,11 +101,7 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
               <button
                 type="button"
                 autoFocus
-                className={`px-3 py-1.5 text-sm rounded text-white ${
-                  pending.destructive
-                    ? "bg-red-600 hover:bg-red-700"
-                    : "bg-gray-900 hover:bg-gray-800"
-                }`}
+                className={pending.destructive ? "btn-danger" : "btn-primary"}
                 onClick={() => finish(true)}
               >
                 {pending.confirmLabel ?? "Confirm"}

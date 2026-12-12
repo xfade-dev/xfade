@@ -45,6 +45,28 @@ pub fn token_file_path(data_dir: &Path) -> PathBuf {
     data_dir.join("auth_token")
 }
 
+/// PID of a directly-supervised `xfade serve` (platforms without launchd/systemd).
+pub fn pid_file_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("daemon.pid")
+}
+
+/// Executable path registered in the launchd plist's `ProgramArguments`, if any.
+pub fn plist_program(home: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(plist_path(home)).ok()?;
+    let after = text.split_once("<key>ProgramArguments</key>")?.1;
+    let after = after.split_once("<string>")?.1;
+    let raw = after.split_once("</string>")?.0;
+    Some(xml_unescape(raw))
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
 /// Persist (or remove) the token file for `cfg`; returns its path when a token is set.
 fn sync_token_file(data_dir: &Path, cfg: &DaemonConfig) -> Result<Option<PathBuf>> {
     let path = token_file_path(data_dir);
@@ -489,6 +511,20 @@ mod tests {
                 assert_eq!(m, 0o600, "{} must be owner-only", p.display());
             }
         }
+    }
+
+    #[test]
+    fn plist_program_round_trips_escaped_exe_path() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(plist_program(home.path()).is_none());
+        let cfg = DaemonConfig {
+            host: "127.0.0.1".into(),
+            port: 24860,
+            auth_token: None,
+        };
+        let exe = "/Applications/R&D <x>.app/Contents/MacOS/xfade";
+        write_plist(exe, &cfg, home.path()).unwrap();
+        assert_eq!(plist_program(home.path()).as_deref(), Some(exe));
     }
 
     #[test]

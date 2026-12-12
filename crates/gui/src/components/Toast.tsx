@@ -1,4 +1,13 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import { AlertTriangleIcon, CheckIcon, XIcon } from "./Icons";
 
 export type ToastKind = "error" | "success";
 
@@ -33,7 +42,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       nextId.current += 1;
       const id = nextId.current;
       setItems((prev) => [...prev.slice(-3), { id, message, kind }]);
-      const timer = setTimeout(() => dismiss(id), 3500);
+      const timer = setTimeout(() => dismiss(id), 3600);
       timers.current.set(id, timer);
     },
     [dismiss]
@@ -58,21 +67,32 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           className="fixed top-4 right-4 z-50 flex flex-col gap-2 max-w-md"
         >
           {items.map((item) => {
-            const bg = item.kind === "error" ? "bg-red-600" : "bg-emerald-600";
+            const isErr = item.kind === "error";
             return (
               <div
                 key={item.id}
                 role="status"
-                className={`${bg} text-white px-4 py-2 rounded shadow-lg flex items-start justify-between gap-3 text-sm`}
+                className={`bg-[var(--bg-surface)]/95 backdrop-blur-md border shadow-lg rounded-lg pl-3 pr-2.5 py-2.5 flex items-start gap-2.5 text-[13px] text-[var(--ink-primary)] border-l-[3px] ${
+                  isErr
+                    ? "border-[var(--border)] border-l-red-500"
+                    : "border-[var(--border)] border-l-emerald-500"
+                }`}
               >
-                <span className="break-words">{item.message}</span>
+                <span
+                  className={`mt-0.5 shrink-0 ${
+                    isErr ? "text-red-500" : "text-emerald-500"
+                  }`}
+                >
+                  {isErr ? <AlertTriangleIcon size={15} /> : <CheckIcon size={15} />}
+                </span>
+                <span className="flex-1 break-words leading-snug">{item.message}</span>
                 <button
                   type="button"
                   aria-label="Dismiss notification"
                   onClick={() => dismiss(item.id)}
-                  className="text-white/80 hover:text-white leading-none text-base"
+                  className="p-0.5 rounded text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
                 >
-                  ×
+                  <XIcon size={13} />
                 </button>
               </div>
             );

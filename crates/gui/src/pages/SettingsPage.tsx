@@ -3,6 +3,7 @@ import { getConfig, setConfig } from "../api";
 import type { ConfigDto, TrustState } from "../types";
 import SecurityDoctorPanel from "../components/SecurityDoctorPanel";
 import { useToast } from "../components/Toast";
+import { SegmentedControl, Switch } from "../components/ui";
 
 export type SettingsTab = "general" | "security";
 
@@ -19,28 +20,6 @@ const EMPTY: ConfigDto = {
 };
 
 const API_CHOICES = ["openai-completions", "anthropic-messages"];
-
-interface FieldProps {
-  label: string;
-  value: string;
-  placeholder?: string;
-  onChange: (v: string) => void;
-}
-
-function Field({ label, value, placeholder, onChange }: FieldProps) {
-  return (
-    <label className="block">
-      <span className="text-sm text-gray-600">{label}</span>
-      <input
-        type="text"
-        value={value}
-        placeholder={placeholder}
-        onChange={(e) => onChange(e.target.value)}
-        className="mt-1 block w-full rounded border border-gray-300 px-3 py-2 text-sm focus:border-gray-500 focus:outline-none"
-      />
-    </label>
-  );
-}
 
 export default function SettingsPage({
   initialTab = "general",
@@ -64,8 +43,12 @@ export default function SettingsPage({
 
   const applyLoadedConfig = useCallback((loaded: ConfigDto) => {
     setCfg(loaded);
-    setTtftInput(loaded.ttft_timeout_secs != null ? String(loaded.ttft_timeout_secs) : "");
-    setIdleInput(loaded.idle_timeout_secs != null ? String(loaded.idle_timeout_secs) : "");
+    setTtftInput(
+      loaded.ttft_timeout_secs != null ? String(loaded.ttft_timeout_secs) : ""
+    );
+    setIdleInput(
+      loaded.idle_timeout_secs != null ? String(loaded.idle_timeout_secs) : ""
+    );
   }, []);
 
   const refresh = useCallback(() => {
@@ -80,7 +63,10 @@ export default function SettingsPage({
     refresh();
   }, [refresh]);
 
-  const parseTimeoutField = (raw: string, label: string): number | null | "invalid" => {
+  const parseTimeoutField = (
+    raw: string,
+    label: string
+  ): number | null | "invalid" => {
     const trimmed = raw.trim();
     if (!trimmed) return null;
     if (!/^\d+$/.test(trimmed)) {
@@ -116,7 +102,7 @@ export default function SettingsPage({
       });
       applyLoadedConfig(updated);
       setApiKey("");
-      showToast("Saved", "success");
+      showToast("Settings saved", "success");
     } catch (e) {
       showToast(String(e), "error");
     } finally {
@@ -128,180 +114,229 @@ export default function SettingsPage({
   const hasCustomApi = currentApi !== "" && !API_CHOICES.includes(currentApi);
 
   return (
-    <div className="max-w-2xl space-y-4">
-      <div className="flex items-center justify-between">
-        <div className="flex gap-2">
-          <button
-            onClick={() => setTab("general")}
-            className={`px-3 py-1.5 rounded text-sm ${
-              tab === "general" ? "bg-gray-900 text-white" : "bg-white border"
-            }`}
-          >
-            General
-          </button>
-          <button
-            onClick={() => setTab("security")}
-            className={`px-3 py-1.5 rounded text-sm ${
-              tab === "security" ? "bg-gray-900 text-white" : "bg-white border"
-            }`}
-          >
-            Security
-          </button>
+    <div className="max-w-3xl space-y-5">
+      {/* Header */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight text-[var(--ink-primary)]">
+            Settings
+          </h1>
+          <p className="text-[13px] text-[var(--ink-muted)] mt-0.5">
+            Shared defaults, secret storage, proxy timeouts, and security posture audit.
+          </p>
         </div>
-        {tab === "general" && (
-          <button
-            className="px-3 py-1.5 text-sm rounded bg-gray-900 text-white disabled:opacity-40"
-            disabled={saving || loading}
-            onClick={onSave}
-          >
-            {saving ? "Saving…" : "Save"}
-          </button>
-        )}
+
+        <div className="flex items-center gap-2.5">
+          <SegmentedControl
+            value={tab}
+            onChange={setTab}
+            options={[
+              { value: "general" as const, label: "General" },
+              { value: "security" as const, label: "Security audit" },
+            ]}
+          />
+          {tab === "general" && (
+            <button
+              type="button"
+              className="btn-primary"
+              disabled={saving || loading}
+              onClick={onSave}
+            >
+              {saving ? "Saving…" : "Save changes"}
+            </button>
+          )}
+        </div>
       </div>
 
       {tab === "security" ? (
         <SecurityDoctorPanel onTrustChange={onTrustChange} />
       ) : loading ? (
-        <div className="text-gray-400 text-sm">Loading…</div>
+        <div className="console-panel p-8 text-center text-sm text-[var(--ink-muted)]">
+          Loading configuration…
+        </div>
       ) : (
-        <div className="border rounded p-4 bg-white space-y-4">
-          <p className="text-xs text-gray-400">
-            Shared defaults applied to every tool when a provider omits its own value.
-            Changing the secrets backend takes effect on next start.
-          </p>
-
-          <label className="block">
-            <span className="text-sm text-gray-600">Secret storage backend</span>
-            <select
-              value={cfg.secrets}
-              onChange={(e) => setCfg({ ...cfg, secrets: e.target.value })}
-              className="mt-1 block w-full rounded border border-gray-300 px-3 py-2 text-sm focus:border-gray-500 focus:outline-none"
-            >
-              <option value="keyring">keyring (system keychain)</option>
-              <option value="file">file (secrets.json, 0600)</option>
-            </select>
-          </label>
-
-          {cfg.secrets === "keyring" && (
-            <label className="flex items-start gap-2.5 text-sm text-gray-700 bg-gray-50 border rounded p-3">
-              <input
-                type="checkbox"
-                className="mt-0.5"
-                checked={cfg.keychain_allow_all}
-                onChange={(e) =>
-                  setCfg({ ...cfg, keychain_allow_all: e.target.checked })
-                }
-              />
-              <div>
-                <div className="font-medium">
-                  Allow all local apps to read Keychain entries (macOS)
-                </div>
-                <div className="text-xs text-gray-500 mt-0.5">
-                  Avoids repeated macOS Keychain authorization prompts when Homebrew or
-                  GUI upgrades replace the binary signature.
-                </div>
-              </div>
-            </label>
-          )}
-
-          <label className="flex items-start gap-2.5 text-sm text-gray-700 bg-gray-50 border rounded p-3">
-            <input
-              type="checkbox"
-              className="mt-0.5"
-              checked={cfg.require_client_token}
-              onChange={(e) =>
-                setCfg({ ...cfg, require_client_token: e.target.checked })
-              }
-            />
+        <div className="space-y-4">
+          {/* Section 1: Secrets & local proxy auth */}
+          <div className="console-panel p-5 space-y-4">
             <div>
-              <div className="font-medium">
-                Require local client token for loopback proxy requests
-              </div>
-              <div className="text-xs text-gray-500 mt-0.5">
-                Rejects unauthenticated localhost requests without a valid{" "}
-                <code>xfade-local-*</code> token (restart proxy to apply).
-              </div>
+              <h2 className="text-[14px] font-semibold text-[var(--ink-primary)]">
+                Secrets & access control
+              </h2>
+              <p className="text-xs text-[var(--ink-muted)] mt-0.5">
+                Changing the secrets backend takes effect on next start.
+              </p>
             </div>
-          </label>
 
-          <div className="grid grid-cols-2 gap-3">
-            <label className="block">
-              <span className="text-sm text-gray-600">TTFT timeout (seconds)</span>
-              <input
-                type="number"
-                min={1}
-                value={ttftInput}
-                placeholder="90 (default)"
-                onChange={(e) => setTtftInput(e.target.value)}
-                className="mt-1 block w-full rounded border border-gray-300 px-3 py-2 text-sm font-mono focus:border-gray-500 focus:outline-none"
+            <div>
+              <label className="block text-xs font-medium text-[var(--ink-secondary)] mb-1">
+                Secret storage backend
+              </label>
+              <select
+                value={cfg.secrets}
+                onChange={(e) => setCfg({ ...cfg, secrets: e.target.value })}
+                className="console-input w-full"
+              >
+                <option value="keyring">keyring (system keychain)</option>
+                <option value="file">file (secrets.json, 0600)</option>
+              </select>
+            </div>
+
+            {cfg.secrets === "keyring" && (
+              <div className="console-well p-3.5 flex items-start justify-between gap-4">
+                <div>
+                  <div className="text-[13px] font-medium text-[var(--ink-primary)]">
+                    Allow all local apps to read Keychain entries (macOS)
+                  </div>
+                  <div className="text-xs text-[var(--ink-muted)] mt-0.5">
+                    Avoids repeated macOS Keychain prompts when Homebrew or Xfade upgrades replace the binary signature.
+                  </div>
+                </div>
+                <Switch
+                  checked={cfg.keychain_allow_all}
+                  ariaLabel="Allow all local apps to read Keychain entries"
+                  onChange={(next) => setCfg({ ...cfg, keychain_allow_all: next })}
+                />
+              </div>
+            )}
+
+            <div className="console-well p-3.5 flex items-start justify-between gap-4">
+              <div>
+                <div className="text-[13px] font-medium text-[var(--ink-primary)]">
+                  Require local client token for loopback proxy requests
+                </div>
+                <div className="text-xs text-[var(--ink-muted)] mt-0.5">
+                  Rejects unauthenticated localhost requests without a valid{" "}
+                  <code className="font-mono">xfade-local-*</code> token (restart proxy to apply).
+                </div>
+              </div>
+              <Switch
+                checked={cfg.require_client_token}
+                ariaLabel="Require local client token"
+                onChange={(next) => setCfg({ ...cfg, require_client_token: next })}
               />
-              <span className="text-[11px] text-gray-400">
-                Time to first token; blank = 90s default (restart proxy to apply).
-              </span>
-            </label>
-            <label className="block">
-              <span className="text-sm text-gray-600">Stream idle timeout (seconds)</span>
-              <input
-                type="number"
-                min={1}
-                value={idleInput}
-                placeholder="60 (default)"
-                onChange={(e) => setIdleInput(e.target.value)}
-                className="mt-1 block w-full rounded border border-gray-300 px-3 py-2 text-sm font-mono focus:border-gray-500 focus:outline-none"
-              />
-              <span className="text-[11px] text-gray-400">
-                Max gap between stream chunks; blank = 60s default (restart proxy to apply).
-              </span>
-            </label>
+            </div>
           </div>
 
-          <Field
-            label="Base URL"
-            value={cfg.base_url ?? ""}
-            placeholder="http://your-gateway:3000"
-            onChange={(v) => setCfg({ ...cfg, base_url: v })}
-          />
-          <Field
-            label="Model"
-            value={cfg.model ?? ""}
-            placeholder="glm-5-2-260617"
-            onChange={(v) => setCfg({ ...cfg, model: v })}
-          />
+          {/* Section 2: Proxy timeouts */}
+          <div className="console-panel p-5 space-y-3.5">
+            <div>
+              <h2 className="text-[14px] font-semibold text-[var(--ink-primary)]">
+                Proxy timeouts
+              </h2>
+              <p className="text-xs text-[var(--ink-muted)] mt-0.5">
+                Restart the local proxy after updating timeout ceilings.
+              </p>
+            </div>
 
-          <label className="block">
-            <span className="text-sm text-gray-600">
-              API (Pi / Oh My Pi wire protocol)
-            </span>
-            <select
-              value={currentApi}
-              onChange={(e) => setCfg({ ...cfg, api: e.target.value })}
-              className="mt-1 block w-full rounded border border-gray-300 px-3 py-2 text-sm focus:border-gray-500 focus:outline-none"
-            >
-              <option value="">(default)</option>
-              {API_CHOICES.map((choice) => (
-                <option key={choice} value={choice}>
-                  {choice}
-                </option>
-              ))}
-              {hasCustomApi && <option value={currentApi}>{currentApi}</option>}
-            </select>
-          </label>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-medium text-[var(--ink-secondary)] mb-1">
+                  TTFT timeout (seconds)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  value={ttftInput}
+                  placeholder="90 (default)"
+                  onChange={(e) => setTtftInput(e.target.value)}
+                  className="console-input w-full font-mono tabular-nums"
+                />
+                <span className="block text-[11px] text-[var(--ink-muted)] mt-1">
+                  Time to first token; blank uses 90s default.
+                </span>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-[var(--ink-secondary)] mb-1">
+                  Stream idle timeout (seconds)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  value={idleInput}
+                  placeholder="60 (default)"
+                  onChange={(e) => setIdleInput(e.target.value)}
+                  className="console-input w-full font-mono tabular-nums"
+                />
+                <span className="block text-[11px] text-[var(--ink-muted)] mt-1">
+                  Max gap between SSE chunks; blank uses 60s default.
+                </span>
+              </div>
+            </div>
+          </div>
 
-          <label className="block">
-            <span className="text-sm text-gray-600">
-              Global API key {cfg.api_key ? `(set: ${cfg.api_key})` : "(unset)"}
-            </span>
-            <input
-              type="password"
-              value={apiKey}
-              placeholder="leave empty to keep unchanged"
-              onChange={(e) => setApiKey(e.target.value)}
-              className="mt-1 block w-full rounded border border-gray-300 px-3 py-2 text-sm focus:border-gray-500 focus:outline-none"
-            />
-          </label>
+          {/* Section 3: Global provider defaults */}
+          <div className="console-panel p-5 space-y-3.5">
+            <div>
+              <h2 className="text-[14px] font-semibold text-[var(--ink-primary)]">
+                Global provider defaults
+              </h2>
+              <p className="text-xs text-[var(--ink-muted)] mt-0.5">
+                Fallback values applied when an individual provider omits its own setting.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-medium text-[var(--ink-secondary)] mb-1">
+                  Base URL
+                </label>
+                <input
+                  type="text"
+                  value={cfg.base_url ?? ""}
+                  placeholder="http://your-gateway:3000"
+                  onChange={(e) => setCfg({ ...cfg, base_url: e.target.value })}
+                  className="console-input w-full font-mono"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[var(--ink-secondary)] mb-1">
+                  Default model
+                </label>
+                <input
+                  type="text"
+                  value={cfg.model ?? ""}
+                  placeholder="glm-5-2-260617"
+                  onChange={(e) => setCfg({ ...cfg, model: e.target.value })}
+                  className="console-input w-full font-mono"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[var(--ink-secondary)] mb-1">
+                  API (Pi / Oh My Pi wire protocol)
+                </label>
+                <select
+                  value={currentApi}
+                  onChange={(e) => setCfg({ ...cfg, api: e.target.value })}
+                  className="console-input w-full"
+                >
+                  <option value="">(default)</option>
+                  {API_CHOICES.map((choice) => (
+                    <option key={choice} value={choice}>
+                      {choice}
+                    </option>
+                  ))}
+                  {hasCustomApi && <option value={currentApi}>{currentApi}</option>}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[var(--ink-secondary)] mb-1">
+                  Global API key {cfg.api_key ? `(${cfg.api_key})` : "(unset)"}
+                </label>
+                <input
+                  type="password"
+                  value={apiKey}
+                  placeholder="Leave blank to keep unchanged"
+                  onChange={(e) => setApiKey(e.target.value)}
+                  className="console-input w-full font-mono"
+                />
+              </div>
+            </div>
+          </div>
         </div>
       )}
-
     </div>
   );
 }

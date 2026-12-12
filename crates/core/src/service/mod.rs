@@ -634,7 +634,7 @@ impl Core {
                 .map(|cfg| cfg.port)
                 .unwrap_or(24860);
 
-            if let Err(e) = crate::daemon_spawner::ensure_gateway_running(port) {
+            if let Err(e) = crate::daemon_spawner::ensure_gateway_running(&self.data_dir, port) {
                 Self::rollback_backups(&backed_up);
                 return Err(e);
             }

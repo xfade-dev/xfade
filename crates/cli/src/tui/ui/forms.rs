@@ -118,7 +118,7 @@ pub(super) fn input_line(
         Style::default().fg(Color::DarkGray)
     } else if focused {
         Style::default()
-            .fg(Color::Yellow)
+            .fg(Color::Cyan)
             .add_modifier(Modifier::BOLD)
     } else {
         Style::default()
@@ -149,7 +149,7 @@ pub(super) fn input_line(
         None => {
             spans.push(Span::styled(shown, style));
             if focused {
-                spans.push(Span::styled("_", Style::default().fg(Color::Yellow)));
+                spans.push(Span::styled("_", Style::default().fg(Color::Cyan)));
             }
         }
     }
@@ -232,8 +232,8 @@ pub(super) fn choice_line(
             (true, true) => (
                 "(•)",
                 Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD | Modifier::REVERSED),
             ),
             (true, false) => ("(•)", Style::default().add_modifier(Modifier::BOLD)),
             (false, _) => ("( )", Style::default().fg(Color::DarkGray)),

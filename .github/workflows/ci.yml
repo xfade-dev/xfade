@@ -27,11 +27,11 @@ jobs:
       - name: fmt
         run: cargo fmt --all -- --check
       - name: clippy
-        # --exclude xfade-gui: the Tauri GUI needs GTK/WebKit system libs and a
+        # --exclude xfade-desktop: the Tauri GUI needs GTK/WebKit system libs and a
         # sidecar binary; it is linted in the `gui` job below.
-        run: cargo clippy --all-targets --workspace --exclude xfade-gui -- -D warnings
+        run: cargo clippy --all-targets --workspace --exclude xfade-desktop -- -D warnings
       - name: test
-        run: cargo test --workspace --exclude xfade-gui
+        run: cargo test --workspace --exclude xfade-desktop
 
   # End-to-end matrix against the real binary and local mock upstreams
   # (endpoints, protocol conversion, failover, sessions, auth). No network.
@@ -66,7 +66,7 @@ jobs:
         # Excludes the Tauri GUI (needs a sidecar + WebView2 bundle); it is
         # linted in the `gui` job below. Linting here compiles the Windows-only
         # `xfade-core`/`xfade` cfg blocks that Linux CI skips.
-        run: cargo clippy --all-targets --workspace --exclude xfade-gui -- -D warnings
+        run: cargo clippy --all-targets --workspace --exclude xfade-desktop -- -D warnings
       - name: test
         env:
           XFADE_SECRETS: file
@@ -100,11 +100,11 @@ jobs:
         working-directory: crates/gui
         run: npm ci && npm run build
       - name: clippy
-        run: cargo clippy -p xfade-gui --all-targets -- -D warnings
+        run: cargo clippy -p xfade-desktop --all-targets -- -D warnings
       - name: test
         env:
           XFADE_SECRETS: file
-        run: cargo test -p xfade-gui
+        run: cargo test -p xfade-desktop
 
   frontend:
     runs-on: ubuntu-22.04

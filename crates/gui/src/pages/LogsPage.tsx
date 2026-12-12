@@ -11,6 +11,18 @@ import {
 } from "../observability";
 import { createRequestGate } from "../requestGuard";
 import { useToast } from "../components/Toast";
+import {
+  ChevronDownIcon,
+  ChevronRightIcon,
+  RefreshIcon,
+  SearchIcon,
+} from "../components/Icons";
+import { Badge, SegmentedControl, Switch } from "../components/ui";
+
+function shortTime(ts: string): string {
+  const m = ts.match(/T(\d{2}:\d{2}:\d{2})/);
+  return m ? m[1] : ts;
+}
 
 export default function LogsPage() {
   const { showToast } = useToast();
@@ -61,44 +73,63 @@ export default function LogsPage() {
   );
 
   return (
-    <div>
-      <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-        <h2 className="text-lg font-semibold">
-          Request logs{" "}
-          <span className="text-sm font-normal text-gray-400">
-            ({filtered.length}/{rows.length})
-          </span>
-        </h2>
-        <div className="flex items-center gap-2">
-          <label className="flex items-center gap-1.5 text-xs text-gray-600">
-            <input
-              type="checkbox"
+    <div className="space-y-4">
+      {/* Header */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <div className="flex items-center gap-2.5">
+            <h1 className="text-xl font-semibold tracking-tight text-[var(--ink-primary)]">
+              Request logs
+            </h1>
+            <Badge mono tone="neutral">
+              {filtered.length}/{rows.length}
+            </Badge>
+          </div>
+          <p className="text-[13px] text-[var(--ink-muted)] mt-0.5">
+            Inspect recent proxy traffic, route decisions, token accounting, and upstream errors.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-3">
+          <label className="flex items-center gap-2 text-xs text-[var(--ink-secondary)] cursor-pointer select-none">
+            <Switch
               checked={autoRefresh}
-              onChange={(e) => setAutoRefresh(e.target.checked)}
+              ariaLabel="Live refresh every 5 seconds"
+              onChange={setAutoRefresh}
             />
-            <span>Auto (5s)</span>
+            <span>Live (5s)</span>
           </label>
           <button
-            className="px-3 py-1.5 text-sm rounded border bg-white disabled:opacity-40"
+            type="button"
+            className="btn-secondary"
             onClick={refresh}
             disabled={loading}
           >
-            {loading ? "Refreshing…" : "Refresh"}
+            <RefreshIcon size={13} className={loading ? "animate-spin" : ""} />
+            <span>{loading ? "Refreshing…" : "Refresh"}</span>
           </button>
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-2 mb-4">
-        <input
-          type="text"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          placeholder="Search model, provider, session, endpoint, error…"
-          className="border rounded px-2.5 py-1.5 text-sm flex-1 min-w-[220px] bg-white"
-        />
+      {/* Filter toolbar */}
+      <div className="flex flex-wrap items-center gap-2.5">
+        <div className="relative flex-1 min-w-[240px]">
+          <SearchIcon
+            size={14}
+            className="absolute left-3 top-1/2 -translate-y-1/2 text-[var(--ink-muted)] pointer-events-none"
+          />
+          <input
+            type="text"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Search model, provider, session, endpoint, error…"
+            className="console-input w-full pl-8"
+          />
+        </div>
+
         <select
           aria-label="Filter by tool"
-          className="border rounded px-2 py-1.5 text-sm bg-white"
+          className="console-input font-mono text-xs"
           value={toolFilter}
           onChange={(e) => setToolFilter(e.target.value)}
         >
@@ -109,160 +140,204 @@ export default function LogsPage() {
             </option>
           ))}
         </select>
-        <div className="flex gap-1">
-          {(
-            [
-              { key: "all", label: "All" },
-              { key: "errors", label: "Errors" },
-              { key: "unmatched", label: "Unmatched" },
-            ] as const
-          ).map((f) => (
-            <button
-              key={f.key}
-              type="button"
-              onClick={() => setFilterMode(f.key)}
-              className={`px-2.5 py-1 text-sm rounded ${
-                filterMode === f.key ? "bg-gray-900 text-white" : "bg-white border"
-              }`}
-            >
-              {f.label}
-            </button>
-          ))}
-        </div>
+
+        <SegmentedControl
+          value={filterMode}
+          onChange={setFilterMode}
+          options={[
+            { value: "all" as const, label: "All" },
+            { value: "errors" as const, label: "Errors" },
+            { value: "unmatched" as const, label: "Unmatched" },
+          ]}
+        />
       </div>
 
-      {filtered.length === 0 ? (
-        <div className="text-gray-400 text-sm">
-          {rows.length === 0 ? "No logs" : "No matching logs"}
-        </div>
-      ) : (
-        <table className="w-full text-sm">
-          <thead className="text-left text-gray-400 border-b">
-            <tr>
-              <th className="py-2 pr-2">Time</th>
-              <th className="py-2 pr-2">tool</th>
-              <th className="py-2 pr-2">endpoint</th>
-              <th className="py-2 pr-2">model</th>
-              <th className="py-2 pr-2">provider</th>
-              <th className="py-2 pr-2">route</th>
-              <th className="py-2 pr-2">session</th>
-              <th className="py-2 pr-2 text-right">status</th>
-              <th className="py-2 pr-2 text-right">tokens</th>
-              <th className="py-2 pr-2 text-right">cost</th>
-              <th className="py-2 pr-2 text-right">ms</th>
-              <th className="py-2 pr-2">error</th>
-            </tr>
-          </thead>
-          <tbody>
-            {filtered.map((r, i) => {
-              const rowKey = `${r.ts}-${r.endpoint}-${r.provider_id}-${i}`;
-              const err = r.status >= 400;
-              const route = routeMatchSummary(r);
-              const cacheLabel = formatCacheSummary(
-                r.prompt_tokens,
-                r.cached_prompt_tokens,
-                r.cache_write_tokens
-              );
-              const isExpanded = expandedKey === rowKey;
-              return (
-                <Fragment key={rowKey}>
-                  <tr
-                    onClick={() => setExpandedKey(isExpanded ? null : rowKey)}
-                    className={`border-b last:border-0 cursor-pointer hover:bg-gray-50 ${
-                      err ? "bg-red-50 hover:bg-red-100/60" : ""
-                    }`}
-                  >
-                    <td className="py-1.5 pr-2 font-mono text-xs">{r.ts}</td>
-                    <td className="py-1.5 pr-2 font-mono text-xs">{r.tool || "—"}</td>
-                    <td className="py-1.5 pr-2 font-mono text-xs">{r.endpoint}</td>
-                    <td className="py-1.5 pr-2 text-xs">{r.model ?? "—"}</td>
-                    <td className="py-1.5 pr-2 font-mono text-xs">{r.provider_id}</td>
-                    <td className="py-1.5 pr-2 text-xs">
-                      {route.isUnmatched ? (
-                        <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-medium">
-                          {route.label}
-                        </span>
-                      ) : (
-                        <span className="text-gray-600">{route.label}</span>
+      {/* Table */}
+      <div className="console-panel overflow-hidden">
+        {filtered.length === 0 ? (
+          <div className="p-10 text-center text-sm text-[var(--ink-muted)]">
+            {rows.length === 0
+              ? "No request logs recorded yet."
+              : "No logs match the current filter."}
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-[13px] border-collapse">
+              <thead>
+                <tr className="bg-[var(--bg-subtle)]/60 border-b border-[var(--border)] text-left text-xs font-medium text-[var(--ink-muted)]">
+                  <th className="py-2.5 pl-3 pr-1 w-7" />
+                  <th className="py-2.5 pr-3">Time</th>
+                  <th className="py-2.5 pr-3">Tool</th>
+                  <th className="py-2.5 pr-3">Model</th>
+                  <th className="py-2.5 pr-3">Provider</th>
+                  <th className="py-2.5 pr-3">Route</th>
+                  <th className="py-2.5 pr-3 text-right">Status</th>
+                  <th className="py-2.5 pr-3 text-right">Tokens</th>
+                  <th className="py-2.5 pr-3 text-right">Cost</th>
+                  <th className="py-2.5 pl-2 pr-4 text-right">Latency</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border)]">
+                {filtered.map((r, i) => {
+                  const rowKey = `${r.ts}-${r.endpoint}-${r.provider_id}-${i}`;
+                  const is5xx = r.status >= 500;
+                  const is4xx = r.status >= 400 && r.status < 500;
+                  const isErr = r.status >= 400;
+                  const route = routeMatchSummary(r);
+                  const cacheLabel = formatCacheSummary(
+                    r.prompt_tokens,
+                    r.cached_prompt_tokens,
+                    r.cache_write_tokens
+                  );
+                  const isExpanded = expandedKey === rowKey;
+                  const statusTone = is5xx ? "red" : is4xx ? "amber" : "green";
+
+                  return (
+                    <Fragment key={rowKey}>
+                      <tr
+                        onClick={() => setExpandedKey(isExpanded ? null : rowKey)}
+                        className={`cursor-pointer transition-colors ${
+                          isErr
+                            ? "bg-[var(--danger-soft)]/50 hover:bg-[var(--danger-soft)]"
+                            : "hover:bg-[var(--bg-hover)]/65"
+                        }`}
+                      >
+                        <td className="py-2 pl-3 pr-1 text-[var(--ink-muted)]">
+                          {isExpanded ? (
+                            <ChevronDownIcon size={12} />
+                          ) : (
+                            <ChevronRightIcon size={12} />
+                          )}
+                        </td>
+                        <td
+                          className="py-2 pr-3 font-mono text-xs tabular-nums text-[var(--ink-secondary)] whitespace-nowrap"
+                          title={r.ts}
+                        >
+                          {shortTime(r.ts)}
+                        </td>
+                        <td className="py-2 pr-3 font-mono text-xs text-[var(--ink-secondary)]">
+                          {r.tool || "—"}
+                        </td>
+                        <td className="py-2 pr-3 font-mono text-xs text-[var(--ink-primary)] max-w-[180px] truncate">
+                          {r.model ?? "—"}
+                        </td>
+                        <td className="py-2 pr-3 font-mono text-xs text-[var(--ink-secondary)]">
+                          {r.provider_id}
+                        </td>
+                        <td className="py-2 pr-3 text-xs">
+                          {route.isUnmatched ? (
+                            <Badge tone="amber">{route.label}</Badge>
+                          ) : (
+                            <span className="text-[var(--ink-secondary)]">{route.label}</span>
+                          )}
+                        </td>
+                        <td className="py-2 pr-3 text-right">
+                          <Badge tone={statusTone} mono>
+                            {r.status}
+                          </Badge>
+                        </td>
+                        <td
+                          className="py-2 pr-3 text-right font-mono tabular-nums text-xs text-[var(--ink-secondary)]"
+                          title={
+                            cacheLabel !== "—"
+                              ? `prompt ${r.prompt_tokens} + completion ${r.completion_tokens} · cache ${cacheLabel}`
+                              : `prompt ${r.prompt_tokens} + completion ${r.completion_tokens}`
+                          }
+                        >
+                          {formatCompactTokens(r.prompt_tokens + r.completion_tokens)}
+                        </td>
+                        <td className="py-2 pr-3 text-right font-mono tabular-nums text-xs text-amber-700 dark:text-amber-300">
+                          {formatUsdMicros(r.cost_usd_micros)}
+                        </td>
+                        <td className="py-2 pl-2 pr-4 text-right font-mono tabular-nums text-xs text-[var(--ink-secondary)] whitespace-nowrap">
+                          {r.duration_ms}ms
+                        </td>
+                      </tr>
+                      {isExpanded && (
+                        <tr className="bg-[var(--bg-subtle)]/75">
+                          <td colSpan={10} className="p-4 text-xs space-y-2.5">
+                            <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5 font-mono">
+                              <div className="console-well px-2.5 py-1.5">
+                                <div className="text-[10px] uppercase text-[var(--ink-muted)] font-sans">
+                                  Endpoint
+                                </div>
+                                <div className="text-[var(--ink-primary)] truncate">
+                                  {r.endpoint}
+                                </div>
+                              </div>
+                              <div className="console-well px-2.5 py-1.5">
+                                <div className="text-[10px] uppercase text-[var(--ink-muted)] font-sans">
+                                  Session
+                                </div>
+                                <div className="text-[var(--ink-primary)] truncate">
+                                  {r.session_id ?? "—"}
+                                </div>
+                              </div>
+                              <div className="console-well px-2.5 py-1.5">
+                                <div className="text-[10px] uppercase text-[var(--ink-muted)] font-sans">
+                                  Match / Tier
+                                </div>
+                                <div className="text-[var(--ink-primary)] break-words">
+                                  {[r.route_match_status, r.matched_tier, r.match_layer]
+                                    .filter(Boolean)
+                                    .join(" · ") || "—"}
+                                </div>
+                              </div>
+                              <div className="console-well px-2.5 py-1.5">
+                                <div className="text-[10px] uppercase text-[var(--ink-muted)] font-sans">
+                                  Timestamp
+                                </div>
+                                <div className="text-[var(--ink-primary)] truncate">{r.ts}</div>
+                              </div>
+                              <div className="console-well px-2.5 py-1.5">
+                                <div className="text-[10px] uppercase text-[var(--ink-muted)] font-sans">
+                                  Prompt tokens
+                                </div>
+                                <div className="text-[var(--ink-primary)] tabular-nums">
+                                  {r.prompt_tokens.toLocaleString()}
+                                </div>
+                              </div>
+                              <div className="console-well px-2.5 py-1.5">
+                                <div className="text-[10px] uppercase text-[var(--ink-muted)] font-sans">
+                                  Completion tokens
+                                </div>
+                                <div className="text-[var(--ink-primary)] tabular-nums">
+                                  {r.completion_tokens.toLocaleString()}
+                                </div>
+                              </div>
+                              <div className="console-well px-2.5 py-1.5">
+                                <div className="text-[10px] uppercase text-[var(--ink-muted)] font-sans">
+                                  Cache read
+                                </div>
+                                <div className="text-emerald-600 dark:text-emerald-400 tabular-nums">
+                                  {(r.cached_prompt_tokens ?? 0).toLocaleString()}
+                                </div>
+                              </div>
+                              <div className="console-well px-2.5 py-1.5">
+                                <div className="text-[10px] uppercase text-[var(--ink-muted)] font-sans">
+                                  Cache write
+                                </div>
+                                <div className="text-[var(--ink-primary)] tabular-nums">
+                                  {(r.cache_write_tokens ?? 0).toLocaleString()}
+                                </div>
+                              </div>
+                            </div>
+                            {r.error && (
+                              <div className="rounded-lg bg-[var(--danger-soft)] border border-red-500/30 px-3 py-2 font-mono text-red-700 dark:text-red-300 whitespace-pre-wrap break-all">
+                                {r.error}
+                              </div>
+                            )}
+                          </td>
+                        </tr>
                       )}
-                    </td>
-                    <td
-                      className="py-1.5 pr-2 font-mono text-xs text-gray-500"
-                      title={r.session_id ?? undefined}
-                    >
-                      {r.session_id ? r.session_id.slice(0, 8) : "—"}
-                    </td>
-                    <td className={`py-1.5 pr-2 text-right ${err ? "text-red-600" : ""}`}>
-                      {r.status}
-                    </td>
-                    <td
-                      className="py-1.5 pr-2 text-right text-xs"
-                      title={
-                        cacheLabel !== "—"
-                          ? `prompt ${r.prompt_tokens} + completion ${r.completion_tokens} · cache ${cacheLabel}`
-                          : `prompt ${r.prompt_tokens} + completion ${r.completion_tokens}`
-                      }
-                    >
-                      {formatCompactTokens(r.prompt_tokens + r.completion_tokens)}
-                    </td>
-                    <td className="py-1.5 pr-2 text-right font-mono text-xs text-amber-700">
-                      {formatUsdMicros(r.cost_usd_micros)}
-                    </td>
-                    <td className="py-1.5 pr-2 text-right text-xs">{r.duration_ms}</td>
-                    <td className="py-1.5 pr-2 text-xs text-red-600 max-w-[200px] truncate">
-                      {r.error ?? ""}
-                    </td>
-                  </tr>
-                  {isExpanded && (
-                    <tr className="bg-gray-50 border-b">
-                      <td colSpan={12} className="p-3 text-xs space-y-1.5">
-                        <div className="grid grid-cols-2 md:grid-cols-4 gap-2 font-mono">
-                          <div>
-                            <span className="text-gray-400">session:</span>{" "}
-                            {r.session_id ?? "—"}
-                          </div>
-                          <div>
-                            <span className="text-gray-400">match_status:</span>{" "}
-                            {r.route_match_status ?? "—"}
-                          </div>
-                          <div>
-                            <span className="text-gray-400">tier/layer:</span>{" "}
-                            {[r.matched_tier, r.match_layer].filter(Boolean).join(" / ") || "—"}
-                          </div>
-                          <div>
-                            <span className="text-gray-400">cost:</span>{" "}
-                            {formatUsdMicros(r.cost_usd_micros)}
-                          </div>
-                          <div>
-                            <span className="text-gray-400">prompt:</span> {r.prompt_tokens}
-                          </div>
-                          <div>
-                            <span className="text-gray-400">completion:</span>{" "}
-                            {r.completion_tokens}
-                          </div>
-                          <div>
-                            <span className="text-gray-400">cache_read:</span>{" "}
-                            {r.cached_prompt_tokens ?? 0}
-                          </div>
-                          <div>
-                            <span className="text-gray-400">cache_write:</span>{" "}
-                            {r.cache_write_tokens ?? 0}
-                          </div>
-                        </div>
-                        {r.error && (
-                          <div className="text-red-700 font-mono bg-red-50 border border-red-200 rounded p-2 whitespace-pre-wrap break-all">
-                            {r.error}
-                          </div>
-                        )}
-                      </td>
-                    </tr>
-                  )}
-                </Fragment>
-              );
-            })}
-          </tbody>
-        </table>
-      )}
+                    </Fragment>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
     </div>
   );
 }

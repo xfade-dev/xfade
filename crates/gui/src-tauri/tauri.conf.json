@@ -1,6 +1,6 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
-  "productName": "xfade-gui",
+  "productName": "Xfade",
   "version": "0.18.5",
   "identifier": "ai.xfade.gui",
   "build": {
@@ -13,8 +13,10 @@
     "windows": [
       {
         "title": "Xfade",
-        "width": 1100,
-        "height": 720,
+        "width": 1160,
+        "height": 760,
+        "minWidth": 900,
+        "minHeight": 580,
         "resizable": true,
         "fullscreen": false
       }

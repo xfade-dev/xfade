@@ -11,14 +11,14 @@ We strictly adhere to [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.P
 Before tagging a release, complete this checklist:
 
 1. **Root Manifest**: Update `version = "X.Y.Z"` in `Cargo.toml`.
-2. **GUI Manifest**: Update `"version": "X.Y.Z"` in `crates/gui/src-tauri/tauri.conf.json`.
+2. **Xfade Desktop Manifest**: Update `"version": "X.Y.Z"` in `crates/gui/src-tauri/tauri.conf.json`.
 3. **Changelog**: Add a new `## vX.Y.Z — YYYY-MM-DD` section in `CHANGELOG.md`.
 4. **Standalone Release Notes**: Create `docs/release-notes/vX.Y.Z.md`.
 5. **Quality & Security Gates**:
    ```bash
    cargo fmt --check
-   cargo clippy --workspace --all-targets --exclude xfade-gui -- -D warnings
-   cargo test --workspace --exclude xfade-gui
+   cargo clippy --workspace --all-targets --exclude xfade-desktop -- -D warnings
+   cargo test --workspace --exclude xfade-desktop
    cargo deny check
    bash scripts/e2e-test.sh   # needs jq + python3; builds target/debug/xfade
    ```
@@ -46,7 +46,8 @@ Pushing a tag `v*` initiates the automated release pipeline:
   - `x86_64-apple-darwin` (macOS Intel)
   - `x86_64-unknown-linux-gnu` (Linux x86_64)
   - `x86_64-pc-windows-msvc` (Windows x86_64)
-- **macOS GUI**: Builds `.dmg` / `.app` bundle with embedded CLI sidecar.
+- **Xfade Desktop (macOS)**: Builds `.dmg` / `Xfade.app` with the `xfade-desktop` main executable and embedded `xfade` CLI sidecar.
+- **Xfade Desktop (Windows)**: Builds an NSIS installer with the `xfade-desktop.exe` main executable and embedded `xfade.exe` CLI sidecar. The application display name remains **Xfade**.
 - **CycloneDX SBOM**: Generates CycloneDX 1.5 SBOM (`xfade.cdx.json`) limited to crates in the CLI build graph.
 - **SHA256 Manifest**: Aggregates all release assets into `SHA256SUMS`.
 - **Sigstore Keyless Signing**: Keylessly signs `SHA256SUMS` using GitHub OIDC; writes `SHA256SUMS.sigstore.json`.

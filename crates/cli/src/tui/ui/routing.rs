@@ -353,7 +353,7 @@ pub(super) fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
             let prefix = if is_selected { "▸ " } else { "  " };
             let row_style = if is_selected {
                 Style::default()
-                    .fg(Color::Yellow)
+                    .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD | Modifier::REVERSED)
             } else {
                 Style::default()
@@ -381,7 +381,11 @@ pub(super) fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
         } else {
             " Model Map · Apply Template ".to_string()
         };
-        let block = Block::default().borders(Borders::ALL).title(title);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(Color::Cyan))
+            .title(title);
         f.render_widget(Paragraph::new(lines).block(block), area);
         return;
     }
@@ -433,6 +437,8 @@ pub(super) fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
         }
         let block = Block::default()
             .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(Color::Cyan))
             .title(" Model Map · Profiles ");
         f.render_widget(Paragraph::new(lines).block(block), area);
         return;
@@ -505,6 +511,8 @@ pub(super) fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
         }
         let block = Block::default()
             .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(Color::Cyan))
             .title(" Route Explain · Live Resolver ");
         f.render_widget(Paragraph::new(lines).block(block), area);
         return;
@@ -565,6 +573,8 @@ pub(super) fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
         }
         let block = Block::default()
             .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(Color::Cyan))
             .title(" L1 Route Suggest · Press Enter to Commit ");
         f.render_widget(Paragraph::new(lines).block(block), area);
         return;
@@ -604,7 +614,7 @@ pub(super) fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
             let selected = idx == uf.selected;
             let style = if selected {
                 Style::default()
-                    .fg(Color::Yellow)
+                    .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD | Modifier::REVERSED)
             } else {
                 Style::default()
@@ -627,6 +637,8 @@ pub(super) fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
         }
         let block = Block::default()
             .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(Color::Cyan))
             .title(" Model Map · Fix Unmatched Models ");
         f.render_widget(Paragraph::new(lines).block(block), area);
         return;
@@ -807,7 +819,7 @@ pub(super) fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
             let selected = idx == mm.selected_row;
             let style = if selected {
                 Style::default()
-                    .fg(Color::Yellow)
+                    .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD | Modifier::REVERSED)
             } else {
                 Style::default()
@@ -823,6 +835,8 @@ pub(super) fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
     let rule_label = if rule_count == 1 { "rule" } else { "rules" };
     let block = Block::default()
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Cyan))
         .title(format!(" Model Map ({rule_count} {rule_label}) "));
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
@@ -894,7 +908,7 @@ pub(super) fn draw_routes(f: &mut Frame, app: &App, area: Rect) {
             };
             let style = if selected {
                 Style::default()
-                    .fg(Color::Yellow)
+                    .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD | Modifier::REVERSED)
             } else if entry.enabled {
                 Style::default().fg(Color::Green)
@@ -911,6 +925,8 @@ pub(super) fn draw_routes(f: &mut Frame, app: &App, area: Rect) {
     let enabled_count = r.entries.iter().filter(|e| e.enabled).count();
     let block = Block::default()
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Cyan))
         .title(format!(" Proxy Routes ({enabled_count} active) "));
     f.render_widget(Paragraph::new(lines).block(block), area);
 }

@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import type { PresetDto, Provider, ProviderProtocol, ToolKind } from "../types";
 import { listPresets, probeModelsAdhoc, probeProviderModels } from "../api";
+import { RefreshIcon, XIcon } from "./Icons";
+import { Switch } from "./ui";
 
 export interface ProviderFormProps {
   tool: ToolKind;
@@ -58,6 +60,14 @@ export default function ProviderForm({
     listPresets(tool).then(setPresets).catch(() => {});
   }, [tool]);
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+
   const applyPreset = (p: PresetDto | null) => {
     if (!p || editing) return;
     setId(p.id);
@@ -74,7 +84,7 @@ export default function ProviderForm({
   const probeModels = async () => {
     setErr(null);
     if (!official && !baseUrl.trim()) {
-      setErr("Base URL is required");
+      setErr("Base URL is required before probing models.");
       return;
     }
     setProbing(true);
@@ -85,14 +95,10 @@ export default function ProviderForm({
             apiKey: key.trim() || null,
             protocol: protocol || null,
           })
-        : await probeModelsAdhoc(
-            baseUrl,
-            key.trim() || null,
-            protocol || null
-          );
+        : await probeModelsAdhoc(baseUrl, key.trim() || null, protocol || null);
       setProbedModels(models);
       if (models.length === 0) {
-        setErr("No models returned from /v1/models");
+        setErr("No models returned from /v1/models.");
       }
     } catch (e) {
       setErr(String(e));
@@ -104,13 +110,11 @@ export default function ProviderForm({
   const submit = async () => {
     setErr(null);
     if (!id.trim()) {
-      setErr("Name is required");
+      setErr("Provider name is required.");
       return;
     }
-    // In edit mode: non-official providers must have a base URL (empty would
-    // silently promote them to Official via base_url=null in the backend).
     if (editing && !official && !baseUrl.trim()) {
-      setErr("Base URL is required (or check Official login)");
+      setErr("Base URL is required unless Official login is enabled.");
       return;
     }
     let extraObj: Record<string, unknown> = {};
@@ -118,12 +122,12 @@ export default function ProviderForm({
       try {
         const parsed = JSON.parse(extraText);
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          setErr("extra must be a JSON object");
+          setErr("Extra configuration must be a JSON object.");
           return;
         }
         extraObj = parsed as Record<string, unknown>;
       } catch {
-        setErr("extra is not valid JSON");
+        setErr("Extra configuration is not valid JSON.");
         return;
       }
     }
@@ -154,113 +158,158 @@ export default function ProviderForm({
   };
 
   return (
-    <div className="fixed inset-0 z-40 bg-black/30 flex items-center justify-center">
-      <div className="bg-white rounded-lg shadow-xl w-[480px] max-h-[90vh] overflow-y-auto p-5">
-        <h3 className="text-lg font-semibold mb-4">
-          {editing ? `Edit ${editing.id}` : "Add Provider"}
-        </h3>
-        <div className="space-y-3">
+    <div
+      className="fixed inset-0 z-40 bg-black/45 backdrop-blur-sm flex items-center justify-center p-4"
+      onClick={onClose}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        className="console-panel shadow-2xl w-[520px] max-w-full max-h-[90vh] flex flex-col overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="px-5 py-4 border-b border-[var(--border)] flex items-center justify-between">
+          <div>
+            <h3 className="text-[15px] font-semibold text-[var(--ink-primary)]">
+              {editing ? `Edit ${editing.id}` : "Add provider"}
+            </h3>
+            <p className="text-xs text-[var(--ink-muted)] mt-0.5">
+              Target tool: <span className="font-mono">{tool}</span>
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close"
+            className="p-1 rounded-md text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]"
+          >
+            <XIcon size={15} />
+          </button>
+        </div>
+
+        <div className="p-5 overflow-y-auto space-y-4">
           {!editing && (
-          <div>
-            <label className="block text-xs text-gray-500 mb-1">Preset</label>
-            <select
-              className="w-full border rounded px-2 py-1.5 text-sm"
-              defaultValue=""
-              onChange={(e) =>
-                applyPreset(presets.find((p) => p.id === e.target.value) ?? null)
-              }
-            >
-              <option value="">(no preset)</option>
-              {presets.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.label}
-                  {p.is_official ? " (official)" : ""}
-                </option>
-              ))}
-            </select>
-          </div>
+            <div>
+              <label className="block text-xs font-medium text-[var(--ink-secondary)] mb-1">
+                Preset template
+              </label>
+              <select
+                className="console-input w-full"
+                defaultValue=""
+                onChange={(e) =>
+                  applyPreset(presets.find((p) => p.id === e.target.value) ?? null)
+                }
+              >
+                <option value="">Start from scratch…</option>
+                {presets.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.label}
+                    {p.is_official ? " (official)" : ""}
+                  </option>
+                ))}
+              </select>
+            </div>
           )}
-          <div>
-            <label className="block text-xs text-gray-500 mb-1">Name</label>
-            <input
-              className="w-full border rounded px-2 py-1.5 text-sm"
-              value={id}
-              disabled={!!editing}
-              onChange={(e) => setId(e.target.value)}
-            />
-          </div>
-          <div>
-            <label className="block text-xs text-gray-500 mb-1">
-              Base URL (empty uses global default from Settings)
-            </label>
-            <input
-              className="w-full border rounded px-2 py-1.5 text-sm"
-              value={baseUrl}
-              disabled={official}
-              onChange={(e) => setBaseUrl(e.target.value)}
-              placeholder="https://..."
-            />
-          </div>
-          <label className="flex items-center gap-2 text-sm text-gray-600">
-            <input
-              type="checkbox"
-              checked={official}
-              onChange={(e) => setOfficial(e.target.checked)}
-            />
-            Official login (OAuth / first-party; ignores global URL &amp; model)
-          </label>
+
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="block text-xs text-gray-500 mb-1">Protocol</label>
+              <label className="block text-xs font-medium text-[var(--ink-secondary)] mb-1">
+                Name
+              </label>
+              <input
+                className="console-input w-full font-mono"
+                value={id}
+                disabled={!!editing}
+                placeholder="e.g. deepseek"
+                onChange={(e) => setId(e.target.value)}
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-[var(--ink-secondary)] mb-1">
+                Wire protocol
+              </label>
               <select
-                className="w-full border rounded px-2 py-1.5 text-sm"
+                className="console-input w-full"
                 value={protocol}
                 onChange={(e) => setProtocol(e.target.value as ProviderProtocol | "")}
               >
-                <option value="">auto</option>
+                <option value="">Auto-detect</option>
                 <option value="chat">chat (OpenAI)</option>
                 <option value="messages">messages (Anthropic)</option>
                 <option value="responses">responses (Codex)</option>
                 <option value="gemini">gemini (Google)</option>
               </select>
             </div>
+          </div>
+
+          <div className="console-well p-3 flex items-center justify-between gap-3">
             <div>
-              <label className="block text-xs text-gray-500 mb-1">
-                API Key{editing ? " (empty = unchanged)" : ""}
-              </label>
-              <input
-                className="w-full border rounded px-2 py-1.5 text-sm"
-                type="password"
-                value={key}
-                onChange={(e) => setKey(e.target.value)}
-              />
+              <div className="text-[13px] font-medium text-[var(--ink-primary)]">
+                Official login
+              </div>
+              <div className="text-xs text-[var(--ink-muted)]">
+                Use first-party OAuth / subscription; ignores global base URL and model.
+              </div>
             </div>
+            <Switch
+              checked={official}
+              onChange={setOfficial}
+              ariaLabel="Official login"
+            />
           </div>
 
           <div>
-            <label className="block text-xs text-gray-500 mb-1">
-              Model (empty = global default)
+            <label className="block text-xs font-medium text-[var(--ink-secondary)] mb-1">
+              Base URL
+            </label>
+            <input
+              className="console-input w-full font-mono"
+              value={baseUrl}
+              disabled={official}
+              onChange={(e) => setBaseUrl(e.target.value)}
+              placeholder="Leave blank to inherit global default"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-[var(--ink-secondary)] mb-1">
+              API key{editing ? " (leave empty to keep existing)" : ""}
+            </label>
+            <input
+              className="console-input w-full font-mono"
+              type="password"
+              value={key}
+              disabled={official}
+              placeholder={editing ? "••••••••" : "Stored securely in keychain / vault"}
+              onChange={(e) => setKey(e.target.value)}
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-[var(--ink-secondary)] mb-1">
+              Default model
             </label>
             <div className="flex gap-2">
               <input
-                className="flex-1 border rounded px-2 py-1.5 text-sm font-mono"
+                className="console-input flex-1 font-mono"
                 value={model}
                 disabled={official}
                 onChange={(e) => setModel(e.target.value)}
-                placeholder="blank = global default"
+                placeholder="Blank inherits global default"
               />
               <button
                 type="button"
                 disabled={official || probing || (!editing && !baseUrl.trim())}
                 onClick={probeModels}
-                className="px-2.5 py-1.5 text-xs rounded border bg-white hover:bg-gray-50 disabled:opacity-40 whitespace-nowrap"
+                className="btn-secondary whitespace-nowrap"
               >
-                {probing ? "Probing…" : "Probe /v1/models"}
+                <RefreshIcon size={12} className={probing ? "animate-spin" : ""} />
+                <span>{probing ? "Probing…" : "Probe models"}</span>
               </button>
             </div>
             {probedModels.length > 0 && (
               <select
-                className="w-full border rounded px-2 py-1.5 text-sm font-mono bg-white mt-1.5"
+                className="console-input w-full font-mono mt-2"
                 disabled={official}
                 value={probedModels.includes(model) ? model : ""}
                 onChange={(e) => {
@@ -268,7 +317,7 @@ export default function ProviderForm({
                 }}
               >
                 <option value="">
-                  Select probed model ({probedModels.length} available)…
+                  Choose from {probedModels.length} probed models…
                 </option>
                 {probedModels.map((m) => (
                   <option key={m} value={m}>
@@ -279,33 +328,42 @@ export default function ProviderForm({
             )}
           </div>
 
-          <details className="border rounded p-2 bg-gray-50">
-            <summary className="text-xs text-gray-600 cursor-pointer select-none">
-              Advanced / Slot overrides (extra JSON)
+          <details className="console-well p-3">
+            <summary className="text-xs font-medium text-[var(--ink-secondary)] cursor-pointer select-none">
+              Advanced slot overrides (JSON)
             </summary>
             <textarea
-              className="w-full border rounded px-2 py-1.5 text-sm font-mono mt-2 bg-white"
+              className="console-input w-full font-mono mt-2.5 text-xs"
               rows={3}
               value={extraText}
               onChange={(e) => setExtraText(e.target.value)}
+              placeholder='{"model": "..."}'
             />
           </details>
-          {err && <div className="text-sm text-red-600">{err}</div>}
+
+          {err && (
+            <div className="text-xs text-red-700 dark:text-red-300 bg-[var(--danger-soft)] border border-red-500/30 rounded-lg px-3 py-2">
+              {err}
+            </div>
+          )}
         </div>
-        <div className="flex justify-end gap-2 mt-5">
+
+        <div className="px-5 py-3.5 border-t border-[var(--border)] bg-[var(--bg-subtle)]/40 flex justify-end gap-2">
           <button
-            className="px-3 py-1.5 text-sm rounded border"
+            type="button"
+            className="btn-secondary"
             onClick={onClose}
             disabled={busy}
           >
             Cancel
           </button>
           <button
-            className="px-3 py-1.5 text-sm rounded bg-gray-900 text-white"
+            type="button"
+            className="btn-primary"
             onClick={submit}
             disabled={busy}
           >
-            {busy ? "Saving…" : "Save"}
+            {busy ? "Saving…" : editing ? "Save changes" : "Add provider"}
           </button>
         </div>
       </div>
