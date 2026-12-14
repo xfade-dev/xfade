@@ -346,6 +346,26 @@ fn process_chat_chunk_responses(st: &mut ResponsesStreamState, frames: &[Value])
                 st.usage = Some(usage.clone());
             }
         }
+        if frame.get("error").is_some() {
+            let (message, _err_type, code) =
+                extract_sse_error_fields(frame, "upstream stream failed");
+            out.push(sse_event(
+                "response.failed",
+                &json!({
+                    "type": "response.failed",
+                    "response": {
+                        "id": st.resp_id,
+                        "status": "failed",
+                        "error": {
+                            "code": code,
+                            "message": message,
+                        }
+                    }
+                }),
+            ));
+            st.finished = true;
+            break;
+        }
         let Some(choice) = frame
             .get("choices")
             .and_then(|v| v.as_array())
@@ -532,6 +552,7 @@ pub fn request_chat_to_responses(body: &[u8], model_override: Option<&str>) -> R
     if let Some(v) = obj
         .get("max_tokens")
         .or_else(|| obj.get("max_output_tokens"))
+        .or_else(|| obj.get("max_completion_tokens"))
     {
         out.insert("max_output_tokens".into(), v.clone());
     }
@@ -545,17 +566,17 @@ pub fn request_chat_to_responses(body: &[u8], model_override: Option<&str>) -> R
             let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("user");
             let content = msg.get("content").cloned().unwrap_or(Value::Null);
             match role {
-                "system" => {
+                "system" | "developer" => {
                     responses_input.push(json!({
-                        "role": "system",
-                        "content": content,
+                        "role": role,
+                        "content": chat_content_to_responses(content, false),
                     }));
                 }
                 "assistant" => {
                     if !content.is_null() && content != "" {
                         responses_input.push(json!({
                             "role": "assistant",
-                            "content": content,
+                            "content": chat_content_to_responses(content, true),
                         }));
                     }
                     if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
@@ -586,13 +607,13 @@ pub fn request_chat_to_responses(body: &[u8], model_override: Option<&str>) -> R
                     responses_input.push(json!({
                         "type": "function_call_output",
                         "call_id": call_id,
-                        "output": content,
+                        "output": chat_tool_output_to_responses(content),
                     }));
                 }
                 _ => {
                     responses_input.push(json!({
                         "role": "user",
-                        "content": content,
+                        "content": chat_content_to_responses(content, false),
                     }));
                 }
             }
@@ -739,13 +760,155 @@ pub fn response_responses_to_chat(body: &[u8], req_model: &str) -> Result<Bytes>
     Ok(Bytes::from(serde_json::to_vec(&resp)?))
 }
 
+/// Convert Chat message content (string or OpenAI part array) into Responses API shape.
+fn chat_content_to_responses(content: Value, is_assistant: bool) -> Value {
+    let text_part_type = if is_assistant {
+        "output_text"
+    } else {
+        "input_text"
+    };
+    let Value::Array(parts) = content else {
+        return content;
+    };
+    let mapped = parts
+        .into_iter()
+        .map(|part| {
+            let ptype = part.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            match ptype {
+                "text" => json!({
+                    "type": text_part_type,
+                    "text": part.get("text").and_then(|v| v.as_str()).unwrap_or(""),
+                }),
+                "image_url" if !is_assistant => {
+                    let url = part
+                        .pointer("/image_url/url")
+                        .or_else(|| part.get("image_url"))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    json!({
+                        "type": "input_image",
+                        "image_url": url,
+                    })
+                }
+                _ => part,
+            }
+        })
+        .collect();
+    Value::Array(mapped)
+}
+
+/// Convert a Chat `role: "tool"` content field to a Responses `function_call_output.output` string.
+fn chat_tool_output_to_responses(content: Value) -> Value {
+    match content {
+        Value::Array(parts) => {
+            let joined: String = parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>()
+                .join("");
+            Value::String(joined)
+        }
+        other => other,
+    }
+}
+
+/// Extract concatenated text from a Responses `message` item.
+fn extract_response_message_text(item: &Value) -> String {
+    match item.get("content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|part| part.get("text").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    }
+}
+
+/// Map a Responses API `usage` object into OpenAI Chat Completions `usage` shape.
+fn chat_usage_from_responses(usage: &Value) -> Value {
+    let inp = usage
+        .get("input_tokens")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let out = usage
+        .get("output_tokens")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let total = usage
+        .get("total_tokens")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(inp + out);
+    let mut mapped = json!({
+        "prompt_tokens": inp,
+        "completion_tokens": out,
+        "total_tokens": total,
+    });
+    if let Some(cached) = usage
+        .pointer("/input_tokens_details/cached_tokens")
+        .or_else(|| usage.pointer("/input_token_details/cached_tokens"))
+        .and_then(|v| v.as_i64())
+    {
+        mapped["prompt_tokens_details"] = json!({ "cached_tokens": cached });
+    }
+    if let Some(reasoning) = usage
+        .pointer("/output_tokens_details/reasoning_tokens")
+        .and_then(|v| v.as_i64())
+    {
+        mapped["completion_tokens_details"] = json!({ "reasoning_tokens": reasoning });
+    }
+    mapped
+}
+
 #[derive(Debug, Default)]
 struct ResponsesToChatStreamState {
     resp_id: String,
     model: String,
     tool_indices: std::collections::HashMap<String, usize>,
+    tool_args_seen: std::collections::HashSet<usize>,
     next_tool_index: usize,
+    emitted_text_delta: bool,
     finished: bool,
+}
+
+fn push_chat_finish(
+    st: &mut ResponsesToChatStreamState,
+    pending: &mut std::collections::VecDeque<std::io::Result<Bytes>>,
+    finish_reason: &str,
+    usage: Option<Value>,
+) {
+    pending.push_back(Ok(sse_chat_chunk(
+        &st.resp_id,
+        &st.model,
+        json!({}),
+        Some(finish_reason),
+        usage,
+    )));
+    pending.push_back(Ok(Bytes::from("data: [DONE]\n\n")));
+    st.finished = true;
+}
+
+fn push_chat_error(
+    st: &mut ResponsesToChatStreamState,
+    pending: &mut std::collections::VecDeque<std::io::Result<Bytes>>,
+    data: &Value,
+) {
+    for frame in sse_chat_error_frames(data, "upstream responses stream failed") {
+        pending.push_back(Ok(frame));
+    }
+    st.finished = true;
+}
+
+fn incomplete_finish_reason(data: &Value, has_tools: bool) -> &'static str {
+    match data
+        .pointer("/response/incomplete_details/reason")
+        .and_then(|v| v.as_str())
+    {
+        Some("max_output_tokens") => "length",
+        Some("content_filter") => "content_filter",
+        _ if has_tools => "tool_calls",
+        _ => "length",
+    }
 }
 
 pub fn stream_responses_to_chat<S>(
@@ -791,14 +954,7 @@ where
                         } else {
                             "stop"
                         };
-                        st.pending.push_back(Ok(sse_chat_delta(
-                            &st.st.resp_id,
-                            &st.st.model,
-                            json!({}),
-                            Some(finish),
-                        )));
-                        st.pending.push_back(Ok(Bytes::from("data: [DONE]\n\n")));
-                        st.st.finished = true;
+                        push_chat_finish(&mut st.st, &mut st.pending, finish, None);
                     }
                     continue;
                 }
@@ -827,20 +983,13 @@ fn process_responses_sse_event(
     ev: &SseEvent,
     pending: &mut std::collections::VecDeque<std::io::Result<Bytes>>,
 ) {
-    if ev.data == "[DONE]" {
+    if ev.data.trim() == "[DONE]" {
         let finish = if st.next_tool_index > 0 {
             "tool_calls"
         } else {
             "stop"
         };
-        pending.push_back(Ok(sse_chat_delta(
-            &st.resp_id,
-            &st.model,
-            json!({}),
-            Some(finish),
-        )));
-        pending.push_back(Ok(Bytes::from("data: [DONE]\n\n")));
-        st.finished = true;
+        push_chat_finish(st, pending, finish, None);
         return;
     }
 
@@ -854,32 +1003,50 @@ fn process_responses_sse_event(
         st.resp_id = id.to_string();
     }
 
-    let event_name = ev.event.as_deref().unwrap_or("");
+    let event_name = resolve_sse_event_name(ev, &data);
     match event_name {
         "response.output_item.added" => {
             if let Some(item) = data.get("item").or_else(|| data.get("output_item")) {
                 if item.get("type").and_then(|t| t.as_str()) == Some("function_call") {
-                    let item_id = item
+                    let lookup_id = item
                         .get("id")
                         .or_else(|| item.get("call_id"))
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
+                    let call_id = item
+                        .get("call_id")
+                        .or_else(|| item.get("id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if !lookup_id.is_empty() && st.tool_indices.contains_key(&lookup_id) {
+                        return;
+                    }
                     let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let initial_args = item.get("arguments").and_then(|v| v.as_str()).unwrap_or("");
                     let idx = st.next_tool_index;
                     st.next_tool_index += 1;
-                    st.tool_indices.insert(item_id.clone(), idx);
+                    if !lookup_id.is_empty() {
+                        st.tool_indices.insert(lookup_id, idx);
+                    }
+                    if !call_id.is_empty() {
+                        st.tool_indices.entry(call_id.clone()).or_insert(idx);
+                    }
+                    if !initial_args.is_empty() {
+                        st.tool_args_seen.insert(idx);
+                    }
                     pending.push_back(Ok(sse_chat_delta(
                         &st.resp_id,
                         &st.model,
                         json!({
                             "tool_calls": [{
                                 "index": idx,
-                                "id": item_id,
+                                "id": call_id,
                                 "type": "function",
                                 "function": {
                                     "name": name,
-                                    "arguments": ""
+                                    "arguments": initial_args
                                 }
                             }]
                         }),
@@ -889,9 +1056,16 @@ fn process_responses_sse_event(
             }
         }
         "response.function_call_arguments.delta" => {
-            let item_id = data.get("item_id").and_then(|v| v.as_str()).unwrap_or("");
+            let item_id = data
+                .get("item_id")
+                .or_else(|| data.get("call_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let delta = data.get("delta").and_then(|v| v.as_str()).unwrap_or("");
             let idx = st.tool_indices.get(item_id).copied().unwrap_or(0);
+            if !delta.is_empty() {
+                st.tool_args_seen.insert(idx);
+            }
             pending.push_back(Ok(sse_chat_delta(
                 &st.resp_id,
                 &st.model,
@@ -908,35 +1082,88 @@ fn process_responses_sse_event(
         }
         "response.output_item.done" => {
             if let Some(item) = data.get("item").or_else(|| data.get("output_item")) {
-                if item.get("type").and_then(|t| t.as_str()) == Some("function_call") {
-                    let item_id = item
+                let item_type = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                if item_type == "function_call" {
+                    let lookup_id = item
                         .get("id")
                         .or_else(|| item.get("call_id"))
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
-                    if !st.tool_indices.contains_key(item_id) {
-                        let idx = st.next_tool_index;
-                        st.next_tool_index += 1;
-                        st.tool_indices.insert(item_id.to_string(), idx);
-                        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                        let args = item
-                            .get("arguments")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("{}");
+                    let call_id = item
+                        .get("call_id")
+                        .or_else(|| item.get("id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let existing_idx = st
+                        .tool_indices
+                        .get(lookup_id)
+                        .or_else(|| st.tool_indices.get(call_id))
+                        .copied();
+                    match existing_idx {
+                        None => {
+                            let idx = st.next_tool_index;
+                            st.next_tool_index += 1;
+                            if !lookup_id.is_empty() {
+                                st.tool_indices.insert(lookup_id.to_string(), idx);
+                            }
+                            if !call_id.is_empty() {
+                                st.tool_indices.entry(call_id.to_string()).or_insert(idx);
+                            }
+                            st.tool_args_seen.insert(idx);
+                            let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                            let args = item
+                                .get("arguments")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("{}");
+                            pending.push_back(Ok(sse_chat_delta(
+                                &st.resp_id,
+                                &st.model,
+                                json!({
+                                    "tool_calls": [{
+                                        "index": idx,
+                                        "id": call_id,
+                                        "type": "function",
+                                        "function": {
+                                            "name": name,
+                                            "arguments": args
+                                        }
+                                    }]
+                                }),
+                                None,
+                            )));
+                        }
+                        Some(idx) if !st.tool_args_seen.contains(&idx) => {
+                            if let Some(args) = item
+                                .get("arguments")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                            {
+                                st.tool_args_seen.insert(idx);
+                                pending.push_back(Ok(sse_chat_delta(
+                                    &st.resp_id,
+                                    &st.model,
+                                    json!({
+                                        "tool_calls": [{
+                                            "index": idx,
+                                            "function": {
+                                                "arguments": args
+                                            }
+                                        }]
+                                    }),
+                                    None,
+                                )));
+                            }
+                        }
+                        Some(_) => {}
+                    }
+                } else if item_type == "message" && !st.emitted_text_delta {
+                    let text = extract_response_message_text(item);
+                    if !text.is_empty() {
+                        st.emitted_text_delta = true;
                         pending.push_back(Ok(sse_chat_delta(
                             &st.resp_id,
                             &st.model,
-                            json!({
-                                "tool_calls": [{
-                                    "index": idx,
-                                    "id": item_id,
-                                    "type": "function",
-                                    "function": {
-                                        "name": name,
-                                        "arguments": args
-                                    }
-                                }]
-                            }),
+                            json!({ "content": text }),
                             None,
                         )));
                     }
@@ -950,6 +1177,7 @@ fn process_responses_sse_event(
                 .or_else(|| data.pointer("/delta/text").and_then(|v| v.as_str()))
                 .unwrap_or_default();
             if !text.is_empty() {
+                st.emitted_text_delta = true;
                 pending.push_back(Ok(sse_chat_delta(
                     &st.resp_id,
                     &st.model,
@@ -960,20 +1188,68 @@ fn process_responses_sse_event(
                 )));
             }
         }
-        "response.done" | "response.completed" => {
-            let finish = if st.next_tool_index > 0 {
+        "response.reasoning_summary_text.delta"
+        | "response.reasoning_text.delta"
+        | "response.reasoning.delta" => {
+            let text = data
+                .get("delta")
+                .and_then(|v| v.as_str())
+                .or_else(|| data.pointer("/delta/text").and_then(|v| v.as_str()))
+                .unwrap_or_default();
+            if !text.is_empty() {
+                pending.push_back(Ok(sse_chat_delta(
+                    &st.resp_id,
+                    &st.model,
+                    json!({
+                        "reasoning_content": text
+                    }),
+                    None,
+                )));
+            }
+        }
+        "response.done" | "response.completed" | "response.incomplete" => {
+            let status = data
+                .pointer("/response/status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if status == "failed" {
+                push_chat_error(st, pending, &data);
+                return;
+            }
+            if !st.emitted_text_delta && st.next_tool_index == 0 {
+                if let Some(output) = data.pointer("/response/output").and_then(|v| v.as_array()) {
+                    let mut combined = String::new();
+                    for item in output {
+                        if item.get("type").and_then(|t| t.as_str()) == Some("message") {
+                            combined.push_str(&extract_response_message_text(item));
+                        }
+                    }
+                    if !combined.is_empty() {
+                        st.emitted_text_delta = true;
+                        pending.push_back(Ok(sse_chat_delta(
+                            &st.resp_id,
+                            &st.model,
+                            json!({ "content": combined }),
+                            None,
+                        )));
+                    }
+                }
+            }
+            let finish = if event_name == "response.incomplete" || status == "incomplete" {
+                incomplete_finish_reason(&data, st.next_tool_index > 0)
+            } else if st.next_tool_index > 0 {
                 "tool_calls"
             } else {
                 "stop"
             };
-            pending.push_back(Ok(sse_chat_delta(
-                &st.resp_id,
-                &st.model,
-                json!({}),
-                Some(finish),
-            )));
-            pending.push_back(Ok(Bytes::from("data: [DONE]\n\n")));
-            st.finished = true;
+            let usage = data
+                .pointer("/response/usage")
+                .or_else(|| data.get("usage"))
+                .map(chat_usage_from_responses);
+            push_chat_finish(st, pending, finish, usage);
+        }
+        "response.failed" | "error" => {
+            push_chat_error(st, pending, &data);
         }
         _ => {}
     }

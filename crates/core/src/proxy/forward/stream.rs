@@ -1,5 +1,66 @@
 use super::*;
 
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+
+/// Tracks raw upstream byte arrival separately from post-conversion output so
+/// upstream keepalives or dropped frames do not falsely trigger `idle_timeout`,
+/// while genuine upstream silence still times out even when downstream keepalive
+/// frames are injected outside `make_robust_stream`.
+pub(super) struct StreamActivity {
+    origin: Instant,
+    last_raw_ms: AtomicU64,
+    last_out_ms: AtomicU64,
+    interrupted_kind: AtomicU8,
+}
+
+impl StreamActivity {
+    const KIND_IDLE_TIMEOUT: u8 = 1;
+    const KIND_READ_ERROR: u8 = 2;
+
+    pub(super) fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+            last_raw_ms: AtomicU64::new(0),
+            last_out_ms: AtomicU64::new(0),
+            interrupted_kind: AtomicU8::new(0),
+        }
+    }
+
+    pub(super) fn touch_raw(&self) {
+        self.last_raw_ms
+            .store(self.origin.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+
+    pub(super) fn touch_out(&self) {
+        self.last_out_ms
+            .store(self.origin.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+
+    pub(super) fn raw_idle(&self) -> Duration {
+        let now = self.origin.elapsed().as_millis() as u64;
+        Duration::from_millis(now.saturating_sub(self.last_raw_ms.load(Ordering::Relaxed)))
+    }
+
+    pub(super) fn out_idle(&self) -> Duration {
+        let now = self.origin.elapsed().as_millis() as u64;
+        Duration::from_millis(now.saturating_sub(self.last_out_ms.load(Ordering::Relaxed)))
+    }
+
+    fn set_interrupted_kind(&self, kind: u8) {
+        let _ = self
+            .interrupted_kind
+            .compare_exchange(0, kind, Ordering::SeqCst, Ordering::SeqCst);
+    }
+
+    fn interrupted_error_message(&self) -> String {
+        match self.interrupted_kind.load(Ordering::SeqCst) {
+            Self::KIND_IDLE_TIMEOUT => "upstream stream interrupted (idle_timeout)".to_string(),
+            Self::KIND_READ_ERROR => "upstream stream interrupted (read_error)".to_string(),
+            _ => "upstream stream interrupted".to_string(),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn make_robust_stream<S>(
     stream: S,
@@ -11,6 +72,7 @@ pub(super) fn make_robust_stream<S>(
     circuit_breaker: Arc<crate::proxy::CircuitBreaker>,
     db: crate::store::db::Database,
     interrupted_flag: Arc<std::sync::atomic::AtomicBool>,
+    activity: Option<Arc<StreamActivity>>,
 ) -> impl futures::Stream<Item = std::io::Result<Bytes>> + Send + 'static
 where
     S: futures::Stream<Item = std::io::Result<Bytes>> + Send + 'static,
@@ -25,6 +87,7 @@ where
         circuit_breaker: Arc<crate::proxy::CircuitBreaker>,
         db: crate::store::db::Database,
         interrupted_flag: Arc<std::sync::atomic::AtomicBool>,
+        activity: Option<Arc<StreamActivity>>,
         emitted_interrupted: bool,
     }
 
@@ -38,6 +101,7 @@ where
         circuit_breaker,
         db,
         interrupted_flag,
+        activity,
         emitted_interrupted: false,
     };
 
@@ -46,32 +110,77 @@ where
             return None;
         }
 
-        match tokio::time::timeout(st.idle_timeout, st.stream.next()).await {
-            Ok(Some(Ok(chunk))) => {
-                let text = String::from_utf8_lossy(&chunk);
-                if !st.has_tool_call
-                    && (text.contains("tool_calls")
-                        || text.contains("tool_use")
-                        || text.contains("function_call"))
-                {
-                    st.has_tool_call = true;
+        loop {
+            let wait_for = match &st.activity {
+                Some(act) => st.idle_timeout.saturating_sub(act.raw_idle()),
+                None => st.idle_timeout,
+            };
+            if wait_for.is_zero() {
+                if let Some(act) = &st.activity {
+                    act.set_interrupted_kind(StreamActivity::KIND_IDLE_TIMEOUT);
+                    eprintln!(
+                        "[xfade::proxy] req_id={} provider={} upstream stream idle timeout after {}ms (raw_idle_ms={}, converted_idle_ms={})",
+                        st.req_id,
+                        st.provider_id,
+                        st.idle_timeout.as_millis(),
+                        act.raw_idle().as_millis(),
+                        act.out_idle().as_millis(),
+                    );
                 }
-                return Some((Ok(chunk), st));
+                break;
             }
-            Ok(Some(Err(err))) => {
-                eprintln!(
-                    "[xfade::proxy] req_id={} provider={} upstream stream read error: {}",
-                    st.req_id, st.provider_id, err
-                );
-            }
-            Ok(None) => return None,
-            Err(_timeout_elapsed) => {
-                eprintln!(
-                    "[xfade::proxy] req_id={} provider={} upstream stream idle timeout after {}ms",
-                    st.req_id,
-                    st.provider_id,
-                    st.idle_timeout.as_millis()
-                );
+
+            match tokio::time::timeout(wait_for, st.stream.next()).await {
+                Ok(Some(Ok(chunk))) => {
+                    if let Some(act) = &st.activity {
+                        act.touch_out();
+                    }
+                    let text = String::from_utf8_lossy(&chunk);
+                    if !st.has_tool_call
+                        && (text.contains("tool_calls")
+                            || text.contains("tool_use")
+                            || text.contains("function_call"))
+                    {
+                        st.has_tool_call = true;
+                    }
+                    return Some((Ok(chunk), st));
+                }
+                Ok(Some(Err(err))) => {
+                    if let Some(act) = &st.activity {
+                        act.set_interrupted_kind(StreamActivity::KIND_READ_ERROR);
+                    }
+                    eprintln!(
+                        "[xfade::proxy] req_id={} provider={} upstream stream read error: {}",
+                        st.req_id, st.provider_id, err
+                    );
+                    break;
+                }
+                Ok(None) => return None,
+                Err(_timeout_elapsed) => {
+                    if let Some(act) = &st.activity {
+                        let raw_idle = act.raw_idle();
+                        if raw_idle < st.idle_timeout {
+                            continue;
+                        }
+                        act.set_interrupted_kind(StreamActivity::KIND_IDLE_TIMEOUT);
+                        eprintln!(
+                            "[xfade::proxy] req_id={} provider={} upstream stream idle timeout after {}ms (raw_idle_ms={}, converted_idle_ms={})",
+                            st.req_id,
+                            st.provider_id,
+                            st.idle_timeout.as_millis(),
+                            raw_idle.as_millis(),
+                            act.out_idle().as_millis(),
+                        );
+                    } else {
+                        eprintln!(
+                            "[xfade::proxy] req_id={} provider={} upstream stream idle timeout after {}ms",
+                            st.req_id,
+                            st.provider_id,
+                            st.idle_timeout.as_millis()
+                        );
+                    }
+                    break;
+                }
             }
         }
 
@@ -201,11 +310,15 @@ where
     let raw_chained = futures::stream::iter(buffered_chunks.into_iter().map(Ok))
         .chain(raw_stream.map(|r| r.map_err(|e| std::io::Error::other(e.to_string()))));
 
+    let activity = Arc::new(StreamActivity::new());
+    let activity_for_upstream = activity.clone();
     let upstream = raw_chained.then(move |chunk_result| {
         let head = head_for_stream.clone();
         let tail = tail_for_stream.clone();
+        let activity = activity_for_upstream.clone();
         async move {
             if let Ok(chunk) = &chunk_result {
+                activity.touch_raw();
                 push_head_and_tail(&head, &tail, chunk);
             }
             chunk_result
@@ -263,6 +376,7 @@ where
         cb.clone(),
         db.clone(),
         interrupted_flag.clone(),
+        Some(activity.clone()),
     );
     let keepalive = make_keepalive_stream(robust, inbound_proto, SSE_KEEPALIVE_INTERVAL);
 
@@ -283,6 +397,7 @@ where
         upstream_domain,
         failover_path_owned,
         interrupted_flag,
+        Some(activity),
         cb,
         log_meta.clone(),
     );
@@ -441,6 +556,7 @@ pub(super) fn make_tapped_streaming_body_with_flag<S>(
     upstream_domain: String,
     failover_path: Option<String>,
     interrupted_flag: Arc<std::sync::atomic::AtomicBool>,
+    activity: Option<Arc<StreamActivity>>,
     circuit_breaker: Arc<crate::proxy::CircuitBreaker>,
     log_meta: RouteLogMeta,
 ) -> Body
@@ -465,6 +581,7 @@ where
         upstream_domain,
         failover_path,
         interrupted_flag,
+        activity,
         circuit_breaker,
         log_meta,
     })
@@ -492,6 +609,7 @@ pub(super) struct TailLogStream {
     upstream_domain: String,
     failover_path: Option<String>,
     interrupted_flag: Arc<std::sync::atomic::AtomicBool>,
+    activity: Option<Arc<StreamActivity>>,
     circuit_breaker: Arc<crate::proxy::CircuitBreaker>,
     log_meta: RouteLogMeta,
 }
@@ -603,7 +721,12 @@ impl futures::Stream for TailLogStream {
                         .interrupted_flag
                         .load(std::sync::atomic::Ordering::SeqCst);
                     let err = if is_interrupted {
-                        Some("upstream stream interrupted".to_string())
+                        Some(
+                            this.activity
+                                .as_ref()
+                                .map(|a| a.interrupted_error_message())
+                                .unwrap_or_else(|| "upstream stream interrupted".to_string()),
+                        )
                     } else {
                         this.circuit_breaker
                             .record_success_streamed(&this.circuit_key);

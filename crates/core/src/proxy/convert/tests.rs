@@ -680,3 +680,353 @@ async fn stream_anthropic_to_chat_routes_tool_deltas_by_block_index() {
         .expect("tool argument delta");
     assert_eq!(tool_delta["index"], 0);
 }
+
+#[tokio::test]
+async fn stream_responses_to_chat_dispatches_json_type_without_sse_event_line() {
+    let frames = vec![
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"deepseek-v4-pro\"}}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":84,\"output_tokens\":52,\"total_tokens\":136}}}\n\n",
+        "data: [DONE]\n\n",
+    ];
+    let stream = futures::stream::iter(frames.into_iter().map(|s| Ok(Bytes::from(s))));
+    let out = String::from_utf8(
+        collect_stream(stream_responses_to_chat(stream, "deepseek-v4-pro".into())).await,
+    )
+    .unwrap();
+
+    let parsed: Vec<serde_json::Value> = out
+        .lines()
+        .filter_map(|l| l.strip_prefix("data:"))
+        .map(str::trim)
+        .filter(|d| !d.is_empty() && *d != "[DONE]")
+        .map(|d| serde_json::from_str(d).unwrap())
+        .collect();
+
+    let text: String = parsed
+        .iter()
+        .filter_map(|v| {
+            v.pointer("/choices/0/delta/content")
+                .and_then(|s| s.as_str())
+        })
+        .collect();
+    assert_eq!(
+        text, "OK",
+        "expected text delta from JSON type, got:\n{out}"
+    );
+
+    let finishes: Vec<&str> = parsed
+        .iter()
+        .filter_map(|v| {
+            v.pointer("/choices/0/finish_reason")
+                .and_then(|s| s.as_str())
+        })
+        .collect();
+    assert_eq!(
+        finishes,
+        vec!["stop"],
+        "expected single finish, got:\n{out}"
+    );
+    assert_eq!(out.matches("data: [DONE]").count(), 1, "got:\n{out}");
+
+    let usage = parsed
+        .iter()
+        .find_map(|v| v.get("usage"))
+        .expect("expected usage in final chunk");
+    assert_eq!(usage["prompt_tokens"], 84);
+    assert_eq!(usage["completion_tokens"], 52);
+    assert_eq!(usage["total_tokens"], 136);
+}
+
+#[tokio::test]
+async fn stream_responses_to_chat_handles_generic_event_and_crlf_keepalive() {
+    let payload = concat!(
+        ": keepalive\r\n\r\n",
+        "event: message\r\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r_msg\"}}\r\n\r\n",
+        "event: message\r\n",
+        "data: {\"type\":\"response.output_text.delta\",\r\n",
+        "data: \"delta\":\"你好世界\"}\r\n\r\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_msg\",\"status\":\"completed\"}}\r\n\r\n",
+    );
+    let bytes = payload.as_bytes();
+    for pos in 0..=bytes.len() {
+        let parts = vec![
+            Ok(Bytes::from(bytes[..pos].to_vec())),
+            Ok(Bytes::from(bytes[pos..].to_vec())),
+        ];
+        let out = String::from_utf8(
+            collect_stream(stream_responses_to_chat(
+                futures::stream::iter(parts),
+                "m".into(),
+            ))
+            .await,
+        )
+        .unwrap();
+        let text: String = out
+            .lines()
+            .filter_map(|l| l.strip_prefix("data:"))
+            .filter_map(|d| serde_json::from_str::<serde_json::Value>(d.trim()).ok())
+            .filter_map(|v| {
+                v.pointer("/choices/0/delta/content")
+                    .and_then(|s| s.as_str())
+                    .map(String::from)
+            })
+            .collect();
+        assert_eq!(text, "你好世界", "split at {pos} produced:\n{out}");
+    }
+}
+
+#[tokio::test]
+async fn stream_responses_to_chat_maps_tool_call_id_interleaved_and_done_fallback() {
+    let frames = vec![
+        "data: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"fc_1\",\"call_id\":\"call_1\",\"type\":\"function_call\",\"name\":\"tool_a\"}}\n\n",
+        "data: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"fc_2\",\"call_id\":\"call_2\",\"type\":\"function_call\",\"name\":\"tool_b\"}}\n\n",
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{\\\"x\\\":1}\"}\n\n",
+        // tool_a already streamed args via delta: done must NOT duplicate them.
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_1\",\"call_id\":\"call_1\",\"type\":\"function_call\",\"name\":\"tool_a\",\"arguments\":\"{\\\"x\\\":1}\"}}\n\n",
+        // tool_b had no delta: done carries the full arguments.
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_2\",\"call_id\":\"call_2\",\"type\":\"function_call\",\"name\":\"tool_b\",\"arguments\":\"{\\\"y\\\":2}\"}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+    ];
+    let stream = futures::stream::iter(frames.into_iter().map(|s| Ok(Bytes::from(s))));
+    let out = String::from_utf8(collect_stream(stream_responses_to_chat(stream, "m".into())).await)
+        .unwrap();
+
+    let deltas: Vec<serde_json::Value> = out
+        .lines()
+        .filter_map(|l| l.strip_prefix("data:"))
+        .filter_map(|d| serde_json::from_str::<serde_json::Value>(d.trim()).ok())
+        .collect();
+
+    let mut args_by_idx: std::collections::BTreeMap<u64, String> = Default::default();
+    let mut ids_by_idx: std::collections::BTreeMap<u64, String> = Default::default();
+    for v in &deltas {
+        if let Some(tc) = v.pointer("/choices/0/delta/tool_calls/0") {
+            let idx = tc["index"].as_u64().unwrap();
+            if let Some(id) = tc.get("id").and_then(|s| s.as_str()) {
+                ids_by_idx.insert(idx, id.to_string());
+            }
+            if let Some(a) = tc.pointer("/function/arguments").and_then(|s| s.as_str()) {
+                args_by_idx.entry(idx).or_default().push_str(a);
+            }
+        }
+    }
+    assert_eq!(ids_by_idx.get(&0).map(String::as_str), Some("call_1"));
+    assert_eq!(ids_by_idx.get(&1).map(String::as_str), Some("call_2"));
+    assert_eq!(args_by_idx.get(&0).map(String::as_str), Some("{\"x\":1}"));
+    assert_eq!(args_by_idx.get(&1).map(String::as_str), Some("{\"y\":2}"));
+}
+
+#[tokio::test]
+async fn stream_responses_to_chat_preserves_incomplete_and_failed_status() {
+    // 1. response.incomplete -> finish_reason: "length"
+    let incomplete = vec![
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+        "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"r_inc\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{\"input_tokens\":5,\"output_tokens\":16,\"total_tokens\":21}}}\n\n",
+    ];
+    let out_inc = String::from_utf8(
+        collect_stream(stream_responses_to_chat(
+            futures::stream::iter(incomplete.into_iter().map(|s| Ok(Bytes::from(s)))),
+            "m".into(),
+        ))
+        .await,
+    )
+    .unwrap();
+    assert!(
+        out_inc.contains("\"finish_reason\":\"length\""),
+        "got:\n{out_inc}"
+    );
+    assert!(
+        !out_inc.contains("\"finish_reason\":\"stop\""),
+        "got:\n{out_inc}"
+    );
+    assert!(
+        out_inc.contains("\"completion_tokens\":16"),
+        "got:\n{out_inc}"
+    );
+
+    // 2. response.failed -> error frame, NOT finish_reason: "stop"
+    let failed = vec![
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r_fail\"}}\n\n",
+        "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"r_fail\",\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"upstream boom\"}}}\n\n",
+    ];
+    let out_fail = String::from_utf8(
+        collect_stream(stream_responses_to_chat(
+            futures::stream::iter(failed.into_iter().map(|s| Ok(Bytes::from(s)))),
+            "m".into(),
+        ))
+        .await,
+    )
+    .unwrap();
+    assert!(out_fail.contains("upstream boom"), "got:\n{out_fail}");
+    assert!(out_fail.contains("\"error\""), "got:\n{out_fail}");
+    assert!(
+        !out_fail.contains("\"finish_reason\":\"stop\""),
+        "got:\n{out_fail}"
+    );
+}
+
+#[tokio::test]
+async fn stream_responses_to_chat_forwards_reasoning_and_backfills_only_when_missing() {
+    let frames = vec![
+        "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"step 1\"}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"final answer\"}]}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+    ];
+    let out = String::from_utf8(
+        collect_stream(stream_responses_to_chat(
+            futures::stream::iter(frames.into_iter().map(|s| Ok(Bytes::from(s)))),
+            "m".into(),
+        ))
+        .await,
+    )
+    .unwrap();
+    assert!(
+        out.contains("\"reasoning_content\":\"step 1\""),
+        "got:\n{out}"
+    );
+    assert!(out.contains("\"content\":\"final answer\""), "got:\n{out}");
+    assert_eq!(out.matches("final answer").count(), 1, "got:\n{out}");
+}
+
+#[tokio::test]
+async fn stream_anthropic_to_chat_falls_back_to_json_type() {
+    let frames = vec![
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m_1\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    ];
+    let out = String::from_utf8(
+        collect_stream(stream_anthropic_to_chat(
+            futures::stream::iter(frames.into_iter().map(|s| Ok(Bytes::from(s)))),
+            "m".into(),
+        ))
+        .await,
+    )
+    .unwrap();
+    assert!(out.contains("\"content\":\"hello\""), "got:\n{out}");
+    assert!(out.contains("\"finish_reason\":\"stop\""), "got:\n{out}");
+}
+
+#[test]
+fn request_chat_to_responses_maps_developer_parts_and_max_completion_tokens() {
+    let req = serde_json::json!({
+        "model": "deepseek-v4-pro",
+        "max_completion_tokens": 256,
+        "messages": [
+            {"role": "developer", "content": "be strict"},
+            {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "hello"}]}
+        ]
+    });
+    let bytes = request_chat_to_responses(&serde_json::to_vec(&req).unwrap(), None).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(v["max_output_tokens"], 256);
+    assert_eq!(v["input"][0]["role"], "developer");
+    assert_eq!(v["input"][1]["role"], "user");
+    assert_eq!(v["input"][1]["content"][0]["type"], "input_text");
+    assert_eq!(v["input"][2]["role"], "assistant");
+    assert_eq!(v["input"][2]["content"][0]["type"], "output_text");
+}
+
+#[tokio::test]
+async fn stream_responses_to_chat_prefers_explicit_non_generic_sse_event_over_json_type() {
+    let frames = vec![
+        "event: response.output_text.delta\ndata: {\"type\":\"response.other\",\"delta\":\"explicit\"}\n\n",
+        "event: response.completed\ndata: {\"type\":\"response.other\",\"response\":{\"status\":\"completed\"}}\n\n",
+    ];
+    let out = String::from_utf8(
+        collect_stream(stream_responses_to_chat(
+            futures::stream::iter(frames.into_iter().map(|s| Ok(Bytes::from(s)))),
+            "m".into(),
+        ))
+        .await,
+    )
+    .unwrap();
+    assert!(out.contains("\"content\":\"explicit\""), "got:\n{out}");
+    assert!(out.contains("\"finish_reason\":\"stop\""), "got:\n{out}");
+}
+
+#[tokio::test]
+async fn stream_openai_to_anthropic_forwards_error_frame_without_message_stop() {
+    let chunks = vec![
+        ok_chunk(br#"{"choices":[{"delta":{"role":"assistant","content":"hi"}}]}"#),
+        ok_chunk(br#"{"error":{"message":"upstream failed","type":"upstream_error"}}"#),
+    ];
+    let out = String::from_utf8(
+        collect_stream(stream_openai_to_anthropic(
+            futures::stream::iter(chunks.into_iter().map(Ok)),
+            "m".into(),
+        ))
+        .await,
+    )
+    .unwrap();
+    assert!(out.contains("event: error"), "got:\n{out}");
+    assert!(out.contains("upstream failed"), "got:\n{out}");
+    assert!(!out.contains("event: message_stop"), "got:\n{out}");
+}
+
+#[tokio::test]
+async fn stream_chat_to_responses_forwards_error_frame_without_completed() {
+    let chunks = vec![
+        ok_chunk(br#"{"id":"c1","choices":[{"delta":{"content":"hi"}}]}"#),
+        ok_chunk(br#"{"error":{"message":"upstream failed","code":"server_error"}}"#),
+    ];
+    let out = String::from_utf8(
+        collect_stream(stream_chat_to_responses(
+            futures::stream::iter(chunks.into_iter().map(Ok)),
+            "m".into(),
+        ))
+        .await,
+    )
+    .unwrap();
+    assert!(out.contains("event: response.failed"), "got:\n{out}");
+    assert!(out.contains("upstream failed"), "got:\n{out}");
+    assert!(!out.contains("response.completed"), "got:\n{out}");
+}
+
+#[tokio::test]
+async fn stream_anthropic_to_chat_forwards_thinking_usage_and_error() {
+    // 1. thinking_delta + usage forwarding
+    let frames = vec![
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m_u\",\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":5,\"cache_creation_input_tokens\":2}}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hmm\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    ];
+    let out = String::from_utf8(
+        collect_stream(stream_anthropic_to_chat(
+            futures::stream::iter(frames.into_iter().map(|s| Ok(Bytes::from(s)))),
+            "m".into(),
+        ))
+        .await,
+    )
+    .unwrap();
+    assert!(out.contains("\"reasoning_content\":\"hmm\""), "got:\n{out}");
+    assert!(out.contains("\"content\":\"ok\""), "got:\n{out}");
+    assert!(out.contains("\"prompt_tokens\":17"), "got:\n{out}");
+    assert!(out.contains("\"completion_tokens\":7"), "got:\n{out}");
+
+    // 2. stream error event -> OpenAI error SSE, NOT finish_reason: "stop"
+    let err_frames = vec![
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m_err\"}}\n\n",
+        "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"overloaded\"}}\n\n",
+    ];
+    let out_err = String::from_utf8(
+        collect_stream(stream_anthropic_to_chat(
+            futures::stream::iter(err_frames.into_iter().map(|s| Ok(Bytes::from(s)))),
+            "m".into(),
+        ))
+        .await,
+    )
+    .unwrap();
+    assert!(out_err.contains("\"error\""), "got:\n{out_err}");
+    assert!(out_err.contains("overloaded"), "got:\n{out_err}");
+    assert!(
+        !out_err.contains("\"finish_reason\":\"stop\""),
+        "got:\n{out_err}"
+    );
+}

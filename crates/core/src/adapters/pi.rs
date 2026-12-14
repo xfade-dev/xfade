@@ -93,23 +93,47 @@ impl ToolAdapter for PiAdapter {
                 .base_url
                 .as_deref()
                 .unwrap_or("http://127.0.0.1:24860");
-            let api_type = provider
+            let existing = providers.get("xfade").and_then(|v| v.as_object());
+            let existing_api = existing.and_then(|o| o.get("api")).and_then(|v| v.as_str());
+            let existing_models = existing
+                .and_then(|o| o.get("models"))
+                .and_then(|v| v.as_array())
+                .filter(|a| !a.is_empty())
+                .cloned();
+
+            let api_type = super::resolve_pi_style_api(provider, base_url, existing_api);
+            let base_url = client_base_url(base_url, &api_type);
+
+            let models_val = if let Some(model_id) = provider
                 .extra
-                .get("api")
+                .get("model")
                 .and_then(|v| v.as_str())
-                .unwrap_or("openai-completions");
-            let base_url = client_base_url(base_url, api_type);
-            providers.insert(
-                "xfade".to_string(),
-                json!({
-                    "baseUrl": base_url,
-                    "api": api_type,
-                    "apiKey": api_key.unwrap_or("placeholder"),
-                    "models": [
-                        { "id": provider.extra.get("model").and_then(|v| v.as_str()).unwrap_or("gpt-4o") }
-                    ]
-                }),
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                json!([{ "id": model_id }])
+            } else if let Some(models) = provider
+                .extra
+                .get("models")
+                .and_then(|v| v.as_array())
+                .filter(|a| !a.is_empty())
+            {
+                serde_json::Value::Array(models.clone())
+            } else if let Some(models) = existing_models {
+                serde_json::Value::Array(models)
+            } else {
+                json!([{ "id": "gpt-4o" }])
+            };
+
+            let mut entry = existing.cloned().unwrap_or_default();
+            entry.insert("baseUrl".to_string(), json!(base_url));
+            entry.insert("api".to_string(), json!(api_type));
+            entry.insert(
+                "apiKey".to_string(),
+                json!(api_key.unwrap_or("placeholder")),
             );
+            entry.insert("models".to_string(), models_val);
+            providers.insert("xfade".to_string(), serde_json::Value::Object(entry));
         }
 
         save_json_pretty(&self.models_path(), &models)?;
@@ -135,9 +159,32 @@ impl ToolAdapter for PiAdapter {
                 .get("apiKey")
                 .and_then(|v| v.as_str())
                 .map(String::from);
+            let api = prov
+                .get("api")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let mut p = Provider::new("xfade", ToolKind::Pi, base_url);
+            if let Some(api_str) = api {
+                p.protocol = super::protocol_from_pi_style_api(api_str);
+            }
+            let mut extra = serde_json::Map::new();
+            if let Some(api_str) = api {
+                extra.insert("api".to_string(), json!(api_str));
+            }
             if let Some(models) = prov.get("models") {
-                p.extra = json!({ "models": models.clone() });
+                if let Some(first_id) = models
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(|m| m.get("id"))
+                    .and_then(|v| v.as_str())
+                {
+                    extra.insert("model".to_string(), json!(first_id));
+                }
+                extra.insert("models".to_string(), models.clone());
+            }
+            if !extra.is_empty() {
+                p.extra = serde_json::Value::Object(extra);
             }
             return Ok(Some((p, api_key)));
         }
@@ -293,5 +340,96 @@ mod tests {
         )
         .unwrap();
         assert!(ad.capture_original_state().unwrap().is_none());
+    }
+
+    #[test]
+    fn read_current_preserves_api_and_model_for_roundtrip() {
+        let (dir, ad) = setup();
+        let mut p = Provider::new(
+            "xfade",
+            ToolKind::Pi,
+            Some("http://127.0.0.1:24860/v1".into()),
+        );
+        p.protocol = crate::models::ProviderProtocol::Responses;
+        p.extra = json!({"model": "deepseek-v4-pro", "api": "openai-responses"});
+        ad.apply(&p, Some("sk-local")).unwrap();
+
+        let (got, key) = ad.read_current().unwrap().unwrap();
+        assert_eq!(key.as_deref(), Some("sk-local"));
+        assert_eq!(got.extra["api"], "openai-responses");
+        assert_eq!(got.extra["model"], "deepseek-v4-pro");
+        assert_eq!(got.protocol, crate::models::ProviderProtocol::Responses);
+
+        // Re-applying the imported provider must preserve api and model.
+        ad.apply(&got, key.as_deref()).unwrap();
+        let models = read_models(&dir);
+        assert_eq!(models["providers"]["xfade"]["api"], "openai-responses");
+        assert_eq!(
+            models["providers"]["xfade"]["models"][0]["id"],
+            "deepseek-v4-pro"
+        );
+    }
+
+    #[test]
+    fn apply_derives_api_from_protocol_when_extra_api_absent_and_respects_explicit_override() {
+        let (dir, ad) = setup();
+        // 1. protocol=Responses without extra.api -> openai-responses
+        let mut p_resp =
+            Provider::new("xfade", ToolKind::Pi, Some("http://127.0.0.1:24860".into()));
+        p_resp.protocol = crate::models::ProviderProtocol::Responses;
+        p_resp.extra = json!({"model": "deepseek-v4-pro"});
+        ad.apply(&p_resp, Some("k")).unwrap();
+        assert_eq!(
+            read_models(&dir)["providers"]["xfade"]["api"],
+            "openai-responses"
+        );
+
+        // 2. Explicit extra.api="openai-completions" overrides protocol=Responses
+        let mut p_explicit =
+            Provider::new("xfade", ToolKind::Pi, Some("http://127.0.0.1:24860".into()));
+        p_explicit.protocol = crate::models::ProviderProtocol::Responses;
+        p_explicit.extra = json!({"model": "deepseek-v4-pro", "api": "openai-completions"});
+        ad.apply(&p_explicit, Some("k")).unwrap();
+        assert_eq!(
+            read_models(&dir)["providers"]["xfade"]["api"],
+            "openai-completions"
+        );
+    }
+
+    #[test]
+    fn apply_gateway_preserves_manual_models_json_api_and_models_when_unset_in_extra() {
+        let (dir, ad) = setup();
+        std::fs::create_dir_all(dir.path().join(".pi/agent")).unwrap();
+        std::fs::write(
+            dir.path().join(".pi/agent/models.json"),
+            serde_json::to_string_pretty(&json!({
+                "providers": {
+                    "xfade": {
+                        "baseUrl": "http://127.0.0.1:24860/v1",
+                        "api": "openai-responses",
+                        "apiKey": "old",
+                        "models": [{"id": "deepseek-v4-pro"}]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Provider without extra.api or extra.model applied in gateway mode
+        let p = Provider::new(
+            "devops",
+            ToolKind::Pi,
+            Some("https://upstream.example/v1".into()),
+        );
+        ad.apply_gateway(&p, "tok-new", 24860).unwrap();
+
+        let models = read_models(&dir);
+        assert_eq!(models["providers"]["xfade"]["api"], "openai-responses");
+        assert_eq!(
+            models["providers"]["xfade"]["models"][0]["id"],
+            "deepseek-v4-pro"
+        );
+        assert_eq!(models["providers"]["xfade"]["apiKey"], "tok-new");
     }
 }
