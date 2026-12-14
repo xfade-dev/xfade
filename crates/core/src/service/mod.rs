@@ -472,12 +472,41 @@ impl Core {
         Ok(cfg)
     }
 
+    /// Resolve which agent tools are shown on the home screen.
+    ///
+    /// In automatic mode (`visible_tools` absent in `config.json`), returns
+    /// Claude Code, Codex, and every tool that has at least one provider
+    /// configured in the database, in canonical `ToolKind::ALL` order.
+    /// When the user has explicitly saved `visible_tools`, returns that list.
+    pub fn visible_tools(&self) -> Result<Vec<ToolKind>> {
+        if let Some(explicit) = self.config().visible_tool_kinds() {
+            return Ok(explicit);
+        }
+        let providers = self.db.list(None)?;
+        Ok(ToolKind::ALL
+            .iter()
+            .copied()
+            .filter(|t| {
+                matches!(t, ToolKind::ClaudeCode | ToolKind::Codex)
+                    || providers.iter().any(|p| p.tool == *t)
+            })
+            .collect())
+    }
+
     /// Set which agent tools are shown on the home screen and persist it.
     /// Purely a display preference: every tool keeps working through the CLI
     /// and the proxy whether or not it is listed.
     pub fn update_visible_tools(&self, tools: &[ToolKind]) -> Result<()> {
         let mut cfg = Config::try_load(&self.data_dir)?;
         cfg.set_visible_tool_kinds(tools);
+        cfg.save(&self.data_dir)
+    }
+
+    /// Restore automatic home-screen tool visibility by clearing
+    /// `visible_tools` from `config.json`.
+    pub fn reset_visible_tools(&self) -> Result<()> {
+        let mut cfg = Config::try_load(&self.data_dir)?;
+        cfg.clear_visible_tools();
         cfg.save(&self.data_dir)
     }
 

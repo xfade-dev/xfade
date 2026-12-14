@@ -468,10 +468,12 @@ impl App {
         self.refresh_visible_tools(core);
     }
 
-    /// Tabs = the tools ticked in the `+` overlay, plus the current tool so it
-    /// can never be switched away from by accident.
+    /// Tabs = the tools resolved by core (auto or explicit `visible_tools`),
+    /// plus the current tool so it can never be switched away from by accident.
     fn refresh_visible_tools(&mut self, core: &Core) {
-        let mut tools = core.config().visible_tool_kinds();
+        let mut tools = core
+            .visible_tools()
+            .unwrap_or_else(|_| vec![ToolKind::ClaudeCode, ToolKind::Codex]);
         if !tools.contains(&self.tool) {
             tools.push(self.tool);
             tools.sort_by_key(|t| ToolKind::ALL.iter().position(|a| a == t));

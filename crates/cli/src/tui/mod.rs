@@ -443,8 +443,9 @@ fn event_loop(
         // The tool picker floats over the provider list and swallows keys.
         if app.is_picking_tools() {
             match key.code {
-                KeyCode::Esc => app.close_tool_picker(),
+                KeyCode::Esc | KeyCode::Char('q') => app.close_tool_picker(),
                 KeyCode::Enter => app.tool_picker_commit(core),
+                KeyCode::Char('a') => app.tool_picker_reset_auto(core),
                 KeyCode::Char('j') | KeyCode::Down => app.tool_picker_step(true),
                 KeyCode::Char('k') | KeyCode::Up => app.tool_picker_step(false),
                 KeyCode::Char(' ') => app.tool_picker_toggle(),

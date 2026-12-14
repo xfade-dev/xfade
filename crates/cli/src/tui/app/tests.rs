@@ -105,7 +105,10 @@ fn tool_picker_extends_the_tabs_and_persists_them() {
     assert_eq!(app.visible_tools, ToolKind::ALL.to_vec());
     assert!(app.message.as_deref().unwrap().contains("10 tools"));
     // Persisted: a fresh app sees the same tabs, and Tab cycles through all.
-    assert_eq!(core.config().visible_tool_kinds(), ToolKind::ALL.to_vec());
+    assert_eq!(
+        core.config().visible_tool_kinds(),
+        Some(ToolKind::ALL.to_vec())
+    );
     let mut app = App::new(ToolKind::Agy, &core);
     let mut seen = Vec::new();
     for _ in 0..ToolKind::ALL.len() {
@@ -116,7 +119,7 @@ fn tool_picker_extends_the_tabs_and_persists_them() {
     seen.dedup();
     assert_eq!(seen.len(), ToolKind::ALL.len());
 
-    // Unticking everything still leaves the current tool reachable.
+    // Unticking everything still leaves the current tool reachable and counts it.
     app.open_tool_picker(&core);
     for idx in 0..ToolKind::ALL.len() {
         if app.tool_picker.as_ref().unwrap().ticked[idx] {
@@ -126,6 +129,7 @@ fn tool_picker_extends_the_tabs_and_persists_them() {
     }
     app.tool_picker_commit(&core);
     assert_eq!(app.visible_tools, vec![ToolKind::Agy]);
+    assert_eq!(app.message.as_deref(), Some("1 tool shown"));
     app.next_tool(&core);
     assert_eq!(app.tool, ToolKind::Agy);
 
@@ -134,7 +138,7 @@ fn tool_picker_extends_the_tabs_and_persists_them() {
     app.tool_picker_step(true);
     app.tool_picker_toggle();
     app.close_tool_picker();
-    assert_eq!(core.config().visible_tool_kinds(), Vec::new());
+    assert_eq!(core.config().visible_tool_kinds(), Some(Vec::new()));
 }
 
 #[test]
@@ -2398,4 +2402,115 @@ fn submit_edit_untick_removes_model_from_native_models_shape() {
         stored.extra["models"],
         serde_json::json!({"m1": {"name": "One"}})
     );
+}
+
+#[test]
+fn auto_mode_only_cline_keeps_cline_tab_across_tab_switches() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::Cline, "cl", Some("http://cline"));
+
+    let mut app = App::new(ToolKind::Cline, &core);
+    assert_eq!(
+        app.visible_tools,
+        vec![ToolKind::ClaudeCode, ToolKind::Codex, ToolKind::Cline]
+    );
+    app.next_tool(&core);
+    assert_eq!(app.tool, ToolKind::ClaudeCode);
+    assert!(app.visible_tools.contains(&ToolKind::Cline));
+    app.next_tool(&core);
+    assert_eq!(app.tool, ToolKind::Codex);
+    app.next_tool(&core);
+    assert_eq!(app.tool, ToolKind::Cline);
+}
+
+#[test]
+fn tool_picker_unticks_current_only_tool_and_counts_visible_tabs() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.update_visible_tools(&[ToolKind::ClaudeCode]).unwrap();
+
+    // Open on Cline even though only Claude Code is explicitly saved.
+    let mut app = App::new(ToolKind::Cline, &core);
+    assert_eq!(
+        app.visible_tools,
+        vec![ToolKind::ClaudeCode, ToolKind::Cline]
+    );
+
+    app.open_tool_picker(&core);
+    let picker = app.tool_picker.as_ref().unwrap();
+    let claude_idx = ToolKind::ALL
+        .iter()
+        .position(|t| *t == ToolKind::ClaudeCode)
+        .unwrap();
+    let cline_idx = ToolKind::ALL
+        .iter()
+        .position(|t| *t == ToolKind::Cline)
+        .unwrap();
+    assert!(picker.ticked[claude_idx]);
+    assert!(
+        !picker.ticked[cline_idx],
+        "current tool shown only by fallback must stay unticked until user ticks it"
+    );
+
+    // Committing without toggling must not persist Cline, and message counts both tabs.
+    app.tool_picker_commit(&core);
+    assert_eq!(
+        core.config().visible_tool_kinds(),
+        Some(vec![ToolKind::ClaudeCode])
+    );
+    assert_eq!(app.message.as_deref(), Some("2 tools shown"));
+}
+
+#[test]
+fn tool_picker_unticking_configured_tool_stays_hidden_and_auto_restores() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::Cline, "cl", Some("http://cline"));
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    assert!(app.visible_tools.contains(&ToolKind::Cline));
+
+    // Untick Cline and save.
+    app.open_tool_picker(&core);
+    let cline_idx = ToolKind::ALL
+        .iter()
+        .position(|t| *t == ToolKind::Cline)
+        .unwrap();
+    app.tool_picker.as_mut().unwrap().selected = cline_idx;
+    app.tool_picker_toggle();
+    app.tool_picker_commit(&core);
+
+    // Reload and fresh App must keep Cline hidden while its providers stay intact.
+    let fresh = App::new(ToolKind::ClaudeCode, &core);
+    assert_eq!(
+        fresh.visible_tools,
+        vec![ToolKind::ClaudeCode, ToolKind::Codex]
+    );
+    assert_eq!(core.list(Some(ToolKind::Cline)).unwrap().len(), 1);
+
+    // Adding a provider for another tool does not auto-add while in explicit mode.
+    add(&core, ToolKind::Agy, "ag", Some("http://agy"));
+    let fresh = App::new(ToolKind::ClaudeCode, &core);
+    assert!(!fresh.visible_tools.contains(&ToolKind::Agy));
+
+    // Resetting to auto brings back both Cline and Agy.
+    app.open_tool_picker(&core);
+    app.tool_picker_reset_auto(&core);
+    assert!(app.tool_picker.is_none());
+    assert_eq!(core.config().visible_tool_kinds(), None);
+    assert_eq!(
+        app.visible_tools,
+        vec![
+            ToolKind::ClaudeCode,
+            ToolKind::Codex,
+            ToolKind::Cline,
+            ToolKind::Agy
+        ]
+    );
+    assert!(app
+        .message
+        .as_deref()
+        .unwrap()
+        .contains("Auto tool tabs restored (4 tools shown)"));
 }

@@ -17,7 +17,12 @@ impl App {
     }
 
     pub fn open_tool_picker(&mut self, core: &Core) {
-        let visible = core.config().visible_tool_kinds();
+        // Initialize checkboxes from core's effective list (auto or explicit);
+        // a tool shown only because it is currently open stays unticked so
+        // pressing Enter doesn't accidentally persist it into an explicit list.
+        let visible = core
+            .visible_tools()
+            .unwrap_or_else(|_| vec![ToolKind::ClaudeCode, ToolKind::Codex]);
         self.tool_picker = Some(ToolPickerState {
             selected: ToolKind::ALL
                 .iter()
@@ -62,10 +67,25 @@ impl App {
             .filter(|(_, on)| **on)
             .map(|(t, _)| *t)
             .collect();
-        let saved = core.update_visible_tools(&tools).map(|()| tools.len());
+        let saved = core.update_visible_tools(&tools);
         self.reload(core);
+        let n = self.visible_tools.len();
+        let unit = if n == 1 { "tool" } else { "tools" };
         self.message = Some(match saved {
-            Ok(n) => format!("{n} tools shown"),
+            Ok(()) => format!("{n} {unit} shown"),
+            Err(e) => format!("Error: {e}"),
+        });
+    }
+
+    /// Clear any explicit selection so home-screen tabs return to automatic mode.
+    pub fn tool_picker_reset_auto(&mut self, core: &Core) {
+        self.tool_picker = None;
+        let reset = core.reset_visible_tools();
+        self.reload(core);
+        let n = self.visible_tools.len();
+        let unit = if n == 1 { "tool" } else { "tools" };
+        self.message = Some(match reset {
+            Ok(()) => format!("Auto tool tabs restored ({n} {unit} shown)"),
             Err(e) => format!("Error: {e}"),
         });
     }

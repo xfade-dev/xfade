@@ -193,82 +193,177 @@ use routing::*;
 use theme::*;
 use tool_picker::*;
 
+fn keycap_item_spans(key: &str, desc: &str) -> Vec<Span<'static>> {
+    let dim_style = Style::default().fg(Color::DarkGray);
+    let mut spans = Vec::with_capacity(4);
+    for (j, part) in key.split('/').enumerate() {
+        if j > 0 {
+            spans.push(Span::styled("/", dim_style));
+        }
+        let is_single_lower = part.len() == 1 && part.chars().all(|c| c.is_ascii_lowercase());
+        let mut style = Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD);
+        if is_single_lower {
+            style = style.add_modifier(Modifier::UNDERLINED);
+        }
+        spans.push(Span::styled(part.to_string(), style));
+    }
+    if !desc.is_empty() {
+        spans.push(Span::styled(format!(" {desc}"), dim_style));
+    }
+    spans
+}
+
+fn keycap_item_width(key: &str, desc: &str) -> usize {
+    display_width(key)
+        + if desc.is_empty() {
+            0
+        } else {
+            1 + display_width(desc)
+        }
+}
+
 fn keycap_line(pairs: &[(&str, &str)]) -> Line<'static> {
     let mut spans = Vec::with_capacity(pairs.len() * 4);
-    let dim_style = Style::default().fg(Color::DarkGray);
-
     for (i, (key, desc)) in pairs.iter().enumerate() {
         if i > 0 {
             spans.push(Span::raw("  "));
         }
-        for (j, part) in key.split('/').enumerate() {
-            if j > 0 {
-                spans.push(Span::styled("/", dim_style));
-            }
-            let is_single_lower = part.len() == 1 && part.chars().all(|c| c.is_ascii_lowercase());
-            let mut style = Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD);
-            if is_single_lower {
-                style = style.add_modifier(Modifier::UNDERLINED);
-            }
-            spans.push(Span::styled(part.to_string(), style));
-        }
-        if !desc.is_empty() {
-            spans.push(Span::styled(format!(" {desc}"), dim_style));
-        }
+        spans.extend(keycap_item_spans(key, desc));
     }
     Line::from(spans)
 }
 
+/// Lay out `(key, desc)` pairs into at most `max_lines` lines without ever
+/// splitting a pair across two lines. Uses a 2-space gap when everything fits
+/// on one line, falls back to a 1-space gap to stay on one line in 80-column
+/// terminals, wraps whole items when narrower, and omits middle items before
+/// dropping trailing navigation/quit hints if `max_lines` is still exceeded.
+fn pack_keycap_lines(
+    pairs: &[(&str, &str)],
+    max_width: usize,
+    max_lines: usize,
+    gap: usize,
+) -> (Vec<Line<'static>>, bool) {
+    let mut lines = Vec::new();
+    let mut cur_spans: Vec<Span<'static>> = Vec::new();
+    let mut cur_w = 0usize;
+    let sep = " ".repeat(gap);
+    let mut overflowed = false;
+
+    for &(key, desc) in pairs {
+        let item_w = keycap_item_width(key, desc);
+        if cur_spans.is_empty() {
+            cur_spans.extend(keycap_item_spans(key, desc));
+            cur_w = item_w;
+        } else if cur_w + gap + item_w <= max_width {
+            cur_spans.push(Span::raw(sep.clone()));
+            cur_spans.extend(keycap_item_spans(key, desc));
+            cur_w += gap + item_w;
+        } else if lines.len() + 1 < max_lines {
+            lines.push(Line::from(cur_spans));
+            cur_spans = keycap_item_spans(key, desc);
+            cur_w = item_w;
+        } else {
+            overflowed = true;
+            break;
+        }
+    }
+    if !cur_spans.is_empty() {
+        lines.push(Line::from(cur_spans));
+    }
+    (lines, overflowed)
+}
+
+fn keycap_lines(pairs: &[(&str, &str)], max_width: usize, max_lines: usize) -> Vec<Line<'static>> {
+    if pairs.is_empty() || max_width == 0 || max_lines == 0 {
+        return Vec::new();
+    }
+    let total_w = |gap: usize| -> usize {
+        pairs
+            .iter()
+            .map(|(k, d)| keycap_item_width(k, d))
+            .sum::<usize>()
+            + gap * pairs.len().saturating_sub(1)
+    };
+    if total_w(2) <= max_width {
+        return vec![keycap_line(pairs)];
+    }
+    if total_w(1) <= max_width {
+        return pack_keycap_lines(pairs, max_width, 1, 1).0;
+    }
+    let (lines, overflowed) = pack_keycap_lines(pairs, max_width, max_lines, 2);
+    if !overflowed {
+        return lines;
+    }
+    let (lines1, overflowed1) = pack_keycap_lines(pairs, max_width, max_lines, 1);
+    if !overflowed1 {
+        return lines1;
+    }
+    // Preserve the trailing critical hints (e.g. `? help`, `q quit`, `Esc cancel`)
+    // by omitting middle items until the remainder fits in `max_lines`.
+    let mut kept: Vec<(&str, &str)> = pairs.to_vec();
+    while kept.len() > 2 {
+        let drop_idx = kept.len() - 3;
+        kept.remove(drop_idx);
+        let (candidate, over) = pack_keycap_lines(&kept, max_width, max_lines, 1);
+        if !over {
+            return candidate;
+        }
+    }
+    pack_keycap_lines(&kept, max_width, max_lines, 1).0
+}
+
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
-    let hint_line = if app.active_screen() == crate::tui::app::ActiveScreen::Help {
-        keycap_line(&[("?/Esc/q", "close help")])
+    let pairs: &[(&str, &str)] = if app.active_screen() == crate::tui::app::ActiveScreen::Help {
+        &[("?/Esc/q", "close help")]
     } else if app.is_picking_tools() {
-        keycap_line(&[
+        &[
             ("↑/↓", "move"),
             ("Space", "toggle"),
+            ("a", "auto"),
             ("Enter", "save"),
-            ("Esc", "cancel"),
-        ])
+            ("Esc/q", "cancel"),
+        ]
     } else if app.is_model_listing() {
-        keycap_line(&[
+        &[
             ("type", "filter"),
             ("Space", "toggle"),
             ("Ctrl+A", "all"),
             ("Ctrl+N", "none"),
             ("Enter", "done"),
             ("Esc", "cancel"),
-        ])
+        ]
     } else if app.is_model_picking() {
-        keycap_line(&[
+        &[
             ("type", "filter"),
             ("↑/↓", "select"),
             ("Enter", "pick"),
             ("Esc", "cancel"),
-        ])
+        ]
     } else if app.delete_confirm.is_some() {
-        keycap_line(&[("y", "confirm remove"), ("n/Esc", "cancel")])
+        &[("y", "confirm remove"), ("n/Esc", "cancel")]
     } else if app.direct_confirm.is_some() {
-        keycap_line(&[("y", "confirm direct"), ("n/Esc", "cancel")])
+        &[("y", "confirm direct"), ("n/Esc", "cancel")]
     } else if let Some(bp) = app.backups_picker.as_ref() {
         if bp.confirm_restore {
-            keycap_line(&[("y", "confirm restore"), ("n/Esc", "cancel")])
+            &[("y", "confirm restore"), ("n/Esc", "cancel")]
         } else {
-            keycap_line(&[("j/k", "move"), ("Enter", "restore"), ("Esc/q", "close")])
+            &[("j/k", "move"), ("Enter", "restore"), ("Esc/q", "close")]
         }
     } else if let Some(mm) = app.model_map.as_ref() {
         if mm.editing.is_some() {
-            keycap_line(&[
+            &[
                 ("Tab", "field"),
                 ("←/→", "choose"),
                 ("Ctrl+P", "models"),
                 ("Enter", "save"),
                 ("Esc", "back"),
-            ])
+            ]
         } else if let Some(tp) = mm.template_picker.as_ref() {
             if tp.selected_row.is_some() {
-                keycap_line(&[
+                &[
                     ("↑/↓", "row"),
                     ("←/→", "model"),
                     ("v", "prov"),
@@ -276,9 +371,9 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                     ("Space", "mode"),
                     ("Enter", "apply"),
                     ("Tab", "hdr"),
-                ])
+                ]
             } else {
-                keycap_line(&[
+                &[
                     ("↑/↓", "tpl"),
                     ("←/→", "prov"),
                     ("Tab", "edit"),
@@ -287,36 +382,36 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                     ("Space", "mode"),
                     ("Enter", "ok"),
                     ("Esc", "back"),
-                ])
+                ]
             }
         } else if mm.unmatched_overlay.is_some() {
-            keycap_line(&[
+            &[
                 ("j/k", "row"),
                 ("←/→", "model"),
                 ("Tab", "prov"),
                 ("Space", "tier/ov"),
                 ("Enter", "apply"),
                 ("Esc", "back"),
-            ])
+            ]
         } else if let Some(pp) = mm.profile_picker.as_ref() {
             if pp.saving_name.is_some() {
-                keycap_line(&[("type", "name"), ("Enter", "save"), ("Esc", "cancel")])
+                &[("type", "name"), ("Enter", "save"), ("Esc", "cancel")]
             } else {
-                keycap_line(&[
+                &[
                     ("j/k", "move"),
                     ("Enter", "switch"),
                     ("s", "save"),
                     ("d", "del"),
                     ("Space", "mode"),
                     ("Esc", "back"),
-                ])
+                ]
             }
         } else if mm.explain_overlay.is_some() {
-            keycap_line(&[("type", "model"), ("Backspace", "del"), ("Esc", "back")])
+            &[("type", "model"), ("Backspace", "del"), ("Esc", "back")]
         } else if mm.suggest_overlay.is_some() {
-            keycap_line(&[("Space", "strategy"), ("Enter", "commit"), ("Esc", "back")])
+            &[("Space", "strategy"), ("Enter", "commit"), ("Esc", "back")]
         } else {
-            keycap_line(&[
+            &[
                 ("j/k", "mv"),
                 ("a/e/d", "rule"),
                 ("t", "tpl"),
@@ -327,36 +422,36 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 ("u", "undo"),
                 ("c", "cat"),
                 ("Esc", "back"),
-            ])
+            ]
         }
     } else if let Some(r) = app.routes_edit.as_ref() {
         if r.editing_model {
-            keycap_line(&[
+            &[
                 ("←/→", "probed"),
                 ("Ctrl+P", "models"),
                 ("type", "custom"),
                 ("Enter/Esc", "done"),
-            ])
+            ]
         } else {
-            keycap_line(&[
+            &[
                 ("j/k", "move"),
                 ("Space", "toggle"),
                 ("+/-", "order"),
                 ("e", "model"),
                 ("Enter", "save"),
                 ("Esc", "cancel"),
-            ])
+            ]
         }
     } else if app.is_adding() || app.is_configuring() || app.is_editing() {
-        keycap_line(&[
+        &[
             ("Tab", "next field"),
             ("←/→ Space", "choose"),
             ("Ctrl+P", "models"),
             ("Enter", "save"),
             ("Esc", "cancel"),
-        ])
+        ]
     } else {
-        keycap_line(&[
+        &[
             ("Enter", "use"),
             ("a", "add"),
             ("e", "edit"),
@@ -367,7 +462,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             ("g", "cfg"),
             ("?", "help"),
             ("q", "quit"),
-        ])
+        ]
     };
     let rows = Layout::default()
         .direction(Direction::Vertical)
@@ -376,10 +471,12 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             Constraint::Length(u16::from(app.message.is_some())),
         ])
         .split(area);
-    f.render_widget(
-        Paragraph::new(hint_line).wrap(Wrap { trim: false }),
-        rows[0],
+    let hint_lines = keycap_lines(
+        pairs,
+        rows[0].width as usize,
+        rows[0].height.max(1) as usize,
     );
+    f.render_widget(Paragraph::new(hint_lines), rows[0]);
     if let Some(m) = &app.message {
         f.render_widget(
             Paragraph::new(Span::styled(
@@ -504,7 +601,10 @@ fn draw_help_overlay(f: &mut Frame, app: &App, area: Rect) {
             sec("Navigation"),
             row("j/k, ↑/↓", "Move provider selection"),
             row("Home / End, G", "Jump to first / last provider"),
-            row("1-9, ←/→, h/l", "Switch tool tab (or Tab / Shift+Tab)"),
+            row(
+                "1-9, ←/→, h/l",
+                "Switch shown tool tab (Nth shown, or Tab / Shift+Tab)",
+            ),
             row("T", "Show / hide tool tabs (the + entry)"),
             Line::from(""),
             sec("Providers & Gateway"),

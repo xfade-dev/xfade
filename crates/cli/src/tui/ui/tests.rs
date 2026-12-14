@@ -1657,3 +1657,105 @@ fn test_model_list_overlay_shows_ticks_and_hints() {
     assert!(!text.contains("Enter save"), "form keycaps leaked:\n{text}");
     assert!(!text.contains("Esc back"), "form keycaps leaked:\n{text}");
 }
+
+#[test]
+fn tool_picker_renders_fully_at_80x22_and_scrolls_at_min_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.open_tool_picker(&core);
+
+    for (w, h) in [(80, 24), (80, 22)] {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| draw(f, &app, &[])).unwrap();
+        let text = buffer_text(&terminal);
+        assert!(
+            text.contains("Which agent tools get a tab?"),
+            "prompt missing at {w}x{h}:\n{text}"
+        );
+        for tool in ToolKind::ALL {
+            assert!(
+                text.contains(tool.as_str()),
+                "tool {} clipped at {w}x{h}:\n{text}",
+                tool.as_str()
+            );
+        }
+        assert!(
+            text.contains("(current)"),
+            "current marker missing at {w}x{h}:\n{text}"
+        );
+        assert!(
+            text.contains("Unticked tools keep working; they just have no tab here."),
+            "hint clipped at {w}x{h}:\n{text}"
+        );
+        assert!(
+            text.contains("a auto") && text.contains("Esc/q cancel"),
+            "footer hints missing at {w}x{h}:\n{text}"
+        );
+    }
+
+    // At MIN_WIDTH x MIN_HEIGHT (30x13), stepping to the last tool scrolls it into view.
+    app.tool_picker.as_mut().unwrap().selected = ToolKind::ALL.len() - 1;
+    let mut terminal = Terminal::new(TestBackend::new(30, 13)).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(
+        text.contains("Show tools (10/10)"),
+        "scroll indicator missing at 30x13:\n{text}"
+    );
+    assert!(text.contains("agy"), "last tool missing at 30x13:\n{text}");
+    assert!(
+        text.contains("Unticked still work."),
+        "narrow hint missing at 30x13:\n{text}"
+    );
+}
+
+#[test]
+fn footer_stays_one_line_at_80_and_never_splits_t_tools_at_60() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+
+    // 80 cols: all main-screen hints fit on one line.
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let buf80 = terminal.backend().buffer();
+    let footer_rows_80: Vec<String> = (20..24)
+        .map(|y| {
+            (0..80)
+                .map(|x| buf80[(x, y)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .collect();
+    assert!(
+        footer_rows_80
+            .iter()
+            .any(|row| row.contains("T tools") && row.contains("? help") && row.contains("q quit")),
+        "80-col footer must keep T tools, ? help, q quit on one line:\n{footer_rows_80:?}"
+    );
+
+    // 60 cols: T and tools must stay on the same line, and ? help / q quit remain visible.
+    let mut terminal60 = Terminal::new(TestBackend::new(60, 24)).unwrap();
+    terminal60.draw(|f| draw(f, &app, &[])).unwrap();
+    let text60 = buffer_text(&terminal60);
+    assert!(
+        text60.contains("T tools"),
+        "T tools was split across lines at 60 cols:\n{text60}"
+    );
+    assert!(
+        text60.contains("? help") && text60.contains("q quit"),
+        "critical hints missing at 60 cols:\n{text60}"
+    );
+
+    // 30x13 with an active status message: critical hints are still preserved.
+    app.message = Some("Saved".into());
+    let mut terminal30 = Terminal::new(TestBackend::new(30, 13)).unwrap();
+    terminal30.draw(|f| draw(f, &app, &[])).unwrap();
+    let text30 = buffer_text(&terminal30);
+    assert!(
+        text30.contains("? help") && text30.contains("q quit"),
+        "critical hints dropped at 30x13:\n{text30}"
+    );
+}
