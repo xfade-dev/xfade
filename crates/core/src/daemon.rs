@@ -384,7 +384,7 @@ where
         let home = real_home.unwrap_or_else(|| Path::new(""));
         if !plist_path(home).exists() {
             return Err(CoreError::Proxy(format!(
-                "refusing to restart global daemon: {} does not exist under active HOME",
+                "daemon is not installed ({} does not exist); run `xfade serve install` first",
                 plist_path(home).display()
             )));
         }
@@ -395,7 +395,7 @@ where
         let unit = systemd_unit_path_with(home, real_home, &mut get_env);
         if !unit.exists() {
             return Err(CoreError::Proxy(format!(
-                "refusing to restart global daemon: {} does not exist under active XDG/HOME",
+                "daemon is not installed ({} does not exist); run `xfade serve install` first",
                 unit.display()
             )));
         }
@@ -593,6 +593,19 @@ mod tests {
         assert!(
             err.contains("XFADE_DATA_DIR"),
             "expected XFADE_DATA_DIR guard error, got: {err}"
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn restart_guides_install_when_daemon_not_installed() {
+        let home = tempfile::tempdir().unwrap();
+        let err = ensure_restart_ownership_with(Some(home.path()), |_| None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("daemon is not installed") && err.contains("xfade serve install"),
+            "expected install guidance error, got: {err}"
         );
     }
 

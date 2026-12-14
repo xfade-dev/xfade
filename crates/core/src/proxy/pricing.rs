@@ -58,6 +58,43 @@ static CATALOG: &[PriceEntry] = &[
             cache_write_micros_per_m: 10_000_000, // $10.00 / 1M
         },
     },
+    // Anthropic 4.x series
+    PriceEntry {
+        prefix: "claude-opus-4.5",
+        price: ModelPrice {
+            input_micros_per_m: 5_000_000,       // $5.00 / 1M
+            output_micros_per_m: 25_000_000,     // $25.00 / 1M
+            cache_read_micros_per_m: 500_000,    // $0.50 / 1M
+            cache_write_micros_per_m: 6_250_000, // $6.25 / 1M
+        },
+    },
+    PriceEntry {
+        prefix: "claude-opus-4",
+        price: ModelPrice {
+            input_micros_per_m: 15_000_000,       // $15.00 / 1M
+            output_micros_per_m: 75_000_000,      // $75.00 / 1M
+            cache_read_micros_per_m: 1_500_000,   // $1.50 / 1M
+            cache_write_micros_per_m: 18_750_000, // $18.75 / 1M
+        },
+    },
+    PriceEntry {
+        prefix: "claude-sonnet-4",
+        price: ModelPrice {
+            input_micros_per_m: 3_000_000,       // $3.00 / 1M
+            output_micros_per_m: 15_000_000,     // $15.00 / 1M
+            cache_read_micros_per_m: 300_000,    // $0.30 / 1M
+            cache_write_micros_per_m: 3_750_000, // $3.75 / 1M
+        },
+    },
+    PriceEntry {
+        prefix: "claude-haiku-4.5",
+        price: ModelPrice {
+            input_micros_per_m: 1_000_000,       // $1.00 / 1M
+            output_micros_per_m: 5_000_000,      // $5.00 / 1M
+            cache_read_micros_per_m: 100_000,    // $0.10 / 1M
+            cache_write_micros_per_m: 1_250_000, // $1.25 / 1M
+        },
+    },
     // Anthropic 3.x series
     PriceEntry {
         prefix: "claude-3-7-sonnet",
@@ -141,7 +178,34 @@ static CATALOG: &[PriceEntry] = &[
             cache_write_micros_per_m: 125_000, // $0.125 / 1M
         },
     },
-    // OpenAI established models
+    // OpenAI established & 5.x models
+    PriceEntry {
+        prefix: "gpt-5",
+        price: ModelPrice {
+            input_micros_per_m: 1_250_000,    // $1.25 / 1M
+            output_micros_per_m: 10_000_000,  // $10.00 / 1M
+            cache_read_micros_per_m: 125_000, // $0.125 / 1M
+            cache_write_micros_per_m: 1_250_000,
+        },
+    },
+    PriceEntry {
+        prefix: "o4-mini",
+        price: ModelPrice {
+            input_micros_per_m: 1_100_000,  // $1.10 / 1M
+            output_micros_per_m: 4_400_000, // $4.40 / 1M
+            cache_read_micros_per_m: 275_000,
+            cache_write_micros_per_m: 1_100_000,
+        },
+    },
+    PriceEntry {
+        prefix: "o3",
+        price: ModelPrice {
+            input_micros_per_m: 2_000_000,  // $2.00 / 1M
+            output_micros_per_m: 8_000_000, // $8.00 / 1M
+            cache_read_micros_per_m: 500_000,
+            cache_write_micros_per_m: 2_000_000,
+        },
+    },
     PriceEntry {
         prefix: "gpt-4o-mini",
         price: ModelPrice {
@@ -213,6 +277,24 @@ static CATALOG: &[PriceEntry] = &[
             output_micros_per_m: 10_000_000,  // $10.00 / 1M
             cache_read_micros_per_m: 100_000, // $0.10 / 1M
             cache_write_micros_per_m: 55_000,
+        },
+    },
+    PriceEntry {
+        prefix: "gemini-2.5-pro",
+        price: ModelPrice {
+            input_micros_per_m: 1_250_000,   // $1.25 / 1M
+            output_micros_per_m: 10_000_000, // $10.00 / 1M
+            cache_read_micros_per_m: 312_500,
+            cache_write_micros_per_m: 1_250_000,
+        },
+    },
+    PriceEntry {
+        prefix: "gemini-2.5-flash",
+        price: ModelPrice {
+            input_micros_per_m: 150_000,  // $0.15 / 1M
+            output_micros_per_m: 600_000, // $0.60 / 1M
+            cache_read_micros_per_m: 37_500,
+            cache_write_micros_per_m: 150_000,
         },
     },
     PriceEntry {
@@ -446,9 +528,9 @@ pub fn list_builtin_catalog() -> Vec<(&'static str, ModelPrice)> {
 /// Normalize common model aliases to their canonical model names.
 pub fn canonical_alias(raw_name: &str) -> &str {
     match raw_name {
-        "sonnet" => "claude-sonnet-5.5",
-        "opus" => "claude-opus-5.5",
-        "haiku" => "claude-haiku-5.5",
+        "sonnet" | "claude-sonnet-5" | "claude-sonnet-5-5" => "claude-sonnet-5.5",
+        "opus" | "claude-opus-5" | "claude-opus-5-5" => "claude-opus-5.5",
+        "haiku" | "claude-haiku-5" | "claude-haiku-5-5" => "claude-haiku-5.5",
         "astra" => "gpt-6.2-astra",
         "sol" => "gpt-6.2-sol",
         "terra" => "gpt-6.1-terra",
@@ -458,45 +540,75 @@ pub fn canonical_alias(raw_name: &str) -> &str {
         "neon" => "gemini-4-neon",
         "hydrogen" => "gemini-4-hydrogen",
         "carbon" => "gemini-4-carbon",
-        "v4-flash" | "deepseek-v4" => "deepseek-v4.1-flash",
+        "v4-flash" | "deepseek-v4" | "deepseek-v4-flash" | "deepseek-v4-1-flash" => {
+            "deepseek-v4.1-flash"
+        }
         "v4-pro" => "deepseek-v4-pro",
         "qwen4" => "qwen4-max",
         "qwen-coder" => "qwen-2.5-coder",
         "kimi-k3" => "kimi-k3.1-pro",
         "kimi-code" => "kimi-k2.7-code",
         "kimi" => "kimi-k2.5",
-        "glm-5-flash" => "glm-5.3-flash",
-        "glm-5" => "glm-5.3",
+        "glm-5-flash" | "glm-5-3-flash" => "glm-5.3-flash",
+        "glm-5" | "glm-5-3" => "glm-5.3",
+        "glm-5-2" => "glm-5.2",
         "devstral" => "devstral-2512",
         other => other,
     }
 }
 
+/// Normalize a raw model identifier for pricing lookup:
+/// returns `(bare_clean, canonical_hyphen)` where `bare_clean` preserves dots
+/// (after stripping vendor prefixes, context tags, and routing modifiers) and
+/// `canonical_hyphen` normalizes aliases and digit-dot separators (`5.5` -> `5-5`).
+fn normalize_for_pricing(model_name: &str) -> (String, String) {
+    let lower = model_name.trim().to_ascii_lowercase();
+    let stripped = crate::model_alias::strip_vendor_prefixes_for_tier(&lower);
+    let mut s = stripped.replace(' ', "-");
+    // Strip trailing bracketed context tags like `[1m]` / `[200k]`
+    if s.ends_with(']') {
+        if let Some(open_idx) = s.rfind('[') {
+            s = s[..open_idx].trim_end_matches('-').to_string();
+        }
+    }
+    // Strip OpenRouter-style route suffixes like `:free`, `:thinking`, `:beta`
+    for suffix in [":free", ":beta", ":extended", ":thinking"] {
+        if let Some(rest) = s.strip_suffix(suffix) {
+            s = rest.to_string();
+        }
+    }
+    let aliased_raw = canonical_alias(&s);
+    let hyphen = crate::model_alias::dots_between_digits_to_hyphens(aliased_raw);
+    let aliased_hyphen = canonical_alias(&hyphen);
+    let final_hyphen = crate::model_alias::dots_between_digits_to_hyphens(aliased_hyphen);
+    (s, final_hyphen)
+}
+
+fn prefix_matches_with_boundary(candidate: &str, prefix: &str) -> bool {
+    let Some(rest) = candidate.strip_prefix(prefix) else {
+        return false;
+    };
+    rest.is_empty() || matches!(rest.as_bytes()[0], b'-' | b'_' | b':' | b'.' | b'/' | b'@')
+}
+
 /// Find the model price entry using prefix and alias normalization.
 pub fn find_model_price(model_name: &str) -> Option<&'static ModelPrice> {
-    let trimmed = model_name.trim().to_lowercase();
-    // Strip multi-tier provider prefixes if present (e.g. "openrouter/anthropic/claude-3-7-sonnet" -> "claude-3-7-sonnet")
-    let raw_name = if let Some((_, rest)) = trimmed.rsplit_once('/') {
-        rest
-    } else {
-        &trimmed
-    };
+    let (bare, canonical_hyphen) = normalize_for_pricing(model_name);
+    if canonical_hyphen.is_empty() {
+        return None;
+    }
+    let bare_hyphen = crate::model_alias::dots_between_digits_to_hyphens(&bare);
 
-    let canonical_name = canonical_alias(raw_name);
-
-    // Find longest matching prefix
-    let mut best_match: Option<(&'static str, &'static ModelPrice)> = None;
+    // Find longest matching prefix (comparing with digit-dot separators normalized)
+    let mut best_match: Option<(usize, &'static ModelPrice)> = None;
     for entry in CATALOG {
-        if canonical_name.starts_with(entry.prefix) {
-            match best_match {
-                Some((prev_prefix, _)) => {
-                    if entry.prefix.len() > prev_prefix.len() {
-                        best_match = Some((entry.prefix, &entry.price));
-                    }
-                }
-                None => {
-                    best_match = Some((entry.prefix, &entry.price));
-                }
+        let entry_norm = crate::model_alias::dots_between_digits_to_hyphens(entry.prefix);
+        if prefix_matches_with_boundary(&canonical_hyphen, &entry_norm)
+            || prefix_matches_with_boundary(&bare_hyphen, &entry_norm)
+        {
+            let len = entry_norm.len();
+            if best_match.is_none_or(|(prev_len, _)| len > prev_len) {
+                best_match = Some((len, &entry.price));
             }
         }
     }
@@ -547,25 +659,27 @@ pub fn estimate_cost_with_db(
 ) -> i64 {
     let Some(m) = model else { return 0 };
     let trimmed = m.trim().to_lowercase();
-    let raw = trimmed.rsplit_once('/').map(|(_, r)| r).unwrap_or(&trimmed);
-    let canonical = canonical_alias(raw);
+    let (bare, canonical_hyphen) = normalize_for_pricing(m);
+    let canonical_dotted = canonical_alias(&bare);
 
     // 1 & 2: Dynamic DB lookup (custom then synced)
     if let Some(db_conn) = db {
-        if let Ok(Some(dynamic)) = db_conn.find_dynamic_model_price(&trimmed, Some(canonical)) {
-            let price = ModelPrice {
-                input_micros_per_m: dynamic.input_micros_per_m,
-                output_micros_per_m: dynamic.output_micros_per_m,
-                cache_read_micros_per_m: dynamic.cache_read_micros_per_m,
-                cache_write_micros_per_m: dynamic.cache_write_micros_per_m,
-            };
-            return calculate_cost_micros(
-                &price,
-                prompt_tokens,
-                completion_tokens,
-                cached_prompt_tokens,
-                cache_write_tokens,
-            );
+        for cand in [canonical_dotted, canonical_hyphen.as_str(), bare.as_str()] {
+            if let Ok(Some(dynamic)) = db_conn.find_dynamic_model_price(&trimmed, Some(cand)) {
+                let price = ModelPrice {
+                    input_micros_per_m: dynamic.input_micros_per_m,
+                    output_micros_per_m: dynamic.output_micros_per_m,
+                    cache_read_micros_per_m: dynamic.cache_read_micros_per_m,
+                    cache_write_micros_per_m: dynamic.cache_write_micros_per_m,
+                };
+                return calculate_cost_micros(
+                    &price,
+                    prompt_tokens,
+                    completion_tokens,
+                    cached_prompt_tokens,
+                    cache_write_tokens,
+                );
+            }
         }
     }
 
@@ -702,6 +816,63 @@ mod tests {
             find_model_price("luna").unwrap().input_micros_per_m,
             100_000
         );
+    }
+
+    #[test]
+    fn test_hyphen_dot_space_and_alias_variants() {
+        // Hyphenated DeepSeek v4 flash (matches deepseek-v4.1-flash)
+        let ds_flash =
+            find_model_price("deepseek-v4-flash").expect("deepseek-v4-flash should resolve");
+        assert_eq!(ds_flash.input_micros_per_m, 36_000);
+        assert_eq!(
+            find_model_price("deepseek/deepseek-v4-flash")
+                .unwrap()
+                .output_micros_per_m,
+            500_000
+        );
+
+        // Hyphenated date-suffixed GLM 5.2
+        let glm52 = find_model_price("glm-5-2-260617").expect("glm-5-2-260617 should resolve");
+        assert_eq!(glm52.input_micros_per_m, 620_000);
+
+        // Space-separated display model name
+        let glm53f = find_model_price("GLM 5.3 Flash").expect("GLM 5.3 Flash should resolve");
+        assert_eq!(glm53f.input_micros_per_m, 40_000);
+
+        // Hyphenated & major-only Anthropic 5.x & 4.x models + Bedrock prefixes
+        assert_eq!(
+            find_model_price("claude-sonnet-5-5")
+                .unwrap()
+                .input_micros_per_m,
+            2_000_000
+        );
+        assert_eq!(
+            find_model_price("claude-opus-5-5")
+                .unwrap()
+                .input_micros_per_m,
+            4_000_000
+        );
+        assert_eq!(
+            find_model_price("claude-sonnet-5")
+                .unwrap()
+                .input_micros_per_m,
+            2_000_000
+        );
+        assert_eq!(
+            find_model_price("us.anthropic.claude-sonnet-4-5-20250929")
+                .unwrap()
+                .input_micros_per_m,
+            3_000_000
+        );
+        assert_eq!(
+            find_model_price("claude-3.7-sonnet")
+                .unwrap()
+                .input_micros_per_m,
+            3_000_000
+        );
+
+        // Boundary check: "o10" must not match "o1"
+        assert!(find_model_price("o10").is_none());
     }
 
     #[test]

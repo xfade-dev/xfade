@@ -370,6 +370,7 @@ impl Database {
         drop(conn);
         self.migrate_tier_routing_v2()?;
         self.migrate_canonical_tool_ids()?;
+        self.migrate_backfill_request_costs()?;
         Ok(())
     }
 
@@ -647,6 +648,138 @@ impl Database {
 
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (3, ?1)",
+            params![now_rfc3339],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Migration v4: backfill `cost_usd_micros` for historical `request_logs` and
+    /// `sessions` rows whose cost was recorded as 0 due to missing model aliases
+    /// or hyphen/dot formatting differences.
+    pub(crate) fn migrate_backfill_request_costs(&self) -> Result<()> {
+        let already: bool = {
+            let conn = self.conn();
+            conn.query_row(
+                "SELECT 1 FROM schema_migrations WHERE version = 4",
+                [],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false)
+        };
+        if already {
+            return Ok(());
+        }
+
+        let log_candidates: Vec<(i64, String, i64, i64, i64, i64)> = {
+            let conn = self.conn();
+            let mut stmt = conn.prepare(
+                "SELECT id, model, prompt_tokens, completion_tokens, cached_prompt_tokens, cache_write_tokens
+                 FROM request_logs
+                 WHERE cost_usd_micros = 0
+                   AND model IS NOT NULL
+                   AND (prompt_tokens > 0 OR completion_tokens > 0 OR cached_prompt_tokens > 0 OR cache_write_tokens > 0)",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            out
+        };
+
+        let log_updates: Vec<(i64, i64)> = log_candidates
+            .into_iter()
+            .filter_map(
+                |(id, model, prompt, completion, cached_read, cache_write)| {
+                    let cost = crate::proxy::pricing::estimate_cost_with_db(
+                        Some(self),
+                        Some(&model),
+                        prompt,
+                        completion,
+                        cached_read,
+                        cache_write,
+                    );
+                    (cost > 0).then_some((id, cost))
+                },
+            )
+            .collect();
+
+        let session_candidates: Vec<(String, Option<String>, i64, i64)> = {
+            let conn = self.conn();
+            let mut stmt = conn.prepare(
+                "SELECT id, model, prompt_tokens, completion_tokens
+                 FROM sessions
+                 WHERE cost_usd_micros = 0
+                   AND (prompt_tokens > 0 OR completion_tokens > 0)",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            out
+        };
+
+        let session_fallbacks: Vec<(String, i64)> = session_candidates
+            .into_iter()
+            .map(|(id, model, prompt, completion)| {
+                let fallback = crate::proxy::pricing::estimate_cost_with_db(
+                    Some(self),
+                    model.as_deref(),
+                    prompt,
+                    completion,
+                    0,
+                    0,
+                );
+                (id, fallback)
+            })
+            .collect();
+
+        let now_rfc3339 = OffsetDateTime::now_utc()
+            .format(&Rfc3339)
+            .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string());
+
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        {
+            let mut update_log = tx.prepare(
+                "UPDATE request_logs SET cost_usd_micros = ?1 WHERE id = ?2 AND cost_usd_micros = 0",
+            )?;
+            for (id, cost) in log_updates {
+                update_log.execute(params![cost, id])?;
+            }
+        }
+        {
+            let mut sum_session_logs = tx.prepare(
+                "SELECT COALESCE(SUM(cost_usd_micros), 0) FROM request_logs WHERE session_id = ?1",
+            )?;
+            let mut update_session = tx.prepare(
+                "UPDATE sessions SET cost_usd_micros = ?1 WHERE id = ?2 AND cost_usd_micros = 0",
+            )?;
+            for (sid, fallback) in session_fallbacks {
+                let log_sum: i64 = sum_session_logs
+                    .query_row(params![sid], |r| r.get(0))
+                    .unwrap_or(0);
+                let cost = log_sum.max(fallback);
+                if cost > 0 {
+                    update_session.execute(params![cost, sid])?;
+                }
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (4, ?1)",
             params![now_rfc3339],
         )?;
         tx.commit()?;

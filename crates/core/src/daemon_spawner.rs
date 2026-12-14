@@ -275,7 +275,7 @@ fn ensure_daemon_version(port: u16) {
             }
             if let Err(e) = crate::daemon::restart() {
                 if !crate::store::secrets::StderrHintGuard::is_suppressed() {
-                    eprintln!("xfade: daemon auto-restart failed ({e}); run `xfade serve restart`");
+                    eprintln!("xfade: daemon auto-restart failed ({e})");
                 }
                 return;
             }

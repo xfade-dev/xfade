@@ -43,44 +43,122 @@ impl OmpAdapter {
         self.agent_dir().join("models.yml")
     }
 
-    /// Parse a minimal YAML `models.yml` and return a JSON Value representation.
-    /// Only handles the `providers` top-level key with basic scalar fields
-    /// (baseUrl, api, apiKey, models array).
-    fn load_models_yml(&self) -> Result<Value> {
-        let text = match std::fs::read_to_string(self.models_path()) {
+    fn config_path(&self) -> PathBuf {
+        self.agent_dir().join("config.yml")
+    }
+
+    fn load_yaml_file(&self, path: &Path) -> Result<Option<Value>> {
+        let text = match std::fs::read_to_string(path) {
             Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(json!({"providers": {}}));
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
         let yaml_val: serde_yaml::Value =
             serde_yaml::from_str(&text).map_err(|e| CoreError::ConfigParse {
-                path: self.models_path().display().to_string(),
+                path: path.display().to_string(),
                 msg: format!("YAML parse error: {e}"),
             })?;
-        // Convert serde_yaml::Value → serde_json::Value
         let v: Value = serde_json::to_value(&yaml_val).map_err(|e| CoreError::ConfigParse {
-            path: self.models_path().display().to_string(),
+            path: path.display().to_string(),
             msg: e.to_string(),
         })?;
         if !v.is_object() {
             return Err(CoreError::ConfigParse {
-                path: self.models_path().display().to_string(),
-                msg: "models.yml top-level must be an object".into(),
+                path: path.display().to_string(),
+                msg: format!(
+                    "{} top-level must be an object",
+                    path.file_name().and_then(|n| n.to_str()).unwrap_or("YAML")
+                ),
             });
         }
-        Ok(v)
+        Ok(Some(v))
+    }
+
+    /// Parse a minimal YAML `models.yml` and return a JSON Value representation.
+    /// Only handles the `providers` top-level key with basic scalar fields
+    /// (baseUrl, api, apiKey, models array).
+    fn load_models_yml(&self) -> Result<Value> {
+        Ok(self
+            .load_yaml_file(&self.models_path())?
+            .unwrap_or_else(|| json!({"providers": {}})))
+    }
+
+    fn save_yaml_file(&self, path: &Path, doc: &Value) -> Result<()> {
+        let yaml_str = serde_yaml::to_string(doc).map_err(|e| CoreError::ConfigParse {
+            path: path.display().to_string(),
+            msg: format!("YAML serialize error: {e}"),
+        })?;
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        atomic_write(path, yaml_str.as_bytes())
     }
 
     fn save_models_yml(&self, doc: &Value) -> Result<()> {
-        // Convert JSON → YAML
-        let yaml_str = serde_yaml::to_string(doc).map_err(|e| CoreError::ConfigParse {
-            path: self.models_path().display().to_string(),
-            msg: format!("YAML serialize error: {e}"),
-        })?;
-        std::fs::create_dir_all(self.models_path().parent().unwrap())?;
-        atomic_write(&self.models_path(), yaml_str.as_bytes())
+        self.save_yaml_file(&self.models_path(), doc)
+    }
+
+    fn sync_config_yml(
+        &self,
+        target_model_ref: Option<&str>,
+        restore_default: Option<&str>,
+    ) -> Result<()> {
+        let config_path = self.config_path();
+        let Some(mut doc) = self.load_yaml_file(&config_path)? else {
+            return Ok(());
+        };
+        let obj = doc.as_object_mut().unwrap();
+        let mut changed = false;
+
+        if let Some(target_ref) = target_model_ref {
+            let roles = obj
+                .entry("modelRoles".to_string())
+                .or_insert_with(|| json!({}));
+            if let Some(roles_obj) = roles.as_object_mut() {
+                if roles_obj.get("default").and_then(|v| v.as_str()) != Some(target_ref) {
+                    roles_obj.insert("default".to_string(), json!(target_ref));
+                    changed = true;
+                }
+                for (role, val) in roles_obj.iter_mut() {
+                    if role != "default"
+                        && val
+                            .as_str()
+                            .is_some_and(|s| s.starts_with("xfade/") && s != target_ref)
+                    {
+                        *val = json!(target_ref);
+                        changed = true;
+                    }
+                }
+            }
+        } else if let Some(roles_obj) = obj.get_mut("modelRoles").and_then(|v| v.as_object_mut()) {
+            if let Some(orig) = restore_default {
+                if roles_obj.get("default").and_then(|v| v.as_str()) != Some(orig) {
+                    roles_obj.insert("default".to_string(), json!(orig));
+                    changed = true;
+                }
+            } else if roles_obj
+                .get("default")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.starts_with("xfade/"))
+            {
+                roles_obj.remove("default");
+                changed = true;
+            }
+            let xfade_roles: Vec<String> = roles_obj
+                .iter()
+                .filter(|(k, v)| {
+                    *k != "default" && v.as_str().is_some_and(|s| s.starts_with("xfade/"))
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in xfade_roles {
+                roles_obj.remove(&k);
+                changed = true;
+            }
+        }
+
+        if changed {
+            self.save_yaml_file(&config_path, &doc)?;
+        }
+        Ok(())
     }
 }
 
@@ -90,7 +168,7 @@ impl ToolAdapter for OmpAdapter {
     }
 
     fn config_paths(&self) -> Vec<PathBuf> {
-        vec![self.settings_path(), self.models_path()]
+        vec![self.settings_path(), self.models_path(), self.config_path()]
     }
 
     fn apply(&self, provider: &Provider, api_key: Option<&str>) -> Result<()> {
@@ -116,6 +194,11 @@ impl ToolAdapter for OmpAdapter {
             if let Some(providers) = providers {
                 providers.remove("xfade");
             }
+            let restore_role = provider
+                .extra
+                .get("_original_model_role_default")
+                .and_then(|v| v.as_str());
+            self.sync_config_yml(None, restore_role)?;
         } else {
             // The original defaultProvider for the first switch to third-party is written
             // into provider.extra by service::patch_original_capture before apply; here we
@@ -181,8 +264,17 @@ impl ToolAdapter for OmpAdapter {
                 "apiKey".to_string(),
                 json!(api_key.unwrap_or("placeholder")),
             );
+            let effective_model_id = models_val
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|m| m.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("gpt-4o")
+                .to_string();
             entry.insert("models".to_string(), models_val);
             providers.insert("xfade".to_string(), Value::Object(entry));
+            let target_role = format!("xfade/{effective_model_id}");
+            self.sync_config_yml(Some(&target_role), None)?;
         }
 
         self.save_models_yml(&models)?;
@@ -239,11 +331,31 @@ impl ToolAdapter for OmpAdapter {
         Ok(None)
     }
 
-    /// Read the current `defaultProvider` from settings.json as the restore target when
-    /// switching back to official. Returns None if settings.json is absent or has no
-    /// defaultProvider field.
+    /// Read the current `defaultProvider` from settings.json (and `modelRoles.default`
+    /// from `config.yml` when present) as the restore target when switching back to official.
     fn capture_original_state(&self) -> Result<Option<serde_json::Value>> {
-        capture_default_provider(&self.settings_path())
+        let mut map = serde_json::Map::new();
+        if let Some(Value::Object(dp_map)) = capture_default_provider(&self.settings_path())? {
+            map.extend(dp_map);
+        }
+        if let Some(cfg) = self.load_yaml_file(&self.config_path())? {
+            if let Some(role_default) = cfg
+                .get("modelRoles")
+                .and_then(|r| r.get("default"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty() && !s.starts_with("xfade/"))
+            {
+                map.insert(
+                    "_original_model_role_default".to_string(),
+                    json!(role_default),
+                );
+            }
+        }
+        if map.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(Value::Object(map)))
+        }
     }
 }
 
@@ -405,5 +517,48 @@ mod tests {
         let raw2 = std::fs::read_to_string(dir.path().join(".omp/agent/models.yml")).unwrap();
         assert!(raw2.contains("openai-responses"), "{raw2}");
         assert!(raw2.contains("deepseek-v4-pro"), "{raw2}");
+    }
+
+    #[test]
+    fn apply_syncs_and_restores_config_yml_model_roles() {
+        let (dir, ad) = setup();
+        write_initial(&dir);
+        let cfg_path = dir.path().join(".omp/agent/config.yml");
+        std::fs::write(
+            &cfg_path,
+            "symbolPreset: unicode\nmodelRoles:\n  default: openai-codex/gpt-5.6-luna\n  smol: xfade/deepseek-v4-flash\n",
+        )
+        .unwrap();
+
+        let captured = ad.capture_original_state().unwrap().unwrap();
+        assert_eq!(
+            captured["_original_model_role_default"],
+            "openai-codex/gpt-5.6-luna"
+        );
+
+        let mut p = Provider::new("xfade", ToolKind::OhMyPi, Some("http://x".into()));
+        p.extra = json!({"model": "deepseek-v4.1-flash"});
+        ad.apply(&p, Some("k")).unwrap();
+
+        let cfg_after: Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(cfg_after["symbolPreset"], "unicode");
+        assert_eq!(
+            cfg_after["modelRoles"]["default"],
+            "xfade/deepseek-v4.1-flash"
+        );
+        assert_eq!(cfg_after["modelRoles"]["smol"], "xfade/deepseek-v4.1-flash");
+
+        let mut official = Provider::new("official", ToolKind::OhMyPi, None);
+        official.extra = captured;
+        ad.apply(&official, None).unwrap();
+
+        let cfg_restored: Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(
+            cfg_restored["modelRoles"]["default"],
+            "openai-codex/gpt-5.6-luna"
+        );
+        assert!(cfg_restored["modelRoles"].get("smol").is_none());
     }
 }
