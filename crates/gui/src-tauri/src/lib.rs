@@ -50,6 +50,8 @@ pub fn run() {
             commands::restore_backup,
             commands::get_config,
             commands::set_config,
+            commands::get_tool_tabs,
+            commands::set_tool_tabs,
             commands::get_proxy_flags,
             commands::set_proxy_flags,
             commands::proxy_start,

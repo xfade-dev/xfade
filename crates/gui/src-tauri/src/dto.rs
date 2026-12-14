@@ -165,6 +165,14 @@ pub struct ConfigDto {
     pub idle_timeout_secs: Option<u64>,
 }
 
+/// Home-screen tool tab state (resolved without reading secret backends).
+#[derive(Serialize)]
+pub struct ToolTabsDto {
+    pub visible_tools: Option<Vec<String>>,
+    pub resolved_visible_tools: Vec<ToolKind>,
+    pub default_tool: ToolKind,
+}
+
 /// Frontend → backend config update. `None` leaves a field unchanged; an empty
 /// string (`""`) clears the corresponding `base_url`/`model`/`api` field.
 /// `api_key`: `None` = unchanged, `Some("")` = unchanged, `Some(value)` = set.
