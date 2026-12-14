@@ -135,32 +135,54 @@ impl ToolAdapter for OmpAdapter {
                 .base_url
                 .as_deref()
                 .unwrap_or("http://127.0.0.1:24860");
-            let model_id = provider
+            let existing = providers.get("xfade").and_then(|v| v.as_object());
+            let existing_api = existing.and_then(|o| o.get("api")).and_then(|v| v.as_str());
+            let existing_models = existing
+                .and_then(|o| o.get("models"))
+                .and_then(|v| v.as_array())
+                .filter(|a| !a.is_empty())
+                .cloned();
+
+            let api_type = super::resolve_pi_style_api(provider, base_url, existing_api);
+            let base_url = client_base_url(base_url, &api_type);
+            let models_val = if let Some(model_id) = provider
                 .extra
                 .get("model")
                 .and_then(|v| v.as_str())
-                .unwrap_or("gpt-4o");
-            let api_type = provider
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                json!([{
+                    "id": model_id,
+                    "name": model_id,
+                    "contextWindow": 128000
+                }])
+            } else if let Some(models) = provider
                 .extra
-                .get("api")
-                .and_then(|v| v.as_str())
-                .unwrap_or("openai-completions");
-            let base_url = client_base_url(base_url, api_type);
-            providers.insert(
-                "xfade".to_string(),
-                json!({
-                    "baseUrl": base_url,
-                    "api": api_type,
-                    "apiKey": api_key.unwrap_or("placeholder"),
-                    "models": [
-                        {
-                            "id": model_id,
-                            "name": model_id,
-                            "contextWindow": 128000
-                        }
-                    ]
-                }),
+                .get("models")
+                .and_then(|v| v.as_array())
+                .filter(|a| !a.is_empty())
+            {
+                Value::Array(models.clone())
+            } else if let Some(models) = existing_models {
+                Value::Array(models)
+            } else {
+                json!([{
+                    "id": "gpt-4o",
+                    "name": "gpt-4o",
+                    "contextWindow": 128000
+                }])
+            };
+
+            let mut entry = existing.cloned().unwrap_or_default();
+            entry.insert("baseUrl".to_string(), json!(base_url));
+            entry.insert("api".to_string(), json!(api_type));
+            entry.insert(
+                "apiKey".to_string(),
+                json!(api_key.unwrap_or("placeholder")),
             );
+            entry.insert("models".to_string(), models_val);
+            providers.insert("xfade".to_string(), Value::Object(entry));
         }
 
         self.save_models_yml(&models)?;
@@ -185,9 +207,32 @@ impl ToolAdapter for OmpAdapter {
                 .get("apiKey")
                 .and_then(|v| v.as_str())
                 .map(String::from);
+            let api = prov
+                .get("api")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let mut p = Provider::new("xfade", ToolKind::OhMyPi, base_url);
+            if let Some(api_str) = api {
+                p.protocol = super::protocol_from_pi_style_api(api_str);
+            }
+            let mut extra = serde_json::Map::new();
+            if let Some(api_str) = api {
+                extra.insert("api".to_string(), json!(api_str));
+            }
             if let Some(models_list) = prov.get("models") {
-                p.extra = json!({"models": models_list.clone()});
+                if let Some(first_id) = models_list
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(|m| m.get("id"))
+                    .and_then(|v| v.as_str())
+                {
+                    extra.insert("model".to_string(), json!(first_id));
+                }
+                extra.insert("models".to_string(), models_list.clone());
+            }
+            if !extra.is_empty() {
+                p.extra = Value::Object(extra);
             }
             return Ok(Some((p, api_key)));
         }
@@ -309,5 +354,56 @@ mod tests {
         )
         .unwrap();
         assert!(ad.capture_original_state().unwrap().is_none());
+    }
+
+    #[test]
+    fn read_current_preserves_api_and_model_for_roundtrip() {
+        let (dir, ad) = setup();
+        let mut p = Provider::new(
+            "xfade",
+            ToolKind::OhMyPi,
+            Some("http://127.0.0.1:24860/v1".into()),
+        );
+        p.protocol = crate::models::ProviderProtocol::Responses;
+        p.extra = json!({"model": "deepseek-v4-pro", "api": "openai-responses"});
+        ad.apply(&p, Some("sk-local")).unwrap();
+
+        let (got, key) = ad.read_current().unwrap().unwrap();
+        assert_eq!(key.as_deref(), Some("sk-local"));
+        assert_eq!(got.extra["api"], "openai-responses");
+        assert_eq!(got.extra["model"], "deepseek-v4-pro");
+        assert_eq!(got.protocol, crate::models::ProviderProtocol::Responses);
+
+        ad.apply(&got, key.as_deref()).unwrap();
+        let raw = std::fs::read_to_string(dir.path().join(".omp/agent/models.yml")).unwrap();
+        assert!(raw.contains("openai-responses"), "{raw}");
+        assert!(raw.contains("deepseek-v4-pro"), "{raw}");
+    }
+
+    #[test]
+    fn apply_derives_api_from_protocol_and_preserves_gateway_manual_edits() {
+        let (dir, ad) = setup();
+        // 1. protocol=Responses without extra.api -> openai-responses
+        let mut p_resp = Provider::new(
+            "xfade",
+            ToolKind::OhMyPi,
+            Some("http://127.0.0.1:24860".into()),
+        );
+        p_resp.protocol = crate::models::ProviderProtocol::Responses;
+        p_resp.extra = json!({"model": "deepseek-v4-pro"});
+        ad.apply(&p_resp, Some("k")).unwrap();
+        let raw = std::fs::read_to_string(dir.path().join(".omp/agent/models.yml")).unwrap();
+        assert!(raw.contains("openai-responses"), "{raw}");
+
+        // 2. Gateway apply without extra.api/extra.model preserves existing models.yml api & models
+        let p_plain = Provider::new(
+            "devops",
+            ToolKind::OhMyPi,
+            Some("https://upstream/v1".into()),
+        );
+        ad.apply_gateway(&p_plain, "tok-new", 24860).unwrap();
+        let raw2 = std::fs::read_to_string(dir.path().join(".omp/agent/models.yml")).unwrap();
+        assert!(raw2.contains("openai-responses"), "{raw2}");
+        assert!(raw2.contains("deepseek-v4-pro"), "{raw2}");
     }
 }

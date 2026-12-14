@@ -124,20 +124,23 @@ impl ToolAdapter for OpenClawAdapter {
                         provider.id
                     ),
                 })?;
-            let api = provider
-                .extra
-                .get("api")
+            let existing_api = doc
+                .get("models")
+                .and_then(|m| m.get("providers"))
+                .and_then(|p| p.get(XFADE_PROVIDER_ID))
+                .and_then(|e| e.get("api"))
                 .and_then(|v| v.as_str())
-                .unwrap_or("openai-completions");
+                .map(str::to_string);
             let base_url = provider
                 .base_url
                 .as_deref()
                 .unwrap_or("http://127.0.0.1:24860/v1");
+            let api = super::resolve_pi_style_api(provider, base_url, existing_api.as_deref());
             // OpenClaw dispatches requests through the provider's `api` adapter:
             // the OpenAI-compatible adapters append /chat/completions (so a bare
             // host needs the /v1 suffix), while the Anthropic adapter appends
             // /v1/messages itself (so a /v1 suffix must be stripped).
-            let base_url = client_base_url(base_url, api);
+            let base_url = client_base_url(base_url, &api);
 
             let provider_meta = json!({
                 "baseUrl": base_url,
@@ -197,7 +200,19 @@ impl ToolAdapter for OpenClawAdapter {
             .get("apiKey")
             .and_then(|v| v.as_str())
             .map(String::from);
+        let api = entry
+            .get("api")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let mut p = Provider::new("imported", ToolKind::OpenClaw, base_url);
+        if let Some(api_str) = api {
+            p.protocol = super::protocol_from_pi_style_api(api_str);
+        }
+        let mut extra = serde_json::Map::new();
+        if let Some(api_str) = api {
+            extra.insert("api".to_string(), json!(api_str));
+        }
         if let Some(m) = entry
             .get("models")
             .and_then(|v| v.as_array())
@@ -205,7 +220,10 @@ impl ToolAdapter for OpenClawAdapter {
             .and_then(|m| m.get("id"))
             .and_then(|v| v.as_str())
         {
-            p.extra = json!({ "model": m });
+            extra.insert("model".to_string(), json!(m));
+        }
+        if !extra.is_empty() {
+            p.extra = Value::Object(extra);
         }
         Ok(Some((p, api_key)))
     }
@@ -429,5 +447,42 @@ mod tests {
             .apply(&provider("http://x", json!({})), Some("k"))
             .unwrap_err();
         assert!(err.to_string().contains("missing `model`"));
+    }
+
+    #[test]
+    fn read_current_preserves_api_and_protocol() {
+        let (_dir, ad) = setup();
+        let mut p = provider(
+            "http://127.0.0.1:24860/v1",
+            json!({"model": "claude-sonnet-4-6", "api": "anthropic-messages"}),
+        );
+        p.protocol = crate::models::ProviderProtocol::Messages;
+        ad.apply(&p, Some("sk-1")).unwrap();
+
+        let (got, key) = ad.read_current().unwrap().unwrap();
+        assert_eq!(key.as_deref(), Some("sk-1"));
+        assert_eq!(got.extra["api"], "anthropic-messages");
+        assert_eq!(got.extra["model"], "claude-sonnet-4-6");
+        assert_eq!(got.protocol, crate::models::ProviderProtocol::Messages);
+    }
+
+    #[test]
+    fn apply_derives_api_from_protocol_and_preserves_gateway_manual_api() {
+        let (dir, ad) = setup();
+        let mut p_resp = provider("http://127.0.0.1:24860", json!({"model": "m1"}));
+        p_resp.protocol = crate::models::ProviderProtocol::Responses;
+        ad.apply(&p_resp, Some("k")).unwrap();
+        assert_eq!(
+            read_doc(&dir)["models"]["providers"]["xfade"]["api"],
+            "openai-responses"
+        );
+
+        // Gateway apply without extra.api preserves manual/previous gateway api
+        let p_plain = provider("https://upstream.example/v1", json!({"model": "m2"}));
+        ad.apply_gateway(&p_plain, "tok", 24860).unwrap();
+        assert_eq!(
+            read_doc(&dir)["models"]["providers"]["xfade"]["api"],
+            "openai-responses"
+        );
     }
 }

@@ -156,6 +156,67 @@ pub(crate) fn client_base_url(base: &str, api: &str) -> String {
     with_v1_if_bare_host(base)
 }
 
+pub(crate) fn default_pi_style_api(protocol: crate::models::ProviderProtocol) -> &'static str {
+    match protocol {
+        crate::models::ProviderProtocol::Responses => "openai-responses",
+        crate::models::ProviderProtocol::Messages => "anthropic-messages",
+        crate::models::ProviderProtocol::Chat | crate::models::ProviderProtocol::Gemini => {
+            "openai-completions"
+        }
+    }
+}
+
+pub(crate) fn protocol_from_pi_style_api(api: &str) -> crate::models::ProviderProtocol {
+    match api.trim() {
+        "openai-responses" => crate::models::ProviderProtocol::Responses,
+        "anthropic-messages" => crate::models::ProviderProtocol::Messages,
+        "google-generative-ai" | "google-gemini" => crate::models::ProviderProtocol::Gemini,
+        _ => crate::models::ProviderProtocol::Chat,
+    }
+}
+
+pub(crate) fn is_loopback_base_url(url: &str) -> bool {
+    let authority = url
+        .split("://")
+        .nth(1)
+        .unwrap_or(url)
+        .split('/')
+        .next()
+        .unwrap_or("");
+    authority == "127.0.0.1"
+        || authority.starts_with("127.0.0.1:")
+        || authority == "localhost"
+        || authority.starts_with("localhost:")
+        || authority == "[::1]"
+        || authority.starts_with("[::1]:")
+}
+
+/// Resolve the Pi-style client `api` field for Pi / OMP / OpenClaw configs:
+/// explicit `provider.extra["api"]` always wins; otherwise, in loopback gateway
+/// mode preserve an existing config `api` so manual edits survive provider
+/// switches, or derive the default from `provider.protocol`.
+pub(crate) fn resolve_pi_style_api(
+    provider: &Provider,
+    base_url: &str,
+    existing_api: Option<&str>,
+) -> String {
+    if let Some(explicit) = provider
+        .extra
+        .get("api")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return explicit.to_string();
+    }
+    if is_loopback_base_url(base_url) {
+        if let Some(existing) = existing_api.map(str::trim).filter(|s| !s.is_empty()) {
+            return existing.to_string();
+        }
+    }
+    default_pi_style_api(provider.protocol).to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
