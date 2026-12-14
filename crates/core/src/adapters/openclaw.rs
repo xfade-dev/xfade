@@ -1,4 +1,4 @@
-use super::{client_base_url, load_json5_or_empty, save_json_pretty, ToolAdapter};
+use super::{client_base_url, load_json5_or_empty, model_ids, save_json_pretty, ToolAdapter};
 use crate::error::{CoreError, Result};
 use crate::models::{Provider, ToolKind};
 use serde_json::{json, Value};
@@ -139,11 +139,17 @@ impl ToolAdapter for OpenClawAdapter {
             // /v1/messages itself (so a /v1 suffix must be stripped).
             let base_url = client_base_url(base_url, api);
 
+            // Every configured model is registered so OpenClaw's own picker
+            // can switch between them; `extra.model` stays the primary.
+            let models: Vec<Value> = model_ids(&provider.extra)
+                .iter()
+                .map(|id| json!({ "id": id, "name": id }))
+                .collect();
             let provider_meta = json!({
                 "baseUrl": base_url,
                 "apiKey": api_key.unwrap_or_default(),
                 "api": api,
-                "models": [{ "id": model, "name": model }],
+                "models": models,
             });
 
             let path = self.config_path();

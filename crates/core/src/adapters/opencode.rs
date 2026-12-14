@@ -1,4 +1,4 @@
-use super::{atomic_write, client_base_url, ToolAdapter};
+use super::{atomic_write, client_base_url, model_ids, ToolAdapter};
 use crate::error::{CoreError, Result};
 use crate::models::{Provider, ToolKind};
 use serde_json::{json, Value};
@@ -8,19 +8,21 @@ pub(crate) const OPENAI_COMPAT: &str = "@ai-sdk/openai-compatible";
 
 /// Build the canonical `models` object from provider `extra`.
 ///
-/// Accepts `models = { "<model-id>": { ... } }` as-is; accepts
-/// `model = "<id>"` as a shorthand and synthesizes a single-entry object.
+/// A hand-written `models = { "<model-id>": { ... } }` map is kept as-is and
+/// wins for the ids it already defines; every other configured id (`model`
+/// shorthand and `model_list`) is added with a synthesized `{ "name": id }`
+/// entry. An empty `extra` yields `{}`.
 pub(crate) fn models_for_extra(extra: &serde_json::Value) -> Value {
-    extra
+    let mut out = extra
         .get("models")
+        .and_then(|v| v.as_object())
         .cloned()
-        .or_else(|| {
-            extra
-                .get("model")
-                .and_then(|m| m.as_str())
-                .map(|m| json!({ m: { "name": m } }))
-        })
-        .unwrap_or_else(|| json!({}))
+        .unwrap_or_default();
+    for id in model_ids(extra) {
+        out.entry(id.clone())
+            .or_insert_with(|| json!({ "name": id }));
+    }
+    Value::Object(out)
 }
 
 pub struct OpenCodeAdapter {

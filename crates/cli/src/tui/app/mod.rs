@@ -57,6 +57,19 @@ pub enum ProbeResult {
     Failed,
 }
 
+/// Every model a provider registers with its tool, minus the default
+/// (`extra.model`). Mirrors `xfade_core::adapters::model_ids`, so the edit
+/// form's Models row and the multi-select overlay show the same set the
+/// adapters write — including ids that only exist in a tool-native
+/// `extra.models` shape (Pi/OMP/OpenCode imports).
+pub fn extra_model_list(extra: &serde_json::Value) -> Vec<String> {
+    let default = extra.get("model").and_then(|v| v.as_str()).map(str::trim);
+    xfade_core::adapters::model_ids(extra)
+        .into_iter()
+        .filter(|id| default != Some(id.as_str()))
+        .collect()
+}
+
 /// Outcome of a `/v1/models` catalog probe against one provider.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelProbeResult {
@@ -98,6 +111,9 @@ pub struct EditState {
     pub field: EditField,
     pub base_url: String,
     pub model: String,
+    /// Extra models registered with the tool (`extra.model_list`); `model`
+    /// stays the default.
+    pub model_list: Vec<String>,
     pub protocol: String,
     pub api_key: String,
     pub available_models: Vec<String>,
@@ -127,6 +143,9 @@ pub struct AddState {
     /// an editable value that silently comes back.
     pub global_base_url: Option<String>,
     pub global_model: Option<String>,
+    /// Extra models registered with the tool (`extra.model_list`); `model`
+    /// stays the default.
+    pub model_list: Vec<String>,
     pub available_models: Vec<String>,
 }
 
@@ -313,6 +332,10 @@ pub struct App {
     pub config_edit: Option<ConfigState>,
     pub model_map: Option<ModelMapState>,
     pub routes_edit: Option<RoutesState>,
+    /// Model picker overlay opened from a model field (Ctrl+P).
+    pub model_picker: Option<ModelPickerState>,
+    /// Multi-select model list overlay opened from the add/edit form (Ctrl+L).
+    pub model_list: Option<ModelListState>,
     pub delete_confirm: Option<String>,
     pub direct_confirm: Option<String>,
     pub backups_picker: Option<BackupPickerState>,
@@ -374,6 +397,8 @@ impl App {
             config_edit: None,
             model_map: None,
             routes_edit: None,
+            model_picker: None,
+            model_list: None,
             delete_confirm: None,
             direct_confirm: None,
             backups_picker: None,
@@ -475,6 +500,8 @@ impl App {
         self.delete_confirm = None;
         self.direct_confirm = None;
         self.backups_picker = None;
+        self.model_picker = None;
+        self.model_list = None;
         self.message = None;
         self.selected = 0;
         self.reload(core);
@@ -714,8 +741,13 @@ fn is_loopback_or_private(host: &str) -> bool {
 pub use xfade_core::service::{probe_latency, probe_target};
 
 mod forms;
+mod model_list;
+mod picker;
 mod providers;
 mod routing;
+
+pub use model_list::ModelListState;
+pub use picker::{ModelPickerState, PickerRow};
 
 #[cfg(test)]
 mod tests;

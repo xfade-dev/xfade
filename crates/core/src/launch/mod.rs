@@ -15,6 +15,7 @@
 
 use crate::adapters::agy::agy_custom_models_config;
 use crate::adapters::client_base_url;
+use crate::adapters::model_ids;
 use crate::adapters::opencode::{models_for_extra, OPENAI_COMPAT};
 use crate::error::{CoreError, Result};
 use crate::models::{Provider, ToolKind};
@@ -233,7 +234,12 @@ fn agy_plan(provider: &Provider, api_key: Option<&str>) -> Result<LaunchPlan> {
     });
     if let Some(m) = model {
         settings["model"] = json!(m);
-        settings["customModelsConfig"] = agy_custom_models_config(base_url, m);
+    }
+    // Same contract as the adapter: register every configured model, keep
+    // `extra.model` as the selected one.
+    let ids = model_ids(&provider.extra);
+    if !ids.is_empty() {
+        settings["customModelsConfig"] = agy_custom_models_config(base_url, &ids);
     }
     let mut args = vec!["--settings".into(), serde_json::to_string(&settings)?];
     if let Some(m) = model {

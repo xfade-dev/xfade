@@ -340,8 +340,14 @@ fn event_loop(
                 continue;
             }
             Event::Paste(text) => {
-                app.edit_paste(&text);
-                app.model_map_refresh_explain(core);
+                if app.is_model_listing() {
+                    app.model_list_paste(&text);
+                } else if app.is_model_picking() {
+                    app.model_picker_paste(&text);
+                } else {
+                    app.edit_paste(&text);
+                    app.model_map_refresh_explain(core);
+                }
                 app.user_interacted = true;
                 dirty = true;
                 continue;
@@ -434,6 +440,65 @@ fn event_loop(
             continue;
         }
 
+        // The model list floats over the add/edit form, so it has to swallow
+        // keys before any of the form branches below.
+        if app.is_model_listing() {
+            match key.code {
+                KeyCode::Esc => app.model_list_close(),
+                KeyCode::Enter => app.model_list_commit(),
+                KeyCode::Up => app.model_list_step(false),
+                KeyCode::Down => app.model_list_step(true),
+                KeyCode::PageUp => app.model_list_page(false),
+                KeyCode::PageDown => app.model_list_page(true),
+                KeyCode::Char(' ') => app.model_list_toggle(),
+                KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    app.model_list_select_visible()
+                }
+                KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    app.model_list_clear_selection()
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    app.model_list_clear_query()
+                }
+                KeyCode::Backspace => app.model_list_backspace(),
+                KeyCode::Char(c)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    app.model_list_char(c)
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        // The model picker floats over whichever form opened it, so it has to
+        // swallow keys before any of the form branches below.
+        if app.is_model_picking() {
+            match key.code {
+                KeyCode::Esc => app.model_picker_close(),
+                KeyCode::Enter => app.model_picker_commit(),
+                KeyCode::Up => app.model_picker_step(false),
+                KeyCode::Down => app.model_picker_step(true),
+                KeyCode::PageUp => app.model_picker_page(false),
+                KeyCode::PageDown => app.model_picker_page(true),
+                KeyCode::Backspace => app.model_picker_backspace(),
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    app.model_picker_clear_query()
+                }
+                KeyCode::Char(c)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    app.model_picker_char(c)
+                }
+                _ => {}
+            }
+            continue;
+        }
+
         if app.is_model_mapping() {
             let is_editing = app
                 .model_map
@@ -479,6 +544,9 @@ fn event_loop(
                     }
                     KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                         app.edit_clear_field()
+                    }
+                    KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        app.open_model_picker(core);
                     }
                     KeyCode::Char(c) => app.edit_char(c),
                     _ => {}
@@ -704,6 +772,9 @@ fn event_loop(
                     KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                         app.edit_clear_field()
                     }
+                    KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        app.open_model_picker(core);
+                    }
                     KeyCode::Char(c) => app.edit_char(c),
                     _ => {}
                 }
@@ -747,6 +818,12 @@ fn event_loop(
                 }
                 KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     app.edit_clear_field()
+                }
+                KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    app.open_model_picker(core);
+                }
+                KeyCode::Char('l') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    app.open_model_list(core);
                 }
                 KeyCode::Char(c) => app.edit_char(c),
                 _ => {}

@@ -23,6 +23,7 @@ pub(super) fn draw_edit(f: &mut Frame, app: &App, area: Rect) {
             false,
             cursor,
         ),
+        models_line(&e.model_list),
         choice_line(
             "Protocol:",
             &PROTOCOL_CHOICES[1..],
@@ -50,17 +51,17 @@ pub(super) fn draw_edit(f: &mut Frame, app: &App, area: Rect) {
         EditField::Model => (
             1,
             if e.available_models.is_empty() {
-                "Upstream model override (blank = clear)   [Tab] next   [Enter] save   [Esc] cancel"
+                "Model override (blank = clear) · [Ctrl+L] multi-model list   [Tab] next   [Enter] save   [Esc] cancel"
             } else {
-                "←/→ cycle probed models (or type custom)   [Tab] next   [Enter] save   [Esc] cancel"
+                "←/→ cycle probed · [Ctrl+P] pick · [Ctrl+L] multi-model list   [Tab] next   [Enter] save   [Esc] cancel"
             },
         ),
         EditField::Protocol => (
-            2,
+            3,
             "←/→ or Space on Protocol   [Tab] next   [Enter] save   [Esc] cancel",
         ),
         EditField::ApiKey => (
-            3,
+            4,
             "blank API Key = keep current key   [Tab] next   [Enter] save   [Esc] cancel",
         ),
     };
@@ -95,6 +96,27 @@ pub(super) fn draw_input(f: &mut Frame, app: &App, area: Rect) {
     } else {
         draw_edit(f, app, area);
     }
+}
+
+/// Read-only row listing the extra models registered with the tool
+/// (`extra.model_list`). Edited in the multi-select overlay (Ctrl+L), so it is
+/// never focused itself.
+pub(super) fn models_line(models: &[String]) -> Line<'static> {
+    let text = if models.is_empty() {
+        "(none — Ctrl+L to add)".to_string()
+    } else {
+        let shown: Vec<&str> = models.iter().take(3).map(String::as_str).collect();
+        let suffix = if models.len() > 3 {
+            format!(", +{}", models.len() - 3)
+        } else {
+            String::new()
+        };
+        format!("[{} selected] {}{}", models.len(), shown.join(", "), suffix)
+    };
+    Line::from(vec![
+        Span::raw(format!("{:<12}", "Models:")),
+        Span::styled(text, Style::default().fg(Color::DarkGray)),
+    ])
 }
 
 /// One form row. `masked` hides a typed secret; `placeholder` marks `value`
@@ -303,6 +325,7 @@ pub(super) fn draw_add(f: &mut Frame, app: &App, area: Rect) {
             model_hint,
             cursor,
         ),
+        models_line(&add.model_list),
         input_line(
             "API Key:",
             if key_hint {
@@ -339,21 +362,21 @@ pub(super) fn draw_add(f: &mut Frame, app: &App, area: Rect) {
         AddField::Model => (
             2,
             if add.available_models.is_empty() {
-                "Model sent upstream. Blank = global default, or the tool's own default."
+                "Model sent upstream. Blank = global default. [Ctrl+L] multi-model list."
             } else {
-                "←/→ pick from probed models, or type custom. Blank = global default."
+                "←/→ cycle probed · [Ctrl+P] pick · [Ctrl+L] multi-model list. Blank = global default."
             },
         ),
         AddField::ApiKey => (
-            3,
+            4,
             "Key for this provider. Blank = copy the global API key. Stored in the secrets backend.",
         ),
         AddField::Protocol => (
-            4,
+            5,
             "←/→ or Space. How xfade talks to this upstream. auto = chat (messages for anthropic.com).",
         ),
         AddField::Official => (
-            5,
+            6,
             "Space toggles. Official = use the tool's own login; no URL or key is stored.",
         ),
     };
@@ -469,7 +492,7 @@ pub(super) fn draw_config(f: &mut Frame, app: &App, area: Rect) {
         ),
         ConfigField::Model => (
             2,
-            "Default model copied into new providers that leave Model blank.",
+            "Default model copied into new providers that leave Model blank. [Ctrl+P] pick from list.",
         ),
         ConfigField::Api => (
             3,

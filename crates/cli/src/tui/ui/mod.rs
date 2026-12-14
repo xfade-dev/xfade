@@ -13,7 +13,7 @@ use xfade_core::store::db::StatsRow;
 use xfade_core::ToolKind;
 
 use crate::tui::app::{
-    AddField, App, ConfigField, EditField, ModelMapField, ModelProbeResult, ProbeResult,
+    AddField, App, ConfigField, EditField, ModelMapField, ModelProbeResult, PickerRow, ProbeResult,
     API_CHOICES, PROTOCOL_CHOICES, SECRETS_CHOICES, SPINNER,
 };
 
@@ -95,6 +95,14 @@ fn draw_content(f: &mut Frame, app: &App, stats: &[StatsRow], mode: GradientMode
         draw_backups_overlay(f, app, area);
     }
 
+    if app.model_picker.is_some() {
+        draw_model_picker(f, app, area);
+    }
+
+    if app.model_list.is_some() {
+        draw_model_list(f, app, area);
+    }
+
     if app.show_help {
         draw_help_overlay(f, app, area);
     }
@@ -156,12 +164,16 @@ fn tool_tabs(app: &App, width: u16) -> Line<'static> {
 mod dashboard;
 mod fader;
 mod forms;
+mod model_list;
+mod picker;
 mod routing;
 mod theme;
 
 use dashboard::*;
 use fader::*;
 use forms::*;
+use model_list::*;
+use picker::*;
 use routing::*;
 use theme::*;
 
@@ -196,6 +208,22 @@ fn keycap_line(pairs: &[(&str, &str)]) -> Line<'static> {
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     let hint_line = if app.active_screen() == crate::tui::app::ActiveScreen::Help {
         keycap_line(&[("?/Esc/q", "close help")])
+    } else if app.is_model_listing() {
+        keycap_line(&[
+            ("type", "filter"),
+            ("Space", "toggle"),
+            ("Ctrl+A", "all"),
+            ("Ctrl+N", "none"),
+            ("Enter", "done"),
+            ("Esc", "cancel"),
+        ])
+    } else if app.is_model_picking() {
+        keycap_line(&[
+            ("type", "filter"),
+            ("↑/↓", "select"),
+            ("Enter", "pick"),
+            ("Esc", "cancel"),
+        ])
     } else if app.delete_confirm.is_some() {
         keycap_line(&[("y", "confirm remove"), ("n/Esc", "cancel")])
     } else if app.direct_confirm.is_some() {
@@ -211,6 +239,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             keycap_line(&[
                 ("Tab", "field"),
                 ("←/→", "choose"),
+                ("Ctrl+P", "models"),
                 ("Enter", "save"),
                 ("Esc", "back"),
             ])
@@ -279,7 +308,12 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         }
     } else if let Some(r) = app.routes_edit.as_ref() {
         if r.editing_model {
-            keycap_line(&[("←/→", "probed"), ("type", "custom"), ("Enter/Esc", "done")])
+            keycap_line(&[
+                ("←/→", "probed"),
+                ("Ctrl+P", "models"),
+                ("type", "custom"),
+                ("Enter/Esc", "done"),
+            ])
         } else {
             keycap_line(&[
                 ("j/k", "move"),
@@ -294,6 +328,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         keycap_line(&[
             ("Tab", "next field"),
             ("←/→ Space", "choose"),
+            ("Ctrl+P", "models"),
             ("Enter", "save"),
             ("Esc", "cancel"),
         ])

@@ -1528,3 +1528,118 @@ fn help_overlay_adapts_to_active_screen_and_scrolls() {
         "expected context-sensitive Routes help:\n{routes_help}"
     );
 }
+
+#[test]
+fn model_picker_overlay_lists_candidates_and_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("kimi", ToolKind::ClaudeCode, Some("https://gw/v1".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.model_probes.insert(
+        "kimi".into(),
+        crate::tui::app::ModelProbeResult::Models(vec![
+            "kimi-k2.5".into(),
+            "kimi-k2-thinking".into(),
+        ]),
+    );
+    app.start_edit();
+    app.edit_next_field(); // Model
+    assert!(app.open_model_picker(&core));
+
+    let backend = TestBackend::new(100, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Select model · kimi"), "title:\n{text}");
+    assert!(text.contains("Filter:"), "filter box:\n{text}");
+    assert!(text.contains("kimi-k2.5"), "candidate:\n{text}");
+    assert!(text.contains("probed"), "source label:\n{text}");
+}
+
+#[test]
+fn model_picker_overlay_shows_custom_row_when_nothing_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("kimi", ToolKind::ClaudeCode, Some("https://gw/v1".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.model_probes.insert(
+        "kimi".into(),
+        crate::tui::app::ModelProbeResult::Models(vec!["kimi-k2.5".into()]),
+    );
+    app.start_edit();
+    app.edit_next_field(); // Model
+    app.open_model_picker(&core);
+    for c in "glm-4.6".chars() {
+        app.model_picker_char(c);
+    }
+
+    let backend = TestBackend::new(100, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Use custom: glm-4.6"), "custom row:\n{text}");
+}
+
+#[test]
+fn model_picker_overlay_explains_empty_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("kimi", ToolKind::ClaudeCode, Some("https://gw/v1".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_edit();
+    app.edit_next_field(); // Model
+    assert!(app.open_model_picker(&core));
+
+    let backend = TestBackend::new(100, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(text.contains("no catalog yet"), "empty hint:\n{text}");
+}
+
+#[test]
+fn test_model_list_overlay_shows_ticks_and_hints() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("glm", ToolKind::ClaudeCode, Some("http://gw:3000".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.model_probes.insert(
+        "glm".into(),
+        crate::tui::app::ModelProbeResult::Models(vec!["glm-4".into(), "glm-4-air".into()]),
+    );
+    app.start_edit();
+    assert!(app.open_model_list(&core));
+    app.model_list_toggle();
+
+    let backend = TestBackend::new(100, 30);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Models · glm"), "overlay title:\n{text}");
+    assert!(text.contains("[x] glm-4"), "ticked row:\n{text}");
+    assert!(text.contains("[ ] glm-4-air"), "unticked row:\n{text}");
+    assert!(text.contains("Space toggle"), "footer hint:\n{text}");
+    // The bottom bar must describe the overlay, not the form underneath it.
+    assert!(
+        text.contains("Esc cancel"),
+        "overlay keycaps in footer:\n{text}"
+    );
+    assert!(!text.contains("Enter save"), "form keycaps leaked:\n{text}");
+    assert!(!text.contains("Esc back"), "form keycaps leaked:\n{text}");
+}

@@ -118,6 +118,54 @@ pub(crate) fn save_json_pretty(path: &Path, doc: &Value) -> Result<()> {
     )
 }
 
+/// Model ids a provider exposes, default first.
+///
+/// `extra.model` (the default) leads, then `extra.model_list` (xfade-owned,
+/// array of strings), then ids already present in the tool-native `extra.models`
+/// — an array of `{id}` (Pi/OMP) or strings, or an `{id: {...}}` map
+/// (OpenCode) — so an imported provider keeps its models instead of falling
+/// back to a default. Blanks and duplicates are dropped and the order is
+/// preserved, so callers can write the result straight into a tool's model
+/// registry. A provider with only `model` yields a single-entry list, which is
+/// what every adapter wrote before multi-model support.
+pub fn model_ids(extra: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |id: &str| {
+        let id = id.trim();
+        if !id.is_empty() && !out.iter().any(|e| e == id) {
+            out.push(id.to_string());
+        }
+    };
+    if let Some(model) = extra.get("model").and_then(|v| v.as_str()) {
+        push(model);
+    }
+    if let Some(list) = extra.get("model_list").and_then(|v| v.as_array()) {
+        for item in list {
+            if let Some(id) = item.as_str() {
+                push(id);
+            }
+        }
+    }
+    match extra.get("models") {
+        Some(Value::Array(items)) => {
+            for item in items {
+                if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                    push(id);
+                } else if let Some(id) = item.as_str() {
+                    push(id);
+                }
+            }
+        }
+        Some(Value::Object(map)) => {
+            for id in map.keys() {
+                push(id);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 /// Read the current `defaultProvider` from a settings.json file as the restore target
 /// when switching back to official. Returns None when the field is absent.
 pub(crate) fn capture_default_provider(settings_path: &Path) -> Result<Option<Value>> {
@@ -176,5 +224,153 @@ mod tests {
         atomic_write(&target, b"2").unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"2");
         assert!(!dir.path().join("c.tmp-xfade").exists());
+    }
+
+    #[test]
+    fn model_ids_puts_default_first_and_dedupes() {
+        let extra = json!({"model": "b", "model_list": ["a", "b", "  ", "c"]});
+        assert_eq!(model_ids(&extra), vec!["b", "a", "c"]);
+        assert_eq!(model_ids(&json!({"model": "solo"})), vec!["solo"]);
+        assert!(model_ids(&json!({})).is_empty());
+        // Pi/OMP import shape: extra.models is an array of {id}.
+        assert_eq!(
+            model_ids(&json!({"models": [{"id": "pi-1"}]})),
+            vec!["pi-1"]
+        );
+        // OpenCode import shape: extra.models is an {id: {...}} map.
+        assert_eq!(
+            model_ids(&json!({"models": {"oc-1": {}, "oc-2": {"name": "x"}}})),
+            vec!["oc-1", "oc-2"]
+        );
+        // A hand-edited array of plain strings.
+        assert_eq!(model_ids(&json!({"models": ["s-1"]})), vec!["s-1"]);
+    }
+
+    #[test]
+    fn pi_registers_every_model_in_model_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let ad = adapter_for(ToolKind::Pi, dir.path());
+        let mut p = Provider::new("xfade", ToolKind::Pi, Some("http://x".into()));
+        p.extra = json!({"model": "gpt-4o", "model_list": ["gpt-4o", "kimi-k2.5"]});
+        ad.apply(&p, Some("k")).unwrap();
+
+        let doc = load_json_or_empty(&dir.path().join(".pi/agent/models.json")).unwrap();
+        let ids: Vec<&str> = doc["providers"]["xfade"]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["gpt-4o", "kimi-k2.5"]);
+    }
+
+    #[test]
+    fn omp_registers_every_model_in_model_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let ad = adapter_for(ToolKind::OhMyPi, dir.path());
+        let mut p = Provider::new("xfade", ToolKind::OhMyPi, Some("http://x".into()));
+        p.extra = json!({"model": "gpt-4o", "model_list": ["kimi-k2.5"]});
+        ad.apply(&p, Some("k")).unwrap();
+
+        let text = std::fs::read_to_string(dir.path().join(".omp/agent/models.yml")).unwrap();
+        let yaml: serde_yaml::Value = serde_yaml::from_str(&text).unwrap();
+        let doc: Value = serde_json::to_value(yaml).unwrap();
+        let ids: Vec<&str> = doc["providers"]["xfade"]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["gpt-4o", "kimi-k2.5"]);
+    }
+
+    #[test]
+    fn opencode_registers_every_model_in_model_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let ad = adapter_for(ToolKind::OpenCode, dir.path());
+        let mut p = Provider::new("kimi", ToolKind::OpenCode, Some("https://x".into()));
+        p.extra = json!({"model": "kimi-k2.5", "model_list": ["kimi-k2-thinking"]});
+        ad.apply(&p, Some("k")).unwrap();
+
+        let doc = load_json_or_empty(&dir.path().join(".config/opencode/opencode.json")).unwrap();
+        let models = &doc["provider"]["kimi"]["models"];
+        assert_eq!(models["kimi-k2.5"]["name"], "kimi-k2.5");
+        assert_eq!(models["kimi-k2-thinking"]["name"], "kimi-k2-thinking");
+    }
+
+    #[test]
+    fn opencode_keeps_hand_written_models_map_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let ad = adapter_for(ToolKind::OpenCode, dir.path());
+        let mut p = Provider::new("kimi", ToolKind::OpenCode, Some("https://x".into()));
+        p.extra = json!({"models": {"kimi-k2.5": {"name": "Kimi"}}});
+        ad.apply(&p, Some("k")).unwrap();
+
+        let doc = load_json_or_empty(&dir.path().join(".config/opencode/opencode.json")).unwrap();
+        assert_eq!(
+            doc["provider"]["kimi"]["models"]["kimi-k2.5"]["name"],
+            "Kimi"
+        );
+    }
+
+    #[test]
+    fn openclaw_registers_every_model_but_keeps_primary() {
+        let dir = tempfile::tempdir().unwrap();
+        let ad = adapter_for(ToolKind::OpenClaw, dir.path());
+        let mut p = Provider::new(
+            "kimi",
+            ToolKind::OpenClaw,
+            Some("http://127.0.0.1:24860".into()),
+        );
+        p.extra = json!({"model": "glm-5", "model_list": ["glm-5-air"]});
+        ad.apply(&p, Some("k")).unwrap();
+
+        let doc = load_json_or_empty(&dir.path().join(".openclaw/openclaw.json")).unwrap();
+        let ids: Vec<&str> = doc["models"]["providers"]["xfade"]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["glm-5", "glm-5-air"]);
+        assert_eq!(doc["agents"]["defaults"]["model"]["primary"], "xfade/glm-5");
+    }
+
+    #[test]
+    fn agy_registers_every_model_but_keeps_selected_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let ad = adapter_for(ToolKind::Agy, dir.path());
+        let mut p = Provider::new("relay", ToolKind::Agy, Some("https://gw.example/".into()));
+        p.extra = json!({"model": "gemini-4-hydrogen", "model_list": ["gemini-4-lite"]});
+        ad.apply(&p, Some("k")).unwrap();
+
+        let doc =
+            load_json_or_empty(&dir.path().join(".gemini/antigravity-cli/settings.json")).unwrap();
+        assert_eq!(doc["model"], "gemini-4-hydrogen");
+        let custom = &doc["customModelsConfig"]["customModels"];
+        assert_eq!(
+            custom["gemini-4-hydrogen"]["modelName"],
+            "gemini-4-hydrogen"
+        );
+        assert_eq!(custom["gemini-4-lite"]["modelName"], "gemini-4-lite");
+    }
+
+    #[test]
+    fn cline_registers_every_model_but_keeps_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let ad = adapter_for(ToolKind::Cline, dir.path());
+        let mut p = Provider::new(
+            "relay",
+            ToolKind::Cline,
+            Some("http://127.0.0.1:24860".into()),
+        );
+        p.extra = json!({"model": "glm-5", "model_list": ["glm-5-air"]});
+        ad.apply(&p, Some("k")).unwrap();
+
+        let doc = load_json_or_empty(&dir.path().join(".cline/data/settings/models.json")).unwrap();
+        let provider = &doc["providers"]["openai-compatible"];
+        assert_eq!(provider["provider"]["defaultModelId"], "glm-5");
+        assert_eq!(provider["models"]["glm-5"]["name"], "glm-5");
+        assert_eq!(provider["models"]["glm-5-air"]["name"], "glm-5-air");
     }
 }

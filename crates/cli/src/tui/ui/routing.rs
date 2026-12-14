@@ -686,7 +686,7 @@ pub(super) fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
                 if ed.available_models.is_empty() {
                     "Model ID sent upstream (press p in list view to probe models)."
                 } else {
-                    "←/→ pick from probed models, or type custom upstream model ID."
+                    "←/→ cycle probed models · [Ctrl+P] pick from list, or type custom upstream model ID."
                 },
             ),
         };
@@ -868,7 +868,7 @@ pub(super) fn draw_routes(f: &mut Frame, app: &App, area: Rect) {
             let hint = if entry.available_models.is_empty() {
                 "Fixed upstream model for this route (blank = use provider/mapping default)."
             } else {
-                "←/→ pick from probed models, or type custom. Blank = default."
+                "←/→ cycle probed models · [Ctrl+P] pick from list, or type custom. Blank = default."
             };
             lines.extend(hint_lines(hint));
             render_form(

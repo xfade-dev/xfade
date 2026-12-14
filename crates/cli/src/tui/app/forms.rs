@@ -498,6 +498,8 @@ impl App {
                 return;
             }
         }
+        self.model_picker = None;
+        self.model_list = None;
         self.edit = None;
         self.add = None;
         self.config_edit = None;
@@ -629,10 +631,17 @@ impl App {
             self.add = Some(add);
             return;
         }
-        let extra = if add.model.trim().is_empty() {
+        let mut extra_map = serde_json::Map::new();
+        if !add.model.trim().is_empty() {
+            extra_map.insert("model".into(), serde_json::json!(add.model.trim()));
+        }
+        if !add.model_list.is_empty() {
+            extra_map.insert("model_list".into(), serde_json::json!(add.model_list));
+        }
+        let extra = if extra_map.is_empty() {
             serde_json::Value::Null
         } else {
-            serde_json::json!({ "model": add.model.trim() })
+            serde_json::Value::Object(extra_map)
         };
         let input = AddProviderInput {
             id: add.id.trim().to_string(),

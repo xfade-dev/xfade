@@ -1,6 +1,6 @@
 use super::{
-    atomic_write, capture_default_provider, client_base_url, load_json_or_empty, save_json_pretty,
-    ToolAdapter,
+    atomic_write, capture_default_provider, client_base_url, load_json_or_empty, model_ids,
+    save_json_pretty, ToolAdapter,
 };
 use crate::error::{CoreError, Result};
 use crate::models::{Provider, ToolKind};
@@ -135,30 +135,37 @@ impl ToolAdapter for OmpAdapter {
                 .base_url
                 .as_deref()
                 .unwrap_or("http://127.0.0.1:24860");
-            let model_id = provider
-                .extra
-                .get("model")
-                .and_then(|v| v.as_str())
-                .unwrap_or("gpt-4o");
+            // Every configured model is registered so OMP's own picker can
+            // switch between them; `extra.model` leads as the default.
+            let ids = model_ids(&provider.extra);
+            let ids = if ids.is_empty() {
+                vec!["gpt-4o".to_string()]
+            } else {
+                ids
+            };
             let api_type = provider
                 .extra
                 .get("api")
                 .and_then(|v| v.as_str())
                 .unwrap_or("openai-completions");
             let base_url = client_base_url(base_url, api_type);
+            let models: Vec<serde_json::Value> = ids
+                .iter()
+                .map(|id| {
+                    json!({
+                        "id": id,
+                        "name": id,
+                        "contextWindow": 128000
+                    })
+                })
+                .collect();
             providers.insert(
                 "xfade".to_string(),
                 json!({
                     "baseUrl": base_url,
                     "api": api_type,
                     "apiKey": api_key.unwrap_or("placeholder"),
-                    "models": [
-                        {
-                            "id": model_id,
-                            "name": model_id,
-                            "contextWindow": 128000
-                        }
-                    ]
+                    "models": models
                 }),
             );
         }
