@@ -472,6 +472,18 @@ impl Core {
         Ok(cfg)
     }
 
+    /// Choose the default tool to focus on startup: the first tool in
+    /// `ToolKind::ALL` order that has at least one configured provider, or
+    /// `ToolKind::ClaudeCode` when no tool has any providers yet.
+    pub fn default_tool(&self) -> Result<ToolKind> {
+        let providers = self.db.list(None)?;
+        Ok(ToolKind::ALL
+            .iter()
+            .copied()
+            .find(|t| providers.iter().any(|p| p.tool == *t))
+            .unwrap_or(ToolKind::ClaudeCode))
+    }
+
     /// Resolve which agent tools are shown on the home screen.
     ///
     /// In automatic mode (`visible_tools` absent in `config.json`), returns

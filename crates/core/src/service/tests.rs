@@ -946,3 +946,23 @@ fn visible_tools_auto_mode_tracks_providers_and_other_config_saves_preserve_none
         vec![ToolKind::ClaudeCode, ToolKind::Codex, ToolKind::Agy]
     );
 }
+
+#[test]
+fn default_tool_picks_first_configured_in_canonical_order_or_claude() {
+    let (_dir, core) = setup();
+    assert_eq!(core.default_tool().unwrap(), ToolKind::ClaudeCode);
+
+    let mut cline_p = input("c1");
+    cline_p.tool = ToolKind::Cline;
+    cline_p.base_url = Some("https://cline.example/v1".into());
+    cline_p.api_key = Some("sk-cline".into());
+    core.add_provider_from_input(cline_p).unwrap();
+    assert_eq!(core.default_tool().unwrap(), ToolKind::Cline);
+
+    let mut codex_p = input("cx1");
+    codex_p.tool = ToolKind::Codex;
+    codex_p.base_url = Some("https://codex.example/v1".into());
+    codex_p.api_key = Some("sk-codex".into());
+    core.add_provider_from_input(codex_p).unwrap();
+    assert_eq!(core.default_tool().unwrap(), ToolKind::Codex);
+}
