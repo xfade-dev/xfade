@@ -61,6 +61,20 @@ struct SseEvent {
     data: String,
 }
 
+/// Resolve the logical SSE event name for a parsed event frame.
+///
+/// Prefers an explicit, non-generic SSE `event:` header (ignoring empty values
+/// and the default `"message"` event name) and falls back to the JSON payload's
+/// `"type"` field when `event:` is absent or generic.
+fn resolve_sse_event_name<'a>(ev: &'a SseEvent, data: &'a Value) -> &'a str {
+    ev.event
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "message")
+        .or_else(|| data.get("type").and_then(|v| v.as_str()))
+        .unwrap_or("")
+}
+
 fn parse_sse_events(text: &str) -> Vec<SseEvent> {
     let mut events = Vec::new();
     let mut current_event: Option<String> = None;
@@ -91,8 +105,14 @@ fn parse_sse_events(text: &str) -> Vec<SseEvent> {
     events
 }
 
-fn sse_chat_delta(id: &str, model: &str, delta: Value, finish_reason: Option<&str>) -> Bytes {
-    let payload = json!({
+fn sse_chat_chunk(
+    id: &str,
+    model: &str,
+    delta: Value,
+    finish_reason: Option<&str>,
+    usage: Option<Value>,
+) -> Bytes {
+    let mut payload = json!({
         "id": id,
         "object": "chat.completion.chunk",
         "created": 1700000000,
@@ -103,10 +123,57 @@ fn sse_chat_delta(id: &str, model: &str, delta: Value, finish_reason: Option<&st
             "finish_reason": finish_reason
         }]
     });
+    if let Some(u) = usage {
+        payload["usage"] = u;
+    }
     Bytes::from(format!(
         "data: {}\n\n",
         serde_json::to_string(&payload).unwrap()
     ))
+}
+
+fn sse_chat_delta(id: &str, model: &str, delta: Value, finish_reason: Option<&str>) -> Bytes {
+    sse_chat_chunk(id, model, delta, finish_reason, None)
+}
+
+pub(super) fn extract_sse_error_fields<'a>(
+    data: &'a Value,
+    default_msg: &'a str,
+) -> (&'a str, &'a str, Value) {
+    let err_obj = data
+        .pointer("/response/error")
+        .or_else(|| data.get("error"))
+        .unwrap_or(data);
+    let message = err_obj
+        .get("message")
+        .and_then(|v| v.as_str())
+        .or_else(|| data.get("message").and_then(|v| v.as_str()))
+        .unwrap_or(default_msg);
+    let err_type = err_obj
+        .get("type")
+        .or_else(|| err_obj.get("status"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("upstream_error");
+    let code = err_obj.get("code").cloned().unwrap_or(Value::Null);
+    (message, err_type, code)
+}
+
+pub(super) fn sse_chat_error_frames(data: &Value, default_msg: &str) -> [Bytes; 2] {
+    let (message, err_type, code) = extract_sse_error_fields(data, default_msg);
+    let payload = json!({
+        "error": {
+            "message": message,
+            "type": err_type,
+            "code": code,
+        }
+    });
+    [
+        Bytes::from(format!(
+            "data: {}\n\n",
+            serde_json::to_string(&payload).unwrap()
+        )),
+        Bytes::from_static(b"data: [DONE]\n\n"),
+    ]
 }
 
 /// Transcode raw upstream error JSON bytes into the client's expected protocol error format.

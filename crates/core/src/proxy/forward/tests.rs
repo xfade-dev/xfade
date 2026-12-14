@@ -484,6 +484,7 @@ async fn test_make_robust_stream_idle_timeout_and_read_error() {
         cb.clone(),
         db.clone(),
         flag.clone(),
+        None,
     );
     let chunks: Vec<Bytes> = robust.map(|r| r.unwrap()).collect().await;
     assert_eq!(chunks.len(), 2);
@@ -512,6 +513,7 @@ async fn test_make_robust_stream_idle_timeout_and_read_error() {
         cb.clone(),
         db,
         flag2.clone(),
+        None,
     );
     let chunks2: Vec<Bytes> = robust2.map(|r| r.unwrap()).collect().await;
     assert_eq!(chunks2.len(), 2);
@@ -559,6 +561,7 @@ async fn test_make_keepalive_stream_emits_ping_without_resetting_idle_timeout() 
         cb,
         db,
         flag.clone(),
+        None,
     );
     let keepalive = make_keepalive_stream(
         robust,
@@ -582,5 +585,158 @@ async fn test_make_keepalive_stream_emits_ping_without_resetting_idle_timeout() 
             .map(|c| c.contains("xfade_stream_interrupted"))
             .unwrap_or(false),
         "expected stream to still terminate with xfade_stream_interrupted, got: {chunks:?}"
+    );
+}
+
+async fn write_http_chunk(socket: &mut tokio::net::TcpStream, data: &[u8]) {
+    use tokio::io::AsyncWriteExt;
+    let header = format!("{:x}\r\n", data.len());
+    socket.write_all(header.as_bytes()).await.unwrap();
+    socket.write_all(data).await.unwrap();
+    socket.write_all(b"\r\n").await.unwrap();
+    socket.flush().await.unwrap();
+}
+
+async fn spawn_responses_chat_proxy(
+    dir: &tempfile::TempDir,
+    upstream_addr: std::net::SocketAddr,
+    idle_timeout: Duration,
+) -> (crate::Core, std::net::SocketAddr, String) {
+    let home = dir.path().join("home");
+    let data = dir.path().join("data");
+    let core = crate::Core::with_paths(
+        &home,
+        &data,
+        Arc::new(crate::store::secrets::MockStore::default()),
+    )
+    .unwrap();
+    let mut p = crate::models::Provider::new(
+        "devops",
+        ToolKind::Pi,
+        Some(format!("http://{upstream_addr}/v1")),
+    );
+    p.protocol = ProviderProtocol::Responses;
+    core.add_provider(p, Some("k1")).unwrap();
+    core.db()
+        .set_tool_routes("pi", &["devops".into()], None, "chat")
+        .unwrap();
+
+    let mut svc = ProxyService::new(core.clone());
+    svc.timeouts.idle_timeout = idle_timeout;
+    let pi_token = svc.token_manager.get_or_create(ToolKind::Pi).unwrap();
+
+    let app = svc.build_router();
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(proxy_listener, app).await.unwrap();
+    });
+    (core, proxy_addr, pi_token)
+}
+
+#[tokio::test]
+async fn test_converted_stream_stays_alive_while_raw_upstream_sends_keepalives() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Upstream responds with Responses SSE:
+    // - first text delta arrives immediately (commits stream)
+    // - then 5 raw `: keepalive\n\n` comments spaced 35ms apart (total 175ms > 80ms idle_timeout),
+    //   which `stream_responses_to_chat` drops without yielding converted chunks
+    // - then final text delta + response.completed
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = socket.read(&mut buf).await;
+        let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+        socket.write_all(headers.as_bytes()).await.unwrap();
+        write_http_chunk(
+            &mut socket,
+            b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"A\"}\n\n",
+        )
+        .await;
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            write_http_chunk(&mut socket, b": keepalive\n\n").await;
+        }
+        write_http_chunk(
+            &mut socket,
+            b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"B\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+        )
+        .await;
+        socket.write_all(b"0\r\n\r\n").await.unwrap();
+        socket.flush().await.unwrap();
+    });
+
+    let (_core, proxy_addr, pi_token) =
+        spawn_responses_chat_proxy(&dir, addr, Duration::from_millis(80)).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{proxy_addr}/v1/chat/completions"))
+        .header("Authorization", format!("Bearer {pi_token}"))
+        .header("Content-Type", "application/json")
+        .body(r#"{"model":"deepseek-v4-pro","stream":true,"messages":[{"role":"user","content":"hi"}]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains(r#""content":"A""#), "body: {body}");
+    assert!(body.contains(r#""content":"B""#), "body: {body}");
+    assert!(
+        !body.contains("xfade_stream_interrupted"),
+        "raw upstream was active; should not time out: {body}"
+    );
+}
+
+#[tokio::test]
+async fn test_converted_stream_silent_upstream_still_times_out_and_logs_idle_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = socket.read(&mut buf).await;
+        let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+        socket.write_all(headers.as_bytes()).await.unwrap();
+        write_http_chunk(
+            &mut socket,
+            b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"A\"}\n\n",
+        )
+        .await;
+        // Genuine silence longer than 80ms idle_timeout.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    });
+
+    let (core, proxy_addr, pi_token) =
+        spawn_responses_chat_proxy(&dir, addr, Duration::from_millis(80)).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{proxy_addr}/v1/chat/completions"))
+        .header("Authorization", format!("Bearer {pi_token}"))
+        .header("Content-Type", "application/json")
+        .body(r#"{"model":"deepseek-v4-pro","stream":true,"messages":[{"role":"user","content":"hi"}]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("xfade_stream_interrupted"), "body: {body}");
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let logs = core.db().recent_request_logs(1).unwrap();
+    assert_eq!(logs.len(), 1);
+    assert!(
+        logs[0]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("idle_timeout"),
+        "expected idle_timeout category in log error, got {:?}",
+        logs[0].error
     );
 }

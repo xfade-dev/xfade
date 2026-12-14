@@ -552,6 +552,9 @@ where
             if let Some(item) = st.pending.pop_front() {
                 return Some((item, st));
             }
+            if st.done_sent {
+                return None;
+            }
             match st.upstream.next().await {
                 Some(Ok(chunk)) => {
                     st.buf.push_str(&String::from_utf8_lossy(&chunk));
@@ -568,6 +571,16 @@ where
                         let Ok(val) = serde_json::from_str::<Value>(data) else {
                             continue;
                         };
+                        if val.get("error").is_some() {
+                            for frame in super::convert::sse_chat_error_frames(
+                                &val,
+                                "upstream gemini stream failed",
+                            ) {
+                                st.pending.push_back(Ok(frame));
+                            }
+                            st.done_sent = true;
+                            break;
+                        }
                         let cand = val
                             .get("candidates")
                             .and_then(|c| c.as_array())
@@ -681,6 +694,7 @@ where
         buf: String,
         tool_bufs: std::collections::BTreeMap<usize, ToolBuf>,
         pending: VecDeque<std::io::Result<Bytes>>,
+        finished: bool,
     }
 
     let init = State {
@@ -691,6 +705,7 @@ where
         buf: String::new(),
         tool_bufs: std::collections::BTreeMap::new(),
         pending: VecDeque::new(),
+        finished: false,
     };
 
     use futures::StreamExt;
@@ -698,6 +713,9 @@ where
         loop {
             if let Some(item) = st.pending.pop_front() {
                 return Some((item, st));
+            }
+            if st.finished {
+                return None;
             }
             match st.upstream.next().await {
                 Some(Ok(chunk)) => {
@@ -718,6 +736,24 @@ where
                         let Ok(val) = serde_json::from_str::<Value>(data) else {
                             continue;
                         };
+                        if val.get("error").is_some() {
+                            let (message, err_type, _code) =
+                                super::convert::extract_sse_error_fields(
+                                    &val,
+                                    "upstream stream failed",
+                                );
+                            let frame = json!({
+                                "error": {
+                                    "code": 500,
+                                    "message": message,
+                                    "status": err_type,
+                                }
+                            });
+                            st.pending
+                                .push_back(Ok(Bytes::from(format!("data: {frame}\n\n"))));
+                            st.finished = true;
+                            break;
+                        }
                         let choice = val
                             .get("choices")
                             .and_then(|c| c.as_array())
@@ -913,5 +949,41 @@ mod tests {
         assert!(joined.contains("\"text\":\"Hi\""), "{joined}");
         assert!(joined.contains("\"finishReason\":\"STOP\""), "{joined}");
         assert!(joined.contains("\"promptTokenCount\":3"), "{joined}");
+    }
+
+    #[tokio::test]
+    async fn stream_gemini_error_conversions_preserve_error_frame() {
+        let chat_err_chunks = vec![
+            Ok(Bytes::from_static(
+                b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n",
+            )),
+            Ok(Bytes::from_static(
+                b"data: {\"error\":{\"message\":\"upstream boom\",\"code\":500}}\n\n",
+            )),
+        ];
+        let gem_out: Vec<String> =
+            stream_chat_to_gemini(futures::stream::iter(chat_err_chunks), "m".into())
+                .map(|r| String::from_utf8_lossy(&r.unwrap()).into_owned())
+                .collect()
+                .await;
+        let gem_joined = gem_out.join("");
+        assert!(gem_joined.contains("upstream boom"), "{gem_joined}");
+        assert!(gem_joined.contains("\"error\""), "{gem_joined}");
+
+        let gem_err_chunks = vec![Ok(Bytes::from_static(
+            b"data: {\"error\":{\"code\":503,\"message\":\"gemini down\",\"status\":\"UNAVAILABLE\"}}\n\n",
+        ))];
+        let chat_out: Vec<String> =
+            stream_gemini_to_chat(futures::stream::iter(gem_err_chunks), "m".into())
+                .map(|r| String::from_utf8_lossy(&r.unwrap()).into_owned())
+                .collect()
+                .await;
+        let chat_joined = chat_out.join("");
+        assert!(chat_joined.contains("gemini down"), "{chat_joined}");
+        assert!(chat_joined.contains("\"error\""), "{chat_joined}");
+        assert!(
+            !chat_joined.contains("\"finish_reason\":\"stop\""),
+            "{chat_joined}"
+        );
     }
 }
