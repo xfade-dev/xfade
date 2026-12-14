@@ -48,15 +48,16 @@ xfade/
 │   │       ├── main.rs & args.rs   # Thin entrypoint + Clap CLI definitions
 │   │       ├── commands/           # dispatch, provider, route, model_map, pricing, security, system
 │   │       ├── daemon.rs           # CLI daemon install/uninstall/status/restart wrappers
-│   │       └── tui/                # Ratatui interactive TUI (app/ + ui/)
-│   └── gui/                        # Tauri v2 desktop app
+│   │       └── tui/                # Ratatui interactive TUI (app/ + ui/ + ui/theme.rs)
+│   └── gui/                        # Tauri v2 desktop app (xfade-desktop / "Xfade")
 │       ├── src/                    # React + TS frontend (Vite + Tailwind)
 │       │   ├── pages/              # ProvidersPage / ProxyPage / StatsPage / LogsPage / SettingsPage
-│       │   ├── components/         # Layout / Toast / ProviderForm / RoutesEditor / BackupsPanel / ModelMapEditor / SecurityDoctorPanel
-│       │   └── api.ts & types.ts   # Tauri invoke() wrappers & DTO interfaces
+│       │   ├── components/         # Layout / Toast / ConfirmDialog / Icons / ui / ProviderForm / RoutesEditor / BackupsPanel / ModelMapEditor / SecurityDoctorPanel
+│       │   └── api.ts, types.ts, theme.ts, observability.ts, requestGuard.ts # Tauri invoke() wrappers, DTOs, theme & guards
 │       └── src-tauri/              # Rust backend
 │           ├── src/{lib,commands,daemon_ctl,dto,state,tray}.rs
 │           ├── tauri.conf.json     # bundle + externalBin (xfade sidecar)
+│           ├── tauri.windows.conf.json # Windows-specific NSIS bundle config
 │           └── binaries/xfade-<triple> # build artifact (gitignored)
 └── docs/
 ```
@@ -118,7 +119,8 @@ xfade serve install
 GUI Proxy page "Start" / Tray "Start proxy"
   → proxy_start(app, host, port, token)
     → daemon_ctl::start(app, …)
-      → app.shell().sidecar("xfade").args(["serve","install",…]).status()
+      → macOS/Linux: sidecar `xfade serve install` (launchd / systemd)
+      → Windows: direct detached sidecar `xfade serve` with PID tracking & port-release probe
     → daemon_ctl::status_from_config()  # HTTP GET /__xfade/status (reused reqwest::Client)
 ```
 

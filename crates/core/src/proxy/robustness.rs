@@ -128,6 +128,19 @@ impl SemanticDetector {
             }
             return Some(val.to_string());
         }
+        // Check for Responses API failed event payload
+        if val.get("type").and_then(|t| t.as_str()) == Some("response.failed") {
+            if let Some(msg) = val
+                .pointer("/response/error/message")
+                .and_then(|m| m.as_str())
+            {
+                return Some(msg.to_string());
+            }
+            if let Some(err) = val.pointer("/response/error") {
+                return Some(err.to_string());
+            }
+            return Some(val.to_string());
+        }
         None
     }
 
@@ -234,9 +247,12 @@ impl SemanticDetector {
                             }
                         }
                         ProviderProtocol::Responses => {
-                            let ev_type = current_event.as_deref().unwrap_or_else(|| {
-                                val.get("type").and_then(|t| t.as_str()).unwrap_or("")
-                            });
+                            let ev_type = current_event
+                                .as_deref()
+                                .filter(|s| !s.is_empty() && *s != "message")
+                                .unwrap_or_else(|| {
+                                    val.get("type").and_then(|t| t.as_str()).unwrap_or("")
+                                });
                             if ev_type == "response.output_item.added" {
                                 if let Some(item) =
                                     val.get("item").or_else(|| val.get("output_item"))
@@ -502,6 +518,24 @@ mod tests {
             CommitDecision::Error(msg) => assert_eq!(msg, "rate limited by provider"),
             _ => panic!("expected CommitDecision::Error with inner message"),
         }
+
+        // Upstream Responses failed event without SSE `event:` line -> Error
+        let resp_failed_no_event =
+            b"data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"model overloaded\"}}}\n\n";
+        match SemanticDetector::inspect_chunk(resp_failed_no_event, ProviderProtocol::Responses) {
+            CommitDecision::Error(msg) => assert_eq!(msg, "model overloaded"),
+            _ => panic!("expected CommitDecision::Error for response.failed without event line"),
+        }
+
+        // Upstream Responses delta with generic `event: message` -> Commit
+        let resp_generic_event =
+            b"event: message\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n";
+        assert!(matches!(
+            SemanticDetector::inspect_chunk(resp_generic_event, ProviderProtocol::Responses),
+            CommitDecision::Commit {
+                has_tool_call: false
+            }
+        ));
     }
 
     #[test]

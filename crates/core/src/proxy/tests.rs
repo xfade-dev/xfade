@@ -1036,6 +1036,67 @@ async fn e2e_responses_to_chat_streaming() {
 }
 
 #[tokio::test]
+async fn e2e_chat_to_responses_streaming_without_sse_event_lines() {
+    // Pi Chat SDK (/v1/chat/completions) talking to a Responses upstream that
+    // identifies events solely via JSON `type` (no SSE `event:` lines).
+    let dir = tempfile::tempdir().unwrap();
+    let up = MockUpstream::spawn().await;
+    let home = dir.path().join("home");
+    let data = dir.path().join("data");
+    let core = Core::with_paths(
+        &home,
+        &data,
+        Arc::new(crate::store::secrets::MockStore::default()),
+    )
+    .unwrap();
+    let mut p = crate::models::Provider::new("devops", crate::models::ToolKind::Pi, Some(up.url()));
+    p.protocol = crate::models::ProviderProtocol::Responses;
+    core.add_provider(p, Some("k1")).unwrap();
+    core.db()
+        .set_tool_routes("pi", &["devops".into()], None, "chat")
+        .unwrap();
+
+    let svc = ProxyService::new(core);
+    let pi_token = svc
+        .token_manager
+        .get_or_create(crate::models::ToolKind::Pi)
+        .unwrap();
+    let url = spawn_service(svc).await;
+    up.respond_sse(vec![
+        r#"data: {"type":"response.created","response":{"id":"resp_e2e","model":"deepseek-v4-pro"}}"#,
+        r#"data: {"type":"response.reasoning_summary_text.delta","delta":"thinking"}"#,
+        r#"data: {"type":"response.output_text.delta","delta":"OK"}"#,
+        r#"data: {"type":"response.completed","response":{"id":"resp_e2e","status":"completed","usage":{"input_tokens":87,"output_tokens":21,"total_tokens":108}}}"#,
+        "data: [DONE]",
+    ]);
+
+    let (status, body) = http_post_json(
+        &url,
+        "/v1/chat/completions",
+        r#"{"model":"deepseek-v4-pro","stream":true,"max_tokens":128,"messages":[{"role":"user","content":"hi"}]}"#,
+        &format!("Bearer {pi_token}"),
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    assert!(body.contains(r#""content":"OK""#), "body: {body}");
+    assert!(
+        body.contains(r#""reasoning_content":"thinking""#),
+        "body: {body}"
+    );
+    assert!(body.contains(r#""finish_reason":"stop""#), "body: {body}");
+    assert!(body.contains(r#""prompt_tokens":87"#), "body: {body}");
+    assert!(body.contains(r#""completion_tokens":21"#), "body: {body}");
+
+    let seen = up.last_request().await;
+    assert_eq!(seen.path, "/v1/responses");
+    let seen_v: serde_json::Value = serde_json::from_str(&seen.body).unwrap();
+    assert_eq!(seen_v["max_output_tokens"], 128);
+    assert_eq!(seen_v["input"][0]["role"], "user");
+    assert_eq!(seen_v["input"][0]["content"], "hi");
+}
+
+#[tokio::test]
 async fn e2e_anthropic_to_openai_text() {
     let dir = tempfile::tempdir().unwrap();
     let up = MockUpstream::spawn().await;

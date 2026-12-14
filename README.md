@@ -60,14 +60,14 @@ xfade self-update
 cargo build --release -p xfade   # output in target/release/xfade
 ```
 
-**Xfade Desktop** is the desktop app, displayed as **Xfade** and built from the `xfade-desktop` package. **Xfade CLI** uses the `xfade` command; **Xfade TUI** runs with `xfade tui`. The desktop app bundles `xfade` as its proxy sidecar.
+**Xfade Desktop** is the desktop app, displayed as **Xfade** and built from the `xfade-desktop` package (macOS `.dmg` and Windows installer). **Xfade CLI** uses the `xfade` command; **Xfade TUI** runs with `xfade tui`. The desktop app bundles `xfade` as its proxy sidecar.
 
 ### Cryptographic Verification
 
 Every release includes a keyless Sigstore signature and GitHub build provenance. Verify before running:
 
 ```bash
-scripts/verify-release.sh v0.18.3
+scripts/verify-release.sh v0.19.0
 ```
 
 > [!TIP]
@@ -199,7 +199,7 @@ xfade proxy use <p1> <p2> [--model M]     # setup failover cascade
 xfade proxy smart on|off                  # Smart Fader intent routing
 xfade proxy routing-v2 on|off|status      # toggle unified ExecutionPlan hot path
 xfade stats [--by provider|model|session] # token and USD cost statistics
-xfade serve install|uninstall             # launchd / systemd background service
+xfade serve install|uninstall             # launchd (macOS) / systemd (Linux) background service
 xfade serve restart                        # restart the daemon (pick up a new build)
 ```
 

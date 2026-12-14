@@ -683,6 +683,23 @@ fn process_frames(
             }
         }
 
+        if frame.get("error").is_some() {
+            let (message, err_type, _code) =
+                extract_sse_error_fields(frame, "upstream stream failed");
+            out.push(sse_event(
+                "error",
+                &json!({
+                    "type": "error",
+                    "error": {
+                        "type": err_type,
+                        "message": message,
+                    }
+                }),
+            ));
+            state.phase = Phase::Done;
+            break;
+        }
+
         let choice = match frame
             .get("choices")
             .and_then(|v| v.as_array())
@@ -1222,7 +1239,30 @@ struct AnthropicToChatStreamState {
     /// Anthropic content-block index → Chat tool-call index.
     block_tool_indices: std::collections::HashMap<u64, usize>,
     next_tool_index: usize,
+    input_tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64,
+    output_tokens: i64,
+    has_usage: bool,
+    sent_finish: bool,
     finished: bool,
+}
+
+fn anthropic_chat_usage(st: &AnthropicToChatStreamState) -> Option<Value> {
+    if !st.has_usage {
+        return None;
+    }
+    let prompt = st.input_tokens + st.cache_read_tokens + st.cache_write_tokens;
+    let completion = st.output_tokens;
+    let mut u = json!({
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": prompt + completion,
+    });
+    if st.cache_read_tokens > 0 {
+        u["prompt_tokens_details"] = json!({ "cached_tokens": st.cache_read_tokens });
+    }
+    Some(u)
 }
 
 pub fn stream_anthropic_to_chat<S>(
@@ -1308,12 +1348,33 @@ fn process_anthropic_sse_event(
         return;
     };
 
-    let event_name = ev.event.as_deref().unwrap_or("");
+    let event_name = resolve_sse_event_name(ev, &data);
     match event_name {
         "message_start" => {
             if let Some(msg) = data.get("message") {
                 if let Some(id) = msg.get("id").and_then(|v| v.as_str()) {
                     st.resp_id = id.to_string();
+                }
+                if let Some(usage) = msg.get("usage") {
+                    st.has_usage = true;
+                    if let Some(v) = usage.get("input_tokens").and_then(|v| v.as_i64()) {
+                        st.input_tokens = v;
+                    }
+                    if let Some(v) = usage
+                        .get("cache_read_input_tokens")
+                        .and_then(|v| v.as_i64())
+                    {
+                        st.cache_read_tokens = v;
+                    }
+                    if let Some(v) = usage
+                        .get("cache_creation_input_tokens")
+                        .and_then(|v| v.as_i64())
+                    {
+                        st.cache_write_tokens = v;
+                    }
+                    if let Some(v) = usage.get("output_tokens").and_then(|v| v.as_i64()) {
+                        st.output_tokens = v;
+                    }
                 }
             }
         }
@@ -1360,6 +1421,17 @@ fn process_anthropic_sse_event(
                             None,
                         )));
                     }
+                } else if d_type == "thinking_delta" {
+                    if let Some(t) = delta.get("thinking").and_then(|s| s.as_str()) {
+                        if !t.is_empty() {
+                            pending.push_back(Ok(sse_chat_delta(
+                                &st.resp_id,
+                                &st.model,
+                                json!({ "reasoning_content": t }),
+                                None,
+                            )));
+                        }
+                    }
                 } else if d_type == "input_json_delta" {
                     if let Some(p) = delta.get("partial_json").and_then(|s| s.as_str()) {
                         let idx = data
@@ -1383,6 +1455,12 @@ fn process_anthropic_sse_event(
             }
         }
         "message_delta" => {
+            if let Some(usage) = data.get("usage") {
+                st.has_usage = true;
+                if let Some(v) = usage.get("output_tokens").and_then(|v| v.as_i64()) {
+                    st.output_tokens = v;
+                }
+            }
             if let Some(delta) = data.get("delta") {
                 if let Some(reason) = delta.get("stop_reason").and_then(|s| s.as_str()) {
                     let finish = match reason {
@@ -1390,17 +1468,40 @@ fn process_anthropic_sse_event(
                         "max_tokens" => "length",
                         _ => "stop",
                     };
-                    pending.push_back(Ok(sse_chat_delta(
+                    st.sent_finish = true;
+                    pending.push_back(Ok(sse_chat_chunk(
                         &st.resp_id,
                         &st.model,
                         json!({}),
                         Some(finish),
+                        anthropic_chat_usage(st),
                     )));
                 }
             }
         }
         "message_stop" => {
+            if !st.sent_finish {
+                let finish = if st.next_tool_index > 0 {
+                    "tool_calls"
+                } else {
+                    "stop"
+                };
+                st.sent_finish = true;
+                pending.push_back(Ok(sse_chat_chunk(
+                    &st.resp_id,
+                    &st.model,
+                    json!({}),
+                    Some(finish),
+                    anthropic_chat_usage(st),
+                )));
+            }
             pending.push_back(Ok(Bytes::from("data: [DONE]\n\n")));
+            st.finished = true;
+        }
+        "error" => {
+            for frame in sse_chat_error_frames(&data, "upstream anthropic stream failed") {
+                pending.push_back(Ok(frame));
+            }
             st.finished = true;
         }
         _ => {}
