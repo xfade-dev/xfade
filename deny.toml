@@ -25,6 +25,10 @@ ignore = [
     # GUI only (tauri / gtk3 bindings). Not part of the signed CLI release.
     { id = "RUSTSEC-2024-0370", reason = "proc-macro-error: build-time macro via gtk-rs 0.18 (GUI only)" },
     { id = "RUSTSEC-2024-0429", reason = "glib 0.18 VariantStrIter unsoundness: GUI only (tauri/gtk3); fixed only in glib >=0.20, blocked on tauri" },
+    # GUI only (tauri-plugin-single-instance -> zbus v5). Merged into zbus 6.0.0; blocked on upstream plugin upgrade.
+    { id = "RUSTSEC-2026-0370", reason = "zvariant unmaintained: merged into zbus 6.0.0, blocked on tauri-plugin-single-instance (GUI only)" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names unmaintained: merged into zbus 6.0.0, blocked on tauri-plugin-single-instance (GUI only)" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive unmaintained: merged into zbus 6.0.0, blocked on tauri-plugin-single-instance (GUI only)" },
 ]
 
 [licenses]

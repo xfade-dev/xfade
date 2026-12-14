@@ -1,4 +1,4 @@
-use super::{client_base_url, load_json_or_empty, save_json_pretty, ToolAdapter};
+use super::{client_base_url, load_json_or_empty, model_ids, save_json_pretty, ToolAdapter};
 use crate::error::Result;
 use crate::models::{Provider, ToolKind};
 use serde_json::{json, Value};
@@ -170,22 +170,23 @@ impl ToolAdapter for ClineAdapter {
                 "baseUrl": base_url,
             });
             let mut models_map = json!({});
-            if let Some(model) = model {
-                let mut entry = json!({ "name": model });
+            // Every configured model is registered so Cline's own picker can
+            // switch between them; `extra.model` stays `defaultModelId`.
+            for id in model_ids(&provider.extra) {
+                let mut entry = json!({ "name": id });
                 if let Some(cw) = context_window {
                     entry
                         .as_object_mut()
                         .unwrap()
                         .insert("contextWindow".to_string(), json!(cw));
                 }
+                models_map.as_object_mut().unwrap().insert(id, entry);
+            }
+            if let Some(model) = model {
                 provider_meta
                     .as_object_mut()
                     .unwrap()
                     .insert("defaultModelId".to_string(), json!(model));
-                models_map
-                    .as_object_mut()
-                    .unwrap()
-                    .insert(model.to_string(), entry);
             }
             let mproviders_obj = mproviders.as_object_mut().unwrap();
             mproviders_obj.remove("xfade");

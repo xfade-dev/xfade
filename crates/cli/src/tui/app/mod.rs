@@ -57,6 +57,19 @@ pub enum ProbeResult {
     Failed,
 }
 
+/// Every model a provider registers with its tool, minus the default
+/// (`extra.model`). Mirrors `xfade_core::adapters::model_ids`, so the edit
+/// form's Models row and the multi-select overlay show the same set the
+/// adapters write — including ids that only exist in a tool-native
+/// `extra.models` shape (Pi/OMP/OpenCode imports).
+pub fn extra_model_list(extra: &serde_json::Value) -> Vec<String> {
+    let default = extra.get("model").and_then(|v| v.as_str()).map(str::trim);
+    xfade_core::adapters::model_ids(extra)
+        .into_iter()
+        .filter(|id| default != Some(id.as_str()))
+        .collect()
+}
+
 /// Outcome of a `/v1/models` catalog probe against one provider.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelProbeResult {
@@ -98,6 +111,9 @@ pub struct EditState {
     pub field: EditField,
     pub base_url: String,
     pub model: String,
+    /// Extra models registered with the tool (`extra.model_list`); `model`
+    /// stays the default.
+    pub model_list: Vec<String>,
     pub protocol: String,
     pub api_key: String,
     pub available_models: Vec<String>,
@@ -127,6 +143,9 @@ pub struct AddState {
     /// an editable value that silently comes back.
     pub global_base_url: Option<String>,
     pub global_model: Option<String>,
+    /// Extra models registered with the tool (`extra.model_list`); `model`
+    /// stays the default.
+    pub model_list: Vec<String>,
     pub available_models: Vec<String>,
 }
 
@@ -313,6 +332,15 @@ pub struct App {
     pub config_edit: Option<ConfigState>,
     pub model_map: Option<ModelMapState>,
     pub routes_edit: Option<RoutesState>,
+    /// Model picker overlay opened from a model field (Ctrl+P).
+    pub model_picker: Option<ModelPickerState>,
+    /// Multi-select model list overlay opened from the add/edit form (Ctrl+L).
+    pub model_list: Option<ModelListState>,
+    /// Overlay behind the `+` tab: tick which agent tools appear as tabs.
+    pub tool_picker: Option<ToolPickerState>,
+    /// Tabs shown in the tab bar: the configured visible tools plus the
+    /// current one, in `ToolKind::ALL` order. Refreshed by `reload`.
+    pub visible_tools: Vec<ToolKind>,
     pub delete_confirm: Option<String>,
     pub direct_confirm: Option<String>,
     pub backups_picker: Option<BackupPickerState>,
@@ -374,6 +402,10 @@ impl App {
             config_edit: None,
             model_map: None,
             routes_edit: None,
+            model_picker: None,
+            model_list: None,
+            tool_picker: None,
+            visible_tools: Vec::new(),
             delete_confirm: None,
             direct_confirm: None,
             backups_picker: None,
@@ -433,6 +465,20 @@ impl App {
         if self.selected >= self.providers.len() {
             self.selected = self.providers.len().saturating_sub(1);
         }
+        self.refresh_visible_tools(core);
+    }
+
+    /// Tabs = the tools resolved by core (auto or explicit `visible_tools`),
+    /// plus the current tool so it can never be switched away from by accident.
+    fn refresh_visible_tools(&mut self, core: &Core) {
+        let mut tools = core
+            .visible_tools()
+            .unwrap_or_else(|_| vec![ToolKind::ClaudeCode, ToolKind::Codex]);
+        if !tools.contains(&self.tool) {
+            tools.push(self.tool);
+            tools.sort_by_key(|t| ToolKind::ALL.iter().position(|a| a == t));
+        }
+        self.visible_tools = tools;
     }
 
     pub fn next(&mut self) {
@@ -475,32 +521,37 @@ impl App {
         self.delete_confirm = None;
         self.direct_confirm = None;
         self.backups_picker = None;
+        self.model_picker = None;
+        self.model_list = None;
+        self.tool_picker = None;
         self.message = None;
         self.selected = 0;
         self.reload(core);
     }
 
     pub fn select_tool(&mut self, core: &Core, idx: usize) {
-        if let Some(&target) = ToolKind::ALL.get(idx) {
+        if let Some(&target) = self.visible_tools.get(idx) {
             self.switch_tool_to(core, target);
         }
     }
 
-    pub fn next_tool(&mut self, core: &Core) {
-        let idx = ToolKind::ALL
+    fn tool_index(&self) -> usize {
+        self.visible_tools
             .iter()
             .position(|t| *t == self.tool)
-            .unwrap_or(0);
-        self.switch_tool_to(core, ToolKind::ALL[(idx + 1) % ToolKind::ALL.len()]);
+            .unwrap_or(0)
+    }
+
+    pub fn next_tool(&mut self, core: &Core) {
+        let idx = self.tool_index();
+        let n = self.visible_tools.len();
+        self.switch_tool_to(core, self.visible_tools[(idx + 1) % n]);
     }
 
     pub fn prev_tool(&mut self, core: &Core) {
-        let idx = ToolKind::ALL
-            .iter()
-            .position(|t| *t == self.tool)
-            .unwrap_or(0);
-        let n = ToolKind::ALL.len();
-        self.switch_tool_to(core, ToolKind::ALL[(idx + n - 1) % n]);
+        let idx = self.tool_index();
+        let n = self.visible_tools.len();
+        self.switch_tool_to(core, self.visible_tools[(idx + n - 1) % n]);
     }
 
     pub fn selected_provider(&self) -> Option<&Provider> {
@@ -714,8 +765,15 @@ fn is_loopback_or_private(host: &str) -> bool {
 pub use xfade_core::service::{probe_latency, probe_target};
 
 mod forms;
+mod model_list;
+mod picker;
 mod providers;
 mod routing;
+mod tool_picker;
+
+pub use model_list::ModelListState;
+pub use picker::{ModelPickerState, PickerRow};
+pub use tool_picker::ToolPickerState;
 
 #[cfg(test)]
 mod tests;

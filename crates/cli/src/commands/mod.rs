@@ -26,12 +26,7 @@ pub(crate) fn data_dir() -> Result<PathBuf, CoreError> {
 
 /// Choose a default tool for the TUI: the first tool that has providers, else claude.
 pub(crate) fn resolve_tui_tool(core: &Core) -> Result<ToolKind, CoreError> {
-    for t in ToolKind::ALL {
-        if !core.list(Some(t))?.is_empty() {
-            return Ok(t);
-        }
-    }
-    Ok(ToolKind::ClaudeCode)
+    core.default_tool()
 }
 
 /// Parse `<N>d` into an RFC3339 timestamp prefix (now - N days).

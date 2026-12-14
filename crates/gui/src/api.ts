@@ -30,6 +30,7 @@ import type {
   TemplatePreviewDto,
   TemplateSyncDto,
   ToolKind,
+  ToolTabsDto,
   UpdateProviderInput,
 } from "./types";
 
@@ -70,6 +71,11 @@ export const getConfig = () => invoke<ConfigDto>("get_config");
 
 export const setConfig = (input: ConfigInput) =>
   invoke<ConfigDto>("set_config", { input });
+
+export const getToolTabs = () => invoke<ToolTabsDto>("get_tool_tabs");
+
+export const setToolTabs = (visibleTools: ToolKind[] | null) =>
+  invoke<ToolTabsDto>("set_tool_tabs", { visibleTools });
 
 export const getProxyFlags = () => invoke<ProxyFlagsDto>("get_proxy_flags");
 

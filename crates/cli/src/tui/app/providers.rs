@@ -28,6 +28,7 @@ impl App {
             field: EditField::BaseUrl,
             base_url: p.base_url.clone().unwrap_or_default(),
             model: p.extra["model"].as_str().unwrap_or("").to_string(),
+            model_list: extra_model_list(&p.extra),
             protocol: p.protocol.to_string(),
             api_key: String::new(),
             available_models,
@@ -58,6 +59,7 @@ impl App {
             official: false,
             global_base_url: config.base_url.filter(|u| !u.trim().is_empty()),
             global_model: config.model.filter(|m| !m.trim().is_empty()),
+            model_list: Vec::new(),
             available_models,
         });
         self.message = None;
@@ -201,6 +203,29 @@ impl App {
                 map.insert("model".into(), serde_json::Value::String(m.to_string()));
             }
         }
+        // An empty list means "only the default model"; drop the key so the
+        // stored provider looks exactly like a pre-multi-model one.
+        if e.model_list.is_empty() {
+            map.remove("model_list");
+        } else {
+            map.insert(
+                "model_list".into(),
+                serde_json::Value::Array(
+                    e.model_list
+                        .iter()
+                        .map(|m| serde_json::Value::String(m.clone()))
+                        .collect(),
+                ),
+            );
+        }
+        // Un-ticking a model in the overlay must also drop it from a
+        // tool-native `extra.models` shape, or the adapters would go on
+        // registering it. What counts as registered is decided by `model` and
+        // `model_list` alone, so `models` itself is left out of that check.
+        let mut declared = map.clone();
+        declared.remove("models");
+        let registered = xfade_core::adapters::model_ids(&serde_json::Value::Object(declared));
+        prune_native_models(&mut map, &registered);
         provider.extra = serde_json::Value::Object(map);
         if let Ok(proto) = e.protocol.trim().parse::<ProviderProtocol>() {
             provider.protocol = proto;
@@ -369,5 +394,39 @@ impl App {
     pub fn close_backups(&mut self) {
         self.backups_picker = None;
         self.message = None;
+    }
+}
+
+/// Keep only the entries of a tool-native `extra.models` shape whose id is
+/// still registered: an array of `{id}` / strings (Pi/OMP) or an `{id: {...}}`
+/// map (OpenCode). An emptied `models` is removed altogether.
+fn prune_native_models(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    registered: &[String],
+) {
+    let keeps = |id: &str| {
+        let id = id.trim();
+        registered.iter().any(|r| r == id)
+    };
+    match map.get_mut("models") {
+        Some(serde_json::Value::Array(items)) => {
+            items.retain(|item| {
+                let id = item
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| item.as_str());
+                id.is_some_and(keeps)
+            });
+        }
+        Some(serde_json::Value::Object(entries)) => entries.retain(|id, _| keeps(id)),
+        _ => {}
+    }
+    let emptied = match map.get("models") {
+        Some(serde_json::Value::Array(items)) => items.is_empty(),
+        Some(serde_json::Value::Object(entries)) => entries.is_empty(),
+        _ => false,
+    };
+    if emptied {
+        map.remove("models");
     }
 }

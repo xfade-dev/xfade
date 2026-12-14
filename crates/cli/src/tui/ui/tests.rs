@@ -711,7 +711,7 @@ fn status_line_shows_spinner_while_probing_active_provider() {
 }
 
 #[test]
-fn tab_bar_renders_all_tools() {
+fn tab_bar_shows_visible_tools_and_the_add_entry() {
     let dir = tempfile::tempdir().unwrap();
     let core = test_core(&dir);
     core.add_provider(
@@ -721,17 +721,31 @@ fn tab_bar_renders_all_tools() {
     .unwrap();
     let app = App::new(ToolKind::ClaudeCode, &core);
 
-    let backend = TestBackend::new(80, 20);
+    let backend = TestBackend::new(100, 24);
     let mut terminal = Terminal::new(backend).unwrap();
     terminal.draw(|f| draw(f, &app, &[])).unwrap();
     let text = buffer_text(&terminal);
-    for t in ToolKind::ALL {
+    // The default home screen lists two tools plus the way to add more.
+    assert!(text.contains(" claude "), "claude tab missing:\n{text}");
+    assert!(text.contains(" codex "), "codex tab missing:\n{text}");
+    assert!(text.contains(" +"), "add entry missing:\n{text}");
+    for hidden in [
+        ToolKind::OpenCode,
+        ToolKind::Pi,
+        ToolKind::OhMyPi,
+        ToolKind::Aider,
+        ToolKind::Cline,
+        ToolKind::Hermes,
+        ToolKind::OpenClaw,
+        ToolKind::Agy,
+    ] {
         assert!(
-            text.contains(t.as_str()),
-            "tab for {} missing:\n{text}",
-            t.as_str()
+            !text.contains(&format!(" {} ", hidden.as_str())),
+            "tab for {} should be hidden:\n{text}",
+            hidden.as_str()
         );
     }
+    assert!(text.contains("T tools"), "footer hint missing:\n{text}");
 }
 
 #[test]
@@ -1526,5 +1540,222 @@ fn help_overlay_adapts_to_active_screen_and_scrolls() {
     assert!(
         routes_help.contains("Routes"),
         "expected context-sensitive Routes help:\n{routes_help}"
+    );
+}
+
+#[test]
+fn model_picker_overlay_lists_candidates_and_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("kimi", ToolKind::ClaudeCode, Some("https://gw/v1".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.model_probes.insert(
+        "kimi".into(),
+        crate::tui::app::ModelProbeResult::Models(vec![
+            "kimi-k2.5".into(),
+            "kimi-k2-thinking".into(),
+        ]),
+    );
+    app.start_edit();
+    app.edit_next_field(); // Model
+    assert!(app.open_model_picker(&core));
+
+    let backend = TestBackend::new(100, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Select model · kimi"), "title:\n{text}");
+    assert!(text.contains("Filter:"), "filter box:\n{text}");
+    assert!(text.contains("kimi-k2.5"), "candidate:\n{text}");
+    assert!(text.contains("probed"), "source label:\n{text}");
+}
+
+#[test]
+fn model_picker_overlay_shows_custom_row_when_nothing_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("kimi", ToolKind::ClaudeCode, Some("https://gw/v1".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.model_probes.insert(
+        "kimi".into(),
+        crate::tui::app::ModelProbeResult::Models(vec!["kimi-k2.5".into()]),
+    );
+    app.start_edit();
+    app.edit_next_field(); // Model
+    app.open_model_picker(&core);
+    for c in "glm-4.6".chars() {
+        app.model_picker_char(c);
+    }
+
+    let backend = TestBackend::new(100, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Use custom: glm-4.6"), "custom row:\n{text}");
+}
+
+#[test]
+fn model_picker_overlay_explains_empty_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("kimi", ToolKind::ClaudeCode, Some("https://gw/v1".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_edit();
+    app.edit_next_field(); // Model
+    assert!(app.open_model_picker(&core));
+
+    let backend = TestBackend::new(100, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(text.contains("no catalog yet"), "empty hint:\n{text}");
+}
+
+#[test]
+fn test_model_list_overlay_shows_ticks_and_hints() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("glm", ToolKind::ClaudeCode, Some("http://gw:3000".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.model_probes.insert(
+        "glm".into(),
+        crate::tui::app::ModelProbeResult::Models(vec!["glm-4".into(), "glm-4-air".into()]),
+    );
+    app.start_edit();
+    assert!(app.open_model_list(&core));
+    app.model_list_toggle();
+
+    let backend = TestBackend::new(100, 30);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Models · glm"), "overlay title:\n{text}");
+    assert!(text.contains("[x] glm-4"), "ticked row:\n{text}");
+    assert!(text.contains("[ ] glm-4-air"), "unticked row:\n{text}");
+    assert!(text.contains("Space toggle"), "footer hint:\n{text}");
+    // The bottom bar must describe the overlay, not the form underneath it.
+    assert!(
+        text.contains("Esc cancel"),
+        "overlay keycaps in footer:\n{text}"
+    );
+    assert!(!text.contains("Enter save"), "form keycaps leaked:\n{text}");
+    assert!(!text.contains("Esc back"), "form keycaps leaked:\n{text}");
+}
+
+#[test]
+fn tool_picker_renders_fully_at_80x22_and_scrolls_at_min_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.open_tool_picker(&core);
+
+    for (w, h) in [(80, 24), (80, 22)] {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| draw(f, &app, &[])).unwrap();
+        let text = buffer_text(&terminal);
+        assert!(
+            text.contains("Which agent tools get a tab?"),
+            "prompt missing at {w}x{h}:\n{text}"
+        );
+        for tool in ToolKind::ALL {
+            assert!(
+                text.contains(tool.as_str()),
+                "tool {} clipped at {w}x{h}:\n{text}",
+                tool.as_str()
+            );
+        }
+        assert!(
+            text.contains("(current)"),
+            "current marker missing at {w}x{h}:\n{text}"
+        );
+        assert!(
+            text.contains("Unticked tools keep working; they just have no tab here."),
+            "hint clipped at {w}x{h}:\n{text}"
+        );
+        assert!(
+            text.contains("a auto") && text.contains("Esc/q cancel"),
+            "footer hints missing at {w}x{h}:\n{text}"
+        );
+    }
+
+    // At MIN_WIDTH x MIN_HEIGHT (30x13), stepping to the last tool scrolls it into view.
+    app.tool_picker.as_mut().unwrap().selected = ToolKind::ALL.len() - 1;
+    let mut terminal = Terminal::new(TestBackend::new(30, 13)).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(
+        text.contains("Show tools (10/10)"),
+        "scroll indicator missing at 30x13:\n{text}"
+    );
+    assert!(text.contains("agy"), "last tool missing at 30x13:\n{text}");
+    assert!(
+        text.contains("Unticked still work."),
+        "narrow hint missing at 30x13:\n{text}"
+    );
+}
+
+#[test]
+fn footer_stays_one_line_at_80_and_never_splits_t_tools_at_60() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+
+    // 80 cols: all main-screen hints fit on one line.
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let buf80 = terminal.backend().buffer();
+    let footer_rows_80: Vec<String> = (20..24)
+        .map(|y| {
+            (0..80)
+                .map(|x| buf80[(x, y)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .collect();
+    assert!(
+        footer_rows_80
+            .iter()
+            .any(|row| row.contains("T tools") && row.contains("? help") && row.contains("q quit")),
+        "80-col footer must keep T tools, ? help, q quit on one line:\n{footer_rows_80:?}"
+    );
+
+    // 60 cols: T and tools must stay on the same line, and ? help / q quit remain visible.
+    let mut terminal60 = Terminal::new(TestBackend::new(60, 24)).unwrap();
+    terminal60.draw(|f| draw(f, &app, &[])).unwrap();
+    let text60 = buffer_text(&terminal60);
+    assert!(
+        text60.contains("T tools"),
+        "T tools was split across lines at 60 cols:\n{text60}"
+    );
+    assert!(
+        text60.contains("? help") && text60.contains("q quit"),
+        "critical hints missing at 60 cols:\n{text60}"
+    );
+
+    // 30x13 with an active status message: critical hints are still preserved.
+    app.message = Some("Saved".into());
+    let mut terminal30 = Terminal::new(TestBackend::new(30, 13)).unwrap();
+    terminal30.draw(|f| draw(f, &app, &[])).unwrap();
+    let text30 = buffer_text(&terminal30);
+    assert!(
+        text30.contains("? help") && text30.contains("q quit"),
+        "critical hints dropped at 30x13:\n{text30}"
     );
 }

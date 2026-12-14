@@ -1,4 +1,4 @@
-use super::{load_json_or_empty, save_json_pretty, ToolAdapter};
+use super::{load_json_or_empty, model_ids, save_json_pretty, ToolAdapter};
 use crate::error::{CoreError, Result};
 use crate::models::{Provider, ToolKind};
 use serde_json::{json, Value};
@@ -18,19 +18,22 @@ pub(crate) fn agy_env_pairs(base_url: &str, api_key: Option<&str>) -> Vec<(&'sta
     ]
 }
 
-/// Build the `customModelsConfig` entry for `agy`'s `settings.json` when a
-/// model is configured alongside a `base_url`.
+/// Build the `customModelsConfig` entry for `agy`'s `settings.json` when one or
+/// more models are configured alongside a `base_url`.
 /// `customModels` is a map keyed by model ID (`jetbox_state_pb.CustomModelsConfig`).
 /// `modelName` must be the bare model ID (the endpoint comes from `GOOGLE_GEMINI_BASE_URL`).
-pub(crate) fn agy_custom_models_config(_base_url: &str, model: &str) -> Value {
-    json!({
-        "customModels": {
-            model: {
+pub(crate) fn agy_custom_models_config(_base_url: &str, models: &[String]) -> Value {
+    let mut custom = serde_json::Map::new();
+    for model in models {
+        custom.insert(
+            model.clone(),
+            json!({
                 "modelName": model,
                 "label": model,
-            }
-        }
-    })
+            }),
+        );
+    }
+    json!({ "customModels": custom })
 }
 
 pub struct AgyAdapter {
@@ -84,14 +87,19 @@ impl ToolAdapter for AgyAdapter {
                     msg: format!("third-party provider '{}' is missing base_url", provider.id),
                 })?;
             root.insert("modelProvider".into(), json!("gemini"));
+            // Every configured model is registered so agy's own picker can
+            // switch between them; `extra.model` stays the selected one.
+            let ids = model_ids(&provider.extra);
             if let Some(model) = provider.extra.get("model").and_then(|v| v.as_str()) {
                 root.insert("model".into(), json!(model));
+            }
+            if ids.is_empty() {
+                root.remove("customModelsConfig");
+            } else {
                 root.insert(
                     "customModelsConfig".into(),
-                    agy_custom_models_config(base_url, model),
+                    agy_custom_models_config(base_url, &ids),
                 );
-            } else {
-                root.remove("customModelsConfig");
             }
         }
 

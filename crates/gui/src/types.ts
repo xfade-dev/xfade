@@ -408,6 +408,12 @@ export interface ConfigDto {
   idle_timeout_secs?: number | null;
 }
 
+export interface ToolTabsDto {
+  visible_tools: string[] | null;
+  resolved_visible_tools: ToolKind[];
+  default_tool: ToolKind;
+}
+
 export interface ConfigInput {
   secrets?: string | null;
   base_url?: string | null;

@@ -12,6 +12,8 @@ import {
   isToolDirect,
   getConfig,
   setConfig,
+  getToolTabs,
+  setToolTabs,
   getProxyFlags,
   setProxyFlags,
   proxyStart,
@@ -79,6 +81,15 @@ describe("api", () => {
     ).toBe("set_config");
     expect(invoke).toHaveBeenLastCalledWith("set_config", {
       input: { ttft_timeout_secs: 120, idle_timeout_secs: 75 },
+    });
+    expect(await getToolTabs()).toBe("get_tool_tabs");
+    await setToolTabs(["claude", "cline"]);
+    expect(invoke).toHaveBeenLastCalledWith("set_tool_tabs", {
+      visibleTools: ["claude", "cline"],
+    });
+    await setToolTabs(null);
+    expect(invoke).toHaveBeenLastCalledWith("set_tool_tabs", {
+      visibleTools: null,
     });
     expect(await getProxyFlags()).toBe("get_proxy_flags");
     expect(

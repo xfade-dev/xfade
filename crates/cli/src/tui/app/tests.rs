@@ -1,3 +1,4 @@
+use super::picker::{filter_candidates, CandidateSource, ModelCandidate, ModelPickerTarget};
 use super::*;
 use std::sync::Arc;
 use xfade_core::store::secrets::FileStore;
@@ -61,25 +62,83 @@ fn new_selects_the_active_provider() {
 }
 
 #[test]
-fn next_tool_cycles_through_all_tools_and_reloads() {
+fn next_tool_cycles_through_visible_tools_and_reloads() {
     let dir = tempfile::tempdir().unwrap();
     let core = test_core(&dir);
     add(&core, ToolKind::Codex, "cx", Some("http://x"));
     let mut app = App::new(ToolKind::ClaudeCode, &core);
+    // Out of the box only Claude Code and Codex have a tab.
+    assert_eq!(
+        app.visible_tools,
+        vec![ToolKind::ClaudeCode, ToolKind::Codex]
+    );
     let mut seen = vec![app.tool];
-    for _ in 0..ToolKind::ALL.len() {
+    for _ in 0..app.visible_tools.len() {
         app.next_tool(&core);
         seen.push(app.tool);
     }
-    // Full cycle returns to the starting tool.
-    assert_eq!(seen.first(), seen.last());
-    // Every tool was visited exactly once in between.
-    let mut middle = seen[..seen.len() - 1].to_vec();
-    middle.sort_by_key(|t| t.as_str());
-    middle.dedup();
-    assert_eq!(middle.len(), ToolKind::ALL.len());
+    // Full cycle returns to the starting tool without passing hidden tabs.
+    assert_eq!(
+        seen,
+        vec![ToolKind::ClaudeCode, ToolKind::Codex, ToolKind::ClaudeCode]
+    );
     // Providers were reloaded for the final tool.
     assert!(app.providers.iter().all(|p| p.tool == app.tool));
+}
+
+#[test]
+fn tool_picker_extends_the_tabs_and_persists_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+
+    app.open_tool_picker(&core);
+    // Tick every tool: move to the top, then toggle each row.
+    for idx in 0..ToolKind::ALL.len() {
+        if !app.tool_picker.as_ref().unwrap().ticked[idx] {
+            app.tool_picker.as_mut().unwrap().selected = idx;
+            app.tool_picker_toggle();
+        }
+    }
+    app.tool_picker_commit(&core);
+    assert!(app.tool_picker.is_none());
+    assert_eq!(app.visible_tools, ToolKind::ALL.to_vec());
+    assert!(app.message.as_deref().unwrap().contains("10 tools"));
+    // Persisted: a fresh app sees the same tabs, and Tab cycles through all.
+    assert_eq!(
+        core.config().visible_tool_kinds(),
+        Some(ToolKind::ALL.to_vec())
+    );
+    let mut app = App::new(ToolKind::Agy, &core);
+    let mut seen = Vec::new();
+    for _ in 0..ToolKind::ALL.len() {
+        app.prev_tool(&core);
+        seen.push(app.tool);
+    }
+    seen.sort_by_key(|t| t.as_str());
+    seen.dedup();
+    assert_eq!(seen.len(), ToolKind::ALL.len());
+
+    // Unticking everything still leaves the current tool reachable and counts it.
+    app.open_tool_picker(&core);
+    for idx in 0..ToolKind::ALL.len() {
+        if app.tool_picker.as_ref().unwrap().ticked[idx] {
+            app.tool_picker.as_mut().unwrap().selected = idx;
+            app.tool_picker_toggle();
+        }
+    }
+    app.tool_picker_commit(&core);
+    assert_eq!(app.visible_tools, vec![ToolKind::Agy]);
+    assert_eq!(app.message.as_deref(), Some("1 tool shown"));
+    app.next_tool(&core);
+    assert_eq!(app.tool, ToolKind::Agy);
+
+    // Esc closes without changing anything.
+    app.open_tool_picker(&core);
+    app.tool_picker_step(true);
+    app.tool_picker_toggle();
+    app.close_tool_picker();
+    assert_eq!(core.config().visible_tool_kinds(), Some(Vec::new()));
 }
 
 #[test]
@@ -1991,4 +2050,467 @@ fn model_map_explain_and_profile_save_reset_and_respect_text_cursor() {
             .as_deref(),
         Some("ac")
     );
+}
+
+#[test]
+fn picker_filter_ranks_prefix_then_substring_then_subsequence() {
+    let candidates: Vec<ModelCandidate> = ["kimi-k2.5", "k2-turbo", "moonshot-k2-vl", "glm-4"]
+        .iter()
+        .map(|id| ModelCandidate {
+            id: (*id).to_string(),
+            source: CandidateSource::Probed,
+            context_window: None,
+        })
+        .collect();
+
+    // Empty query keeps the original order.
+    assert_eq!(filter_candidates(&candidates, ""), vec![0, 1, 2, 3]);
+
+    // "k2": prefix (k2-turbo) < substring (kimi-k2.5, moonshot-k2-vl) < nothing.
+    assert_eq!(filter_candidates(&candidates, "k2"), vec![1, 0, 2]);
+
+    // Subsequence only: "kk5" is not a substring of kimi-k2.5 but is ordered in it.
+    assert_eq!(filter_candidates(&candidates, "kk5"), vec![0]);
+
+    // No match at all.
+    assert!(filter_candidates(&candidates, "zzz").is_empty());
+}
+
+#[test]
+fn picker_opens_only_on_model_fields_and_commits_into_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "glm", Some("http://gw:3000"));
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.model_probes.insert(
+        "glm".into(),
+        ModelProbeResult::Models(vec!["glm-4".into(), "glm-4-plus".into()]),
+    );
+
+    app.start_edit();
+    // Base URL is not a model field.
+    assert!(!app.open_model_picker(&core));
+    assert!(app.model_picker.is_none());
+
+    app.edit_next_field(); // -> Model
+    assert!(app.open_model_picker(&core));
+    let picker = app.model_picker.as_ref().unwrap();
+    assert_eq!(picker.target, ModelPickerTarget::Edit);
+    assert_eq!(picker.candidates.len(), 2);
+
+    app.model_picker_step(true);
+    app.model_picker_commit();
+    assert!(app.model_picker.is_none());
+    assert_eq!(app.edit.as_ref().unwrap().model, "glm-4-plus");
+}
+
+#[test]
+fn picker_offers_custom_row_when_query_matches_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "glm", Some("http://gw:3000"));
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.model_probes
+        .insert("glm".into(), ModelProbeResult::Models(vec!["glm-4".into()]));
+    app.start_edit();
+    app.edit_next_field(); // -> Model
+    app.open_model_picker(&core);
+
+    for c in "custom-model".chars() {
+        app.model_picker_char(c);
+    }
+    let rows = app.model_picker.as_ref().unwrap().rows();
+    assert_eq!(rows, vec![PickerRow::Custom("custom-model".into())]);
+
+    app.model_picker_commit();
+    assert_eq!(app.edit.as_ref().unwrap().model, "custom-model");
+}
+
+#[test]
+fn picker_typing_filters_and_resets_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "glm", Some("http://gw:3000"));
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.model_probes.insert(
+        "glm".into(),
+        ModelProbeResult::Models(vec!["glm-4".into(), "glm-4-plus".into(), "other".into()]),
+    );
+    app.start_edit();
+    app.edit_next_field(); // -> Model
+    app.open_model_picker(&core);
+
+    app.model_picker_step(true);
+    app.model_picker_step(true);
+    assert_eq!(app.model_picker.as_ref().unwrap().selected, 2);
+
+    app.model_picker_char('g');
+    app.model_picker_char('l');
+    app.model_picker_char('m');
+    let p = app.model_picker.as_ref().unwrap();
+    assert_eq!(p.selected, 0, "typing must reset the selection");
+    // Only the two glm-* candidates match; "other" is gone. The typed text is
+    // not one of them, so a custom row is appended last.
+    assert_eq!(
+        p.rows(),
+        vec![
+            PickerRow::Candidate(0),
+            PickerRow::Candidate(1),
+            PickerRow::Custom("glm".into()),
+        ]
+    );
+}
+
+#[test]
+fn picker_commits_into_model_map_upstream_and_route_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "glm", Some("http://gw:3000"));
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.model_probes
+        .insert("glm".into(), ModelProbeResult::Models(vec!["glm-4".into()]));
+
+    app.start_model_map(&core);
+    app.model_map_start_add();
+    app.edit_next_field(); // Provider
+    app.edit_next_field(); // Upstream
+    assert!(app.open_model_picker(&core));
+    app.model_picker_commit();
+    assert_eq!(
+        app.model_map
+            .as_ref()
+            .unwrap()
+            .editing
+            .as_ref()
+            .unwrap()
+            .upstream_model,
+        "glm-4"
+    );
+    app.cancel_edit();
+
+    app.start_routes(&core);
+    app.routes_start_edit_model();
+    assert!(app.open_model_picker(&core));
+    app.model_picker_commit();
+    assert_eq!(app.routes_edit.as_ref().unwrap().entries[0].model, "glm-4");
+}
+
+#[test]
+fn picker_lists_models_already_configured_for_pi_and_opencode() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+
+    // Pi reads back `extra.models` as an array of `{id}`; OpenCode as a map.
+    let mut pi = Provider::new("pi", ToolKind::Pi, Some("http://gw:3000".into()));
+    pi.extra = serde_json::json!({ "models": [{ "id": "pi-model" }] });
+    core.add_provider(pi, Some("sk")).unwrap();
+
+    let mut oc = Provider::new("oc", ToolKind::OpenCode, Some("http://gw:3000".into()));
+    oc.extra = serde_json::json!({ "models": { "oc-model": {} } });
+    core.add_provider(oc, Some("sk")).unwrap();
+
+    let mut app = App::new(ToolKind::Pi, &core);
+    app.start_add(&core);
+    app.edit_next_field(); // Base URL
+    app.edit_next_field(); // Model
+    assert!(app.open_model_picker(&core));
+    let ids: Vec<String> = app
+        .model_picker
+        .as_ref()
+        .unwrap()
+        .candidates
+        .iter()
+        .map(|c| c.id.clone())
+        .collect();
+    assert!(
+        ids.contains(&"pi-model".to_string()),
+        "Pi models array must be offered: {ids:?}"
+    );
+}
+
+#[test]
+fn model_list_toggles_and_commits_into_edit_form() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "glm", Some("http://gw:3000"));
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.model_probes.insert(
+        "glm".into(),
+        ModelProbeResult::Models(vec!["glm-4".into(), "glm-4-plus".into()]),
+    );
+
+    app.start_edit();
+    assert!(app.open_model_list(&core));
+    app.model_list_toggle(); // glm-4
+    app.model_list_step(true);
+    app.model_list_toggle(); // glm-4-plus
+    app.model_list_commit();
+
+    assert!(app.model_list.is_none());
+    assert_eq!(
+        app.edit.as_ref().unwrap().model_list,
+        vec!["glm-4", "glm-4-plus"]
+    );
+
+    // Ticking the same row again removes it.
+    app.open_model_list(&core);
+    app.model_list_toggle();
+    app.model_list_commit();
+    assert_eq!(app.edit.as_ref().unwrap().model_list, vec!["glm-4-plus"]);
+}
+
+#[test]
+fn model_list_select_visible_and_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "glm", Some("http://gw:3000"));
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.model_probes.insert(
+        "glm".into(),
+        ModelProbeResult::Models(vec!["glm-4".into(), "other".into()]),
+    );
+    app.start_edit();
+    app.open_model_list(&core);
+    // A query that is itself a candidate id adds no custom row.
+    for c in "glm-4".chars() {
+        app.model_list_char(c);
+    }
+    app.model_list_select_visible();
+    assert_eq!(app.model_list.as_ref().unwrap().chosen, vec!["glm-4"]);
+    app.model_list_clear_selection();
+    assert!(app.model_list.as_ref().unwrap().chosen.is_empty());
+
+    // A query that is not one of the candidates offers a custom row.
+    app.model_list_clear_query();
+    app.model_list_char('z');
+    let list = app.model_list.as_ref().unwrap();
+    assert!(matches!(list.rows().last(), Some(PickerRow::Custom(s)) if s == "z"));
+}
+
+#[test]
+fn submit_edit_persists_model_list_and_drops_it_when_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "glm", Some("http://gw:3000"));
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+
+    app.start_edit();
+    app.edit.as_mut().unwrap().model_list = vec!["glm-4-air".into()];
+    app.submit_edit(&core);
+    let stored = core.db().get(ToolKind::ClaudeCode, "glm").unwrap().unwrap();
+    assert_eq!(stored.extra["model_list"][0], "glm-4-air");
+
+    // An empty list must not leave an empty array behind.
+    app.start_edit();
+    assert_eq!(app.edit.as_ref().unwrap().model_list, vec!["glm-4-air"]);
+    app.edit.as_mut().unwrap().model_list.clear();
+    app.submit_edit(&core);
+    let stored = core.db().get(ToolKind::ClaudeCode, "glm").unwrap().unwrap();
+    assert!(stored.extra.get("model_list").is_none());
+}
+
+#[test]
+fn model_list_select_visible_skips_the_custom_filter_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "glm", Some("http://gw:3000"));
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.model_probes.insert(
+        "glm".into(),
+        ModelProbeResult::Models(vec!["glm-4".into(), "glm-4-air".into(), "other".into()]),
+    );
+    app.start_edit();
+    app.open_model_list(&core);
+    // "g" narrows the list to the glm-* rows and adds a custom row "g".
+    app.model_list_char('g');
+    app.model_list_select_visible();
+    assert_eq!(
+        app.model_list.as_ref().unwrap().chosen,
+        vec!["glm-4", "glm-4-air"],
+        "the filter text must not be ticked"
+    );
+}
+
+#[test]
+fn model_list_commit_fills_a_blank_default_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "glm", Some("http://gw:3000"));
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.model_probes.insert(
+        "glm".into(),
+        ModelProbeResult::Models(vec!["glm-4".into(), "glm-4-air".into()]),
+    );
+    app.start_edit();
+    assert!(app.edit.as_ref().unwrap().model.is_empty());
+    app.open_model_list(&core);
+    app.model_list_step(true);
+    app.model_list_toggle(); // glm-4-air
+    app.model_list_commit();
+    let edit = app.edit.as_ref().unwrap();
+    assert_eq!(edit.model, "glm-4-air");
+    assert_eq!(edit.model_list, vec!["glm-4-air"]);
+}
+
+#[test]
+fn extra_model_list_mirrors_registered_ids_minus_default() {
+    let extra = serde_json::json!({
+        "model": "d",
+        "model_list": ["a"],
+        "models": [{"id": "b"}, {"id": "d"}],
+    });
+    assert_eq!(extra_model_list(&extra), vec!["a", "b"]);
+    // OpenCode import shape, no default: every id is listed.
+    let map = serde_json::json!({"models": {"x": {}, "y": {}}});
+    assert_eq!(extra_model_list(&map), vec!["x", "y"]);
+    assert!(extra_model_list(&serde_json::json!({})).is_empty());
+}
+
+#[test]
+fn submit_edit_untick_removes_model_from_native_models_shape() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+
+    // Pi/OMP: extra.models is an array of {id}.
+    let mut pi = Provider::new("pi", ToolKind::Pi, Some("http://x".into()));
+    pi.extra = serde_json::json!({"model": "m1", "models": [{"id": "m1"}, {"id": "m2"}]});
+    core.add_provider(pi, Some("k")).unwrap();
+    let mut app = App::new(ToolKind::Pi, &core);
+    app.start_edit();
+    assert_eq!(app.edit.as_ref().unwrap().model_list, vec!["m2"]);
+    app.edit.as_mut().unwrap().model_list.clear();
+    app.submit_edit(&core);
+    let stored = core.db().get(ToolKind::Pi, "pi").unwrap().unwrap();
+    assert_eq!(stored.extra["models"], serde_json::json!([{"id": "m1"}]));
+    assert_eq!(xfade_core::adapters::model_ids(&stored.extra), vec!["m1"]);
+
+    // OpenCode: extra.models is an {id: {...}} map; kept entries keep their
+    // hand-written metadata.
+    let mut oc = Provider::new("oc", ToolKind::OpenCode, Some("http://x".into()));
+    oc.extra = serde_json::json!({
+        "model": "m1",
+        "models": {"m1": {"name": "One"}, "m2": {"name": "Two"}},
+    });
+    core.add_provider(oc, Some("k")).unwrap();
+    let mut app = App::new(ToolKind::OpenCode, &core);
+    app.start_edit();
+    assert_eq!(app.edit.as_ref().unwrap().model_list, vec!["m2"]);
+    app.edit.as_mut().unwrap().model_list.clear();
+    app.submit_edit(&core);
+    let stored = core.db().get(ToolKind::OpenCode, "oc").unwrap().unwrap();
+    assert_eq!(
+        stored.extra["models"],
+        serde_json::json!({"m1": {"name": "One"}})
+    );
+}
+
+#[test]
+fn auto_mode_only_cline_keeps_cline_tab_across_tab_switches() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::Cline, "cl", Some("http://cline"));
+
+    let mut app = App::new(ToolKind::Cline, &core);
+    assert_eq!(
+        app.visible_tools,
+        vec![ToolKind::ClaudeCode, ToolKind::Codex, ToolKind::Cline]
+    );
+    app.next_tool(&core);
+    assert_eq!(app.tool, ToolKind::ClaudeCode);
+    assert!(app.visible_tools.contains(&ToolKind::Cline));
+    app.next_tool(&core);
+    assert_eq!(app.tool, ToolKind::Codex);
+    app.next_tool(&core);
+    assert_eq!(app.tool, ToolKind::Cline);
+}
+
+#[test]
+fn tool_picker_unticks_current_only_tool_and_counts_visible_tabs() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.update_visible_tools(&[ToolKind::ClaudeCode]).unwrap();
+
+    // Open on Cline even though only Claude Code is explicitly saved.
+    let mut app = App::new(ToolKind::Cline, &core);
+    assert_eq!(
+        app.visible_tools,
+        vec![ToolKind::ClaudeCode, ToolKind::Cline]
+    );
+
+    app.open_tool_picker(&core);
+    let picker = app.tool_picker.as_ref().unwrap();
+    let claude_idx = ToolKind::ALL
+        .iter()
+        .position(|t| *t == ToolKind::ClaudeCode)
+        .unwrap();
+    let cline_idx = ToolKind::ALL
+        .iter()
+        .position(|t| *t == ToolKind::Cline)
+        .unwrap();
+    assert!(picker.ticked[claude_idx]);
+    assert!(
+        !picker.ticked[cline_idx],
+        "current tool shown only by fallback must stay unticked until user ticks it"
+    );
+
+    // Committing without toggling must not persist Cline, and message counts both tabs.
+    app.tool_picker_commit(&core);
+    assert_eq!(
+        core.config().visible_tool_kinds(),
+        Some(vec![ToolKind::ClaudeCode])
+    );
+    assert_eq!(app.message.as_deref(), Some("2 tools shown"));
+}
+
+#[test]
+fn tool_picker_unticking_configured_tool_stays_hidden_and_auto_restores() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::Cline, "cl", Some("http://cline"));
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    assert!(app.visible_tools.contains(&ToolKind::Cline));
+
+    // Untick Cline and save.
+    app.open_tool_picker(&core);
+    let cline_idx = ToolKind::ALL
+        .iter()
+        .position(|t| *t == ToolKind::Cline)
+        .unwrap();
+    app.tool_picker.as_mut().unwrap().selected = cline_idx;
+    app.tool_picker_toggle();
+    app.tool_picker_commit(&core);
+
+    // Reload and fresh App must keep Cline hidden while its providers stay intact.
+    let fresh = App::new(ToolKind::ClaudeCode, &core);
+    assert_eq!(
+        fresh.visible_tools,
+        vec![ToolKind::ClaudeCode, ToolKind::Codex]
+    );
+    assert_eq!(core.list(Some(ToolKind::Cline)).unwrap().len(), 1);
+
+    // Adding a provider for another tool does not auto-add while in explicit mode.
+    add(&core, ToolKind::Agy, "ag", Some("http://agy"));
+    let fresh = App::new(ToolKind::ClaudeCode, &core);
+    assert!(!fresh.visible_tools.contains(&ToolKind::Agy));
+
+    // Resetting to auto brings back both Cline and Agy.
+    app.open_tool_picker(&core);
+    app.tool_picker_reset_auto(&core);
+    assert!(app.tool_picker.is_none());
+    assert_eq!(core.config().visible_tool_kinds(), None);
+    assert_eq!(
+        app.visible_tools,
+        vec![
+            ToolKind::ClaudeCode,
+            ToolKind::Codex,
+            ToolKind::Cline,
+            ToolKind::Agy
+        ]
+    );
+    assert!(app
+        .message
+        .as_deref()
+        .unwrap()
+        .contains("Auto tool tabs restored (4 tools shown)"));
 }

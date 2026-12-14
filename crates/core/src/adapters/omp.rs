@@ -1,6 +1,6 @@
 use super::{
-    atomic_write, capture_default_provider, client_base_url, load_json_or_empty, save_json_pretty,
-    ToolAdapter,
+    atomic_write, capture_default_provider, client_base_url, load_json_or_empty, model_ids,
+    save_json_pretty, ToolAdapter,
 };
 use crate::error::{CoreError, Result};
 use crate::models::{Provider, ToolKind};
@@ -228,33 +228,35 @@ impl ToolAdapter for OmpAdapter {
 
             let api_type = super::resolve_pi_style_api(provider, base_url, existing_api);
             let base_url = client_base_url(base_url, &api_type);
-            let models_val = if let Some(model_id) = provider
-                .extra
-                .get("model")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                json!([{
-                    "id": model_id,
-                    "name": model_id,
-                    "contextWindow": 128000
-                }])
-            } else if let Some(models) = provider
-                .extra
-                .get("models")
-                .and_then(|v| v.as_array())
-                .filter(|a| !a.is_empty())
-            {
-                Value::Array(models.clone())
-            } else if let Some(models) = existing_models {
-                Value::Array(models)
+
+            // Every configured model is registered so OMP's own picker can
+            // switch between them; `extra.model` leads as the default. An
+            // entry the tool already wrote keeps its own fields.
+            let native = provider.extra.get("models").and_then(|v| v.as_array());
+            let ids = model_ids(&provider.extra);
+            let models_val = if ids.is_empty() {
+                match existing_models {
+                    Some(models) => Value::Array(models),
+                    None => json!([{
+                        "id": "gpt-4o",
+                        "name": "gpt-4o",
+                        "contextWindow": 128000
+                    }]),
+                }
             } else {
-                json!([{
-                    "id": "gpt-4o",
-                    "name": "gpt-4o",
-                    "contextWindow": 128000
-                }])
+                Value::Array(
+                    ids.iter()
+                        .map(|id| {
+                            super::native_model_entry(native, id).unwrap_or_else(|| {
+                                json!({
+                                    "id": id,
+                                    "name": id,
+                                    "contextWindow": 128000
+                                })
+                            })
+                        })
+                        .collect(),
+                )
             };
 
             let mut entry = existing.cloned().unwrap_or_default();

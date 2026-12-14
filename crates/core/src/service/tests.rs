@@ -877,3 +877,92 @@ fn update_provider_preserves_original_capture_keys_when_caller_overwrites_extra(
     assert_eq!(stored.extra["_original_model"], "o3");
     assert_eq!(stored.extra["_original_context_window"], 200000);
 }
+
+#[test]
+fn visible_tools_auto_mode_tracks_providers_and_other_config_saves_preserve_none() {
+    let (dir, core) = setup();
+    let cfg_path = dir.path().join("data").join("config.json");
+
+    // Out of the box: auto mode shows Claude Code and Codex without creating config.json.
+    assert_eq!(core.config().visible_tool_kinds(), None);
+    assert_eq!(
+        core.visible_tools().unwrap(),
+        vec![ToolKind::ClaudeCode, ToolKind::Codex]
+    );
+
+    // Configuring a provider for Cline automatically includes Cline.
+    let mut cline_p = input("c1");
+    cline_p.tool = ToolKind::Cline;
+    cline_p.base_url = Some("https://cline.example/v1".into());
+    cline_p.api_key = Some("sk-cline".into());
+    core.add_provider_from_input(cline_p).unwrap();
+    assert_eq!(
+        core.visible_tools().unwrap(),
+        vec![ToolKind::ClaudeCode, ToolKind::Codex, ToolKind::Cline]
+    );
+
+    // Other global config writes must never freeze auto mode into config.json.
+    core.update_config(Some("file"), Some("https://g.example"), Some("m1"), None)
+        .unwrap();
+    core.set_keychain_allow_all(false).unwrap();
+    core.set_require_client_token(true).unwrap();
+    core.set_ttft_timeout_secs(Some(45)).unwrap();
+    core.set_idle_timeout_secs(Some(30)).unwrap();
+    let raw = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(
+        !raw.contains("visible_tools"),
+        "other Config::save calls must not persist visible_tools:\n{raw}"
+    );
+    assert_eq!(core.config().visible_tool_kinds(), None);
+
+    // Removing the last Cline provider drops Cline in auto mode.
+    core.remove(ToolKind::Cline, "c1").unwrap();
+    assert_eq!(
+        core.visible_tools().unwrap(),
+        vec![ToolKind::ClaudeCode, ToolKind::Codex]
+    );
+
+    // Explicit selection stays fixed even when new tools gain providers.
+    core.update_visible_tools(&[ToolKind::ClaudeCode]).unwrap();
+    let mut agy_p = input("a1");
+    agy_p.tool = ToolKind::Agy;
+    agy_p.base_url = Some("https://agy.example/v1".into());
+    agy_p.api_key = Some("sk-agy".into());
+    core.add_provider_from_input(agy_p).unwrap();
+    assert_eq!(core.visible_tools().unwrap(), vec![ToolKind::ClaudeCode]);
+
+    // Explicit empty selection is distinct from auto mode.
+    core.update_visible_tools(&[]).unwrap();
+    assert_eq!(core.config().visible_tool_kinds(), Some(Vec::new()));
+    assert_eq!(core.visible_tools().unwrap(), Vec::new());
+
+    // Resetting restores auto mode and removes visible_tools from config.json.
+    core.reset_visible_tools().unwrap();
+    assert_eq!(core.config().visible_tool_kinds(), None);
+    let raw = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(!raw.contains("visible_tools"), "{raw}");
+    assert_eq!(
+        core.visible_tools().unwrap(),
+        vec![ToolKind::ClaudeCode, ToolKind::Codex, ToolKind::Agy]
+    );
+}
+
+#[test]
+fn default_tool_picks_first_configured_in_canonical_order_or_claude() {
+    let (_dir, core) = setup();
+    assert_eq!(core.default_tool().unwrap(), ToolKind::ClaudeCode);
+
+    let mut cline_p = input("c1");
+    cline_p.tool = ToolKind::Cline;
+    cline_p.base_url = Some("https://cline.example/v1".into());
+    cline_p.api_key = Some("sk-cline".into());
+    core.add_provider_from_input(cline_p).unwrap();
+    assert_eq!(core.default_tool().unwrap(), ToolKind::Cline);
+
+    let mut codex_p = input("cx1");
+    codex_p.tool = ToolKind::Codex;
+    codex_p.base_url = Some("https://codex.example/v1".into());
+    codex_p.api_key = Some("sk-codex".into());
+    core.add_provider_from_input(codex_p).unwrap();
+    assert_eq!(core.default_tool().unwrap(), ToolKind::Codex);
+}

@@ -1,17 +1,25 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { Provider, ProviderProtocol, ToolKind } from "../types";
+import type { Provider, ProviderProtocol, ToolKind, ToolTabsDto } from "../types";
 import {
   addProvider,
+  getToolTabs,
   importProvider,
   isToolDirect,
   listProviders,
   probeProviderLatency,
   probeProviderModels,
   removeProvider,
+  setToolTabs,
   updateProvider,
   useProvider,
 } from "../api";
 import { createRequestGate } from "../requestGuard";
+import {
+  ALL_TOOLS,
+  partitionTools,
+  resolveToolRailState,
+  togglePinnedTool,
+} from "../toolRail";
 import ProviderForm from "../components/ProviderForm";
 import BackupsPanel from "../components/BackupsPanel";
 import { useConfirm } from "../components/ConfirmDialog";
@@ -26,19 +34,6 @@ import {
   ZapIcon,
 } from "../components/Icons";
 import { Badge, StatusDot, type Tone } from "../components/ui";
-
-const TOOLS: { key: ToolKind; label: string }[] = [
-  { key: "claude", label: "Claude Code" },
-  { key: "codex", label: "Codex" },
-  { key: "opencode", label: "OpenCode" },
-  { key: "pi", label: "Pi" },
-  { key: "omp", label: "Oh My Pi" },
-  { key: "aider", label: "Aider" },
-  { key: "cline", label: "Cline" },
-  { key: "hermes", label: "Hermes Agent" },
-  { key: "openclaw", label: "OpenClaw" },
-  { key: "agy", label: "Antigravity" },
-];
 
 export type LatencyState =
   | { status: "probing" }
@@ -70,10 +65,16 @@ export default function ProvidersPage({
 }) {
   const { showToast } = useToast();
   const confirm = useConfirm();
-  const [tool, setTool] = useState<ToolKind>("codex");
+  const [tool, setTool] = useState<ToolKind | null>(null);
+  const [visibleTools, setVisibleTools] = useState<ToolKind[]>(["claude", "codex"]);
+  const [isAutoMode, setIsAutoMode] = useState(true);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [customizingTabs, setCustomizingTabs] = useState(false);
+  const [savingTabs, setSavingTabs] = useState(false);
+  const moreRef = useRef<HTMLDivElement | null>(null);
   const [list, setList] = useState<Provider[]>([]);
   const [directMode, setDirectMode] = useState(false);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState<Provider | null>(null);
   const [localCache, setLocalCache] = useState<Partial<Record<ToolKind, ToolProbeCache>>>({});
@@ -83,10 +84,65 @@ export default function ProvidersPage({
 
   const activeCache = probeCache ?? localCache;
   const setCache = onProbeCacheChange ?? setLocalCache;
-  const latencies = activeCache[tool]?.latencies ?? {};
-  const modelCache = activeCache[tool]?.models ?? {};
+  const latencies = (tool ? activeCache[tool]?.latencies : undefined) ?? {};
+  const modelCache = (tool ? activeCache[tool]?.models : undefined) ?? {};
+
+  const applyToolTabs = useCallback((tabs: ToolTabsDto, pickDefault: boolean) => {
+    const rail = resolveToolRailState(tabs);
+    setVisibleTools(rail.resolvedVisibleTools);
+    setIsAutoMode(rail.isAutoMode);
+    if (pickDefault) {
+      setTool(rail.defaultTool);
+    }
+  }, []);
+
+  const syncToolTabs = useCallback(
+    async (pickDefault: boolean, isCancelled?: () => boolean) => {
+      try {
+        const tabs = await getToolTabs();
+        if (!isCancelled?.()) {
+          applyToolTabs(tabs, pickDefault);
+        }
+      } catch {
+        if (!isCancelled?.() && pickDefault) {
+          setTool("claude");
+        }
+      }
+    },
+    [applyToolTabs]
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    void syncToolTabs(true, () => cancelled);
+    return () => {
+      cancelled = true;
+    };
+  }, [syncToolTabs]);
+
+  useEffect(() => {
+    if (!moreOpen) {
+      setCustomizingTabs(false);
+      return;
+    }
+    const onPointerDown = (e: MouseEvent) => {
+      if (moreRef.current && !moreRef.current.contains(e.target as Node)) {
+        setMoreOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMoreOpen(false);
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [moreOpen]);
 
   const refresh = useCallback(() => {
+    if (!tool) return;
     const seq = loadGate.current.next();
     setLoading(true);
     Promise.all([listProviders(tool), isToolDirect(tool).catch(() => false)])
@@ -104,12 +160,14 @@ export default function ProvidersPage({
   }, [tool, showToast]);
 
   useEffect(() => {
+    if (!tool) return;
     setProbingModels({});
     setExpandedModelsFor(null);
     refresh();
-  }, [refresh]);
+  }, [tool, refresh]);
 
   const probeOne = async (id: string) => {
+    if (!tool) return;
     const provider = list.find((p) => p.id === id);
     if (provider && provider.base_url === null) return;
 
@@ -153,6 +211,7 @@ export default function ProvidersPage({
   };
 
   const switchTo = async (id: string, direct = false) => {
+    if (!tool) return;
     if (direct) {
       const ok = await confirm({
         title: `Switch ${tool} to "${id}" in direct mode?`,
@@ -174,6 +233,7 @@ export default function ProvidersPage({
   };
 
   const del = async (id: string) => {
+    if (!tool) return;
     const ok = await confirm({
       title: `Delete "${id}"?`,
       message: `Remove provider "${id}" from ${tool}? Its stored credentials will no longer be referenced.`,
@@ -185,16 +245,19 @@ export default function ProvidersPage({
       await removeProvider(tool, id);
       showToast(`Deleted ${id}`, "success");
       refresh();
+      void syncToolTabs(false);
     } catch (e) {
       showToast(String(e), "error");
     }
   };
 
   const doImport = async () => {
+    if (!tool) return;
     try {
       const p = await importProvider(tool);
       showToast(p ? `Imported ${p.id}` : "No existing tool config found to import", "success");
       refresh();
+      void syncToolTabs(false);
     } catch (e) {
       showToast(String(e), "error");
     }
@@ -226,9 +289,32 @@ export default function ProvidersPage({
       showToast(`Added ${input.id}`, "success");
     }
     refresh();
+    void syncToolTabs(false);
   };
 
-  const activeToolLabel = TOOLS.find((t) => t.key === tool)?.label ?? tool;
+  const updateToolTabs = async (next: ToolKind[] | null, successMsg?: string) => {
+    setSavingTabs(true);
+    try {
+      const updated = await setToolTabs(next);
+      applyToolTabs(updated, false);
+      if (successMsg) showToast(successMsg, "success");
+    } catch (e) {
+      showToast(String(e), "error");
+    } finally {
+      setSavingTabs(false);
+    }
+  };
+
+  const togglePin = (target: ToolKind) =>
+    updateToolTabs(togglePinnedTool(visibleTools, target));
+
+  const resetAutoTabs = () => updateToolTabs(null, "Restored automatic tool tabs");
+
+  const activeToolLabel =
+    (tool ? ALL_TOOLS.find((t) => t.key === tool)?.label ?? tool : "…");
+  const { shown: shownTools, hidden: hiddenTools } = tool
+    ? partitionTools(visibleTools, tool)
+    : { shown: [], hidden: [] };
 
   return (
     <div className="space-y-5">
@@ -238,9 +324,11 @@ export default function ProvidersPage({
             <h1 className="text-xl font-semibold tracking-tight text-[var(--ink-primary)]">
               Providers
             </h1>
-            <Badge mono tone="neutral">
-              {tool}
-            </Badge>
+            {tool && (
+              <Badge mono tone="neutral">
+                {tool}
+              </Badge>
+            )}
             {directMode && <Badge tone="amber">Direct mode</Badge>}
           </div>
           <p className="text-[13px] text-[var(--ink-muted)] mt-0.5">
@@ -252,19 +340,25 @@ export default function ProvidersPage({
           <button
             type="button"
             className="btn-secondary"
-            disabled={list.length === 0}
+            disabled={!tool || list.length === 0}
             onClick={probeAll}
           >
             <RefreshIcon size={13} />
             <span>Probe all</span>
           </button>
-          <button type="button" className="btn-secondary" onClick={doImport}>
+          <button
+            type="button"
+            className="btn-secondary"
+            disabled={!tool}
+            onClick={doImport}
+          >
             <DownloadIcon size={13} />
             <span>Import</span>
           </button>
           <button
             type="button"
             className="btn-primary"
+            disabled={!tool}
             onClick={() => {
               setEditing(null);
               setFormOpen(true);
@@ -277,25 +371,150 @@ export default function ProvidersPage({
       </div>
 
       {/* Tool rail */}
-      <div className="console-well p-1 flex flex-wrap gap-1">
-        {TOOLS.map((t) => {
-          const active = tool === t.key;
-          return (
+      {tool && (
+        <div className="console-well p-1 flex flex-wrap items-center gap-1">
+          {shownTools.map((t) => {
+            const active = tool === t.key;
+            return (
+              <button
+                key={t.key}
+                type="button"
+                onClick={() => setTool(t.key)}
+                className={`px-3 py-1.5 rounded-md text-[13px] font-medium transition-colors ${
+                  active
+                    ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-sm"
+                    : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                }`}
+              >
+                {t.label}
+              </button>
+            );
+          })}
+
+          <div className="relative ml-auto" ref={moreRef}>
             <button
-              key={t.key}
               type="button"
-              onClick={() => setTool(t.key)}
-              className={`px-3 py-1.5 rounded-md text-[13px] font-medium transition-colors ${
-                active
-                  ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-sm"
-                  : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
-              }`}
+              onClick={() => setMoreOpen((v) => !v)}
+              aria-expanded={moreOpen}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-[13px] font-medium text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] transition-colors"
             >
-              {t.label}
+              <span>{hiddenTools.length > 0 ? `More (${hiddenTools.length})` : "Tabs"}</span>
+              <ChevronDownIcon size={13} />
             </button>
-          );
-        })}
-      </div>
+
+            {moreOpen && (
+              <div className="absolute right-0 mt-1.5 w-60 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] shadow-xl z-30 py-1.5">
+                {!customizingTabs ? (
+                  <>
+                    {hiddenTools.length > 0 && (
+                      <div className="max-h-64 overflow-y-auto py-0.5">
+                        <div className="px-3 py-1 text-[11px] font-medium uppercase tracking-wider text-[var(--ink-muted)]">
+                          More tools
+                        </div>
+                        {hiddenTools.map((t) => (
+                          <button
+                            key={t.key}
+                            type="button"
+                            onClick={() => {
+                              setTool(t.key);
+                              setMoreOpen(false);
+                            }}
+                            className="w-full text-left px-3 py-1.5 text-[13px] text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] flex items-center justify-between"
+                          >
+                            <span>{t.label}</span>
+                            <span className="font-mono text-[11px] text-[var(--ink-muted)]">
+                              {t.key}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    <div
+                      className={
+                        hiddenTools.length > 0
+                          ? "border-t border-[var(--border)] mt-1 pt-1"
+                          : ""
+                      }
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setCustomizingTabs(true)}
+                        className="w-full text-left px-3 py-1.5 text-[12px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]"
+                      >
+                        Show / hide tools…
+                      </button>
+                      {!isAutoMode && (
+                        <button
+                          type="button"
+                          disabled={savingTabs}
+                          onClick={resetAutoTabs}
+                          className="w-full text-left px-3 py-1.5 text-[12px] text-[var(--accent)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                        >
+                          Reset to auto
+                        </button>
+                      )}
+                    </div>
+                  </>
+                ) : (
+                  <div>
+                    <div className="px-3 py-1 flex items-center justify-between border-b border-[var(--border)]">
+                      <span className="text-[11px] font-medium uppercase tracking-wider text-[var(--ink-muted)]">
+                        Visible tabs
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setCustomizingTabs(false)}
+                        className="text-[11px] text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                      >
+                        Done
+                      </button>
+                    </div>
+                    <div className="max-h-64 overflow-y-auto py-1">
+                      {ALL_TOOLS.map((t) => {
+                        const checked = visibleTools.includes(t.key);
+                        return (
+                          <label
+                            key={t.key}
+                            className="flex items-center justify-between px-3 py-1.5 text-[13px] text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                          >
+                            <span className="flex items-center gap-2">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                disabled={savingTabs}
+                                onChange={() => togglePin(t.key)}
+                                className="rounded border-[var(--border)]"
+                              />
+                              <span>{t.label}</span>
+                            </span>
+                            {t.key === tool && (
+                              <span className="text-[10px] text-[var(--ink-muted)]">
+                                current
+                              </span>
+                            )}
+                          </label>
+                        );
+                      })}
+                    </div>
+                    {!isAutoMode && (
+                      <div className="border-t border-[var(--border)] pt-1">
+                        <button
+                          type="button"
+                          disabled={savingTabs}
+                          onClick={resetAutoTabs}
+                          className="w-full text-left px-3 py-1.5 text-[12px] text-[var(--accent)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                        >
+                          Reset to auto
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Providers table */}
       <div className="console-panel overflow-hidden">
@@ -512,15 +731,17 @@ export default function ProvidersPage({
         )}
       </div>
 
-      <BackupsPanel
-        tool={tool}
-        onRestored={() => {
-          refresh();
-          onTrustChange?.();
-        }}
-      />
+      {tool && (
+        <BackupsPanel
+          tool={tool}
+          onRestored={() => {
+            refresh();
+            onTrustChange?.();
+          }}
+        />
+      )}
 
-      {formOpen && (
+      {formOpen && tool && (
         <ProviderForm
           tool={tool}
           editing={editing}

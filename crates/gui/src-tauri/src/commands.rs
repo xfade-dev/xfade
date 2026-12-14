@@ -1,7 +1,7 @@
 use crate::dto::{
     AddProviderInput, ConfigDto, ConfigInput, ModelMapDto, ModelMapProfileDto, ModelMapTemplateDto,
     ModelMappingDto, PresetDto, ProxyFlagsDto, ProxyFlagsInput, ProxyStatus, RoutesDto,
-    TemplatePreviewDto, TemplateSyncDto, UpdateProviderInput,
+    TemplatePreviewDto, TemplateSyncDto, ToolTabsDto, UpdateProviderInput,
 };
 use crate::state::AppState;
 use std::collections::BTreeMap;
@@ -275,6 +275,47 @@ pub async fn set_config(state: State<'_, AppState>, input: ConfigInput) -> CmdRe
             .await
             .map_err(err)?;
     res.map_err(err)
+}
+
+fn get_tool_tabs_core(core: &Core) -> Result<ToolTabsDto, xfade_core::CoreError> {
+    let cfg = core.config();
+    Ok(ToolTabsDto {
+        visible_tools: cfg.visible_tools,
+        resolved_visible_tools: core.visible_tools()?,
+        default_tool: core.default_tool()?,
+    })
+}
+
+fn set_tool_tabs_core(
+    core: &Core,
+    visible_tools: Option<Vec<ToolKind>>,
+) -> Result<ToolTabsDto, xfade_core::CoreError> {
+    match visible_tools {
+        Some(tools) => core.update_visible_tools(&tools)?,
+        None => core.reset_visible_tools()?,
+    }
+    get_tool_tabs_core(core)
+}
+
+#[tauri::command]
+pub async fn get_tool_tabs(state: State<'_, AppState>) -> CmdResult<ToolTabsDto> {
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || get_tool_tabs_core(&core))
+        .await
+        .map_err(err)?
+        .map_err(err)
+}
+
+#[tauri::command]
+pub async fn set_tool_tabs(
+    state: State<'_, AppState>,
+    visible_tools: Option<Vec<ToolKind>>,
+) -> CmdResult<ToolTabsDto> {
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || set_tool_tabs_core(&core, visible_tools))
+        .await
+        .map_err(err)?
+        .map_err(err)
 }
 
 // ----- proxy runtime switches (SQLite proxy_state) -----
@@ -1241,5 +1282,46 @@ mod tests {
 
         let zero_input: ConfigInput = serde_json::from_str(r#"{"ttft_timeout_secs": 0}"#).unwrap();
         assert!(set_config_core(&core, zero_input).is_err());
+    }
+
+    #[test]
+    fn tool_tabs_visible_tools_and_default_tool_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = test_core(&dir);
+
+        let initial = get_tool_tabs_core(&core).unwrap();
+        assert_eq!(initial.visible_tools, None);
+        assert_eq!(
+            initial.resolved_visible_tools,
+            vec![ToolKind::ClaudeCode, ToolKind::Codex]
+        );
+        assert_eq!(initial.default_tool, ToolKind::ClaudeCode);
+
+        let after_set =
+            set_tool_tabs_core(&core, Some(vec![ToolKind::ClaudeCode, ToolKind::Cline])).unwrap();
+        assert_eq!(
+            after_set.visible_tools,
+            Some(vec!["claude".to_string(), "cline".to_string()])
+        );
+        assert_eq!(
+            after_set.resolved_visible_tools,
+            vec![ToolKind::ClaudeCode, ToolKind::Cline]
+        );
+
+        // Other config saves must not disturb explicit visible_tools.
+        let other_cfg: ConfigInput = serde_json::from_str(r#"{"model": "m2"}"#).unwrap();
+        set_config_core(&core, other_cfg).unwrap();
+        let after_other = get_tool_tabs_core(&core).unwrap();
+        assert_eq!(
+            after_other.resolved_visible_tools,
+            vec![ToolKind::ClaudeCode, ToolKind::Cline]
+        );
+
+        let after_reset = set_tool_tabs_core(&core, None).unwrap();
+        assert_eq!(after_reset.visible_tools, None);
+        assert_eq!(
+            after_reset.resolved_visible_tools,
+            vec![ToolKind::ClaudeCode, ToolKind::Codex]
+        );
     }
 }
