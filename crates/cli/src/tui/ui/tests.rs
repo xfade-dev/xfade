@@ -711,7 +711,7 @@ fn status_line_shows_spinner_while_probing_active_provider() {
 }
 
 #[test]
-fn tab_bar_renders_all_tools() {
+fn tab_bar_shows_visible_tools_and_the_add_entry() {
     let dir = tempfile::tempdir().unwrap();
     let core = test_core(&dir);
     core.add_provider(
@@ -721,17 +721,31 @@ fn tab_bar_renders_all_tools() {
     .unwrap();
     let app = App::new(ToolKind::ClaudeCode, &core);
 
-    let backend = TestBackend::new(80, 20);
+    let backend = TestBackend::new(100, 24);
     let mut terminal = Terminal::new(backend).unwrap();
     terminal.draw(|f| draw(f, &app, &[])).unwrap();
     let text = buffer_text(&terminal);
-    for t in ToolKind::ALL {
+    // The default home screen lists two tools plus the way to add more.
+    assert!(text.contains(" claude "), "claude tab missing:\n{text}");
+    assert!(text.contains(" codex "), "codex tab missing:\n{text}");
+    assert!(text.contains(" +"), "add entry missing:\n{text}");
+    for hidden in [
+        ToolKind::OpenCode,
+        ToolKind::Pi,
+        ToolKind::OhMyPi,
+        ToolKind::Aider,
+        ToolKind::Cline,
+        ToolKind::Hermes,
+        ToolKind::OpenClaw,
+        ToolKind::Agy,
+    ] {
         assert!(
-            text.contains(t.as_str()),
-            "tab for {} missing:\n{text}",
-            t.as_str()
+            !text.contains(&format!(" {} ", hidden.as_str())),
+            "tab for {} should be hidden:\n{text}",
+            hidden.as_str()
         );
     }
+    assert!(text.contains("T tools"), "footer hint missing:\n{text}");
 }
 
 #[test]

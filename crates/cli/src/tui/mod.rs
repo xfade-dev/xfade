@@ -440,6 +440,19 @@ fn event_loop(
             continue;
         }
 
+        // The tool picker floats over the provider list and swallows keys.
+        if app.is_picking_tools() {
+            match key.code {
+                KeyCode::Esc => app.close_tool_picker(),
+                KeyCode::Enter => app.tool_picker_commit(core),
+                KeyCode::Char('j') | KeyCode::Down => app.tool_picker_step(true),
+                KeyCode::Char('k') | KeyCode::Up => app.tool_picker_step(false),
+                KeyCode::Char(' ') => app.tool_picker_toggle(),
+                _ => {}
+            }
+            continue;
+        }
+
         // The model list floats over the add/edit form, so it has to swallow
         // keys before any of the form branches below.
         if app.is_model_listing() {
@@ -883,6 +896,7 @@ fn event_loop(
                 }
             }
             KeyCode::Char('b') => app.open_backups(core),
+            KeyCode::Char('T') => app.open_tool_picker(core),
             KeyCode::Char('e') => app.start_edit(),
             KeyCode::Char('a') => app.start_add(core),
             KeyCode::Char('g') => {

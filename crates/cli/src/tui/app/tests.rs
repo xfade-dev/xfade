@@ -62,25 +62,79 @@ fn new_selects_the_active_provider() {
 }
 
 #[test]
-fn next_tool_cycles_through_all_tools_and_reloads() {
+fn next_tool_cycles_through_visible_tools_and_reloads() {
     let dir = tempfile::tempdir().unwrap();
     let core = test_core(&dir);
     add(&core, ToolKind::Codex, "cx", Some("http://x"));
     let mut app = App::new(ToolKind::ClaudeCode, &core);
+    // Out of the box only Claude Code and Codex have a tab.
+    assert_eq!(
+        app.visible_tools,
+        vec![ToolKind::ClaudeCode, ToolKind::Codex]
+    );
     let mut seen = vec![app.tool];
-    for _ in 0..ToolKind::ALL.len() {
+    for _ in 0..app.visible_tools.len() {
         app.next_tool(&core);
         seen.push(app.tool);
     }
-    // Full cycle returns to the starting tool.
-    assert_eq!(seen.first(), seen.last());
-    // Every tool was visited exactly once in between.
-    let mut middle = seen[..seen.len() - 1].to_vec();
-    middle.sort_by_key(|t| t.as_str());
-    middle.dedup();
-    assert_eq!(middle.len(), ToolKind::ALL.len());
+    // Full cycle returns to the starting tool without passing hidden tabs.
+    assert_eq!(
+        seen,
+        vec![ToolKind::ClaudeCode, ToolKind::Codex, ToolKind::ClaudeCode]
+    );
     // Providers were reloaded for the final tool.
     assert!(app.providers.iter().all(|p| p.tool == app.tool));
+}
+
+#[test]
+fn tool_picker_extends_the_tabs_and_persists_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+
+    app.open_tool_picker(&core);
+    // Tick every tool: move to the top, then toggle each row.
+    for idx in 0..ToolKind::ALL.len() {
+        if !app.tool_picker.as_ref().unwrap().ticked[idx] {
+            app.tool_picker.as_mut().unwrap().selected = idx;
+            app.tool_picker_toggle();
+        }
+    }
+    app.tool_picker_commit(&core);
+    assert!(app.tool_picker.is_none());
+    assert_eq!(app.visible_tools, ToolKind::ALL.to_vec());
+    assert!(app.message.as_deref().unwrap().contains("10 tools"));
+    // Persisted: a fresh app sees the same tabs, and Tab cycles through all.
+    assert_eq!(core.config().visible_tool_kinds(), ToolKind::ALL.to_vec());
+    let mut app = App::new(ToolKind::Agy, &core);
+    let mut seen = Vec::new();
+    for _ in 0..ToolKind::ALL.len() {
+        app.prev_tool(&core);
+        seen.push(app.tool);
+    }
+    seen.sort_by_key(|t| t.as_str());
+    seen.dedup();
+    assert_eq!(seen.len(), ToolKind::ALL.len());
+
+    // Unticking everything still leaves the current tool reachable.
+    app.open_tool_picker(&core);
+    for idx in 0..ToolKind::ALL.len() {
+        if app.tool_picker.as_ref().unwrap().ticked[idx] {
+            app.tool_picker.as_mut().unwrap().selected = idx;
+            app.tool_picker_toggle();
+        }
+    }
+    app.tool_picker_commit(&core);
+    assert_eq!(app.visible_tools, vec![ToolKind::Agy]);
+    app.next_tool(&core);
+    assert_eq!(app.tool, ToolKind::Agy);
+
+    // Esc closes without changing anything.
+    app.open_tool_picker(&core);
+    app.tool_picker_step(true);
+    app.tool_picker_toggle();
+    app.close_tool_picker();
+    assert_eq!(core.config().visible_tool_kinds(), Vec::new());
 }
 
 #[test]

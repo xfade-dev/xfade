@@ -336,6 +336,11 @@ pub struct App {
     pub model_picker: Option<ModelPickerState>,
     /// Multi-select model list overlay opened from the add/edit form (Ctrl+L).
     pub model_list: Option<ModelListState>,
+    /// Overlay behind the `+` tab: tick which agent tools appear as tabs.
+    pub tool_picker: Option<ToolPickerState>,
+    /// Tabs shown in the tab bar: the configured visible tools plus the
+    /// current one, in `ToolKind::ALL` order. Refreshed by `reload`.
+    pub visible_tools: Vec<ToolKind>,
     pub delete_confirm: Option<String>,
     pub direct_confirm: Option<String>,
     pub backups_picker: Option<BackupPickerState>,
@@ -399,6 +404,8 @@ impl App {
             routes_edit: None,
             model_picker: None,
             model_list: None,
+            tool_picker: None,
+            visible_tools: Vec::new(),
             delete_confirm: None,
             direct_confirm: None,
             backups_picker: None,
@@ -458,6 +465,18 @@ impl App {
         if self.selected >= self.providers.len() {
             self.selected = self.providers.len().saturating_sub(1);
         }
+        self.refresh_visible_tools(core);
+    }
+
+    /// Tabs = the tools ticked in the `+` overlay, plus the current tool so it
+    /// can never be switched away from by accident.
+    fn refresh_visible_tools(&mut self, core: &Core) {
+        let mut tools = core.config().visible_tool_kinds();
+        if !tools.contains(&self.tool) {
+            tools.push(self.tool);
+            tools.sort_by_key(|t| ToolKind::ALL.iter().position(|a| a == t));
+        }
+        self.visible_tools = tools;
     }
 
     pub fn next(&mut self) {
@@ -502,32 +521,35 @@ impl App {
         self.backups_picker = None;
         self.model_picker = None;
         self.model_list = None;
+        self.tool_picker = None;
         self.message = None;
         self.selected = 0;
         self.reload(core);
     }
 
     pub fn select_tool(&mut self, core: &Core, idx: usize) {
-        if let Some(&target) = ToolKind::ALL.get(idx) {
+        if let Some(&target) = self.visible_tools.get(idx) {
             self.switch_tool_to(core, target);
         }
     }
 
-    pub fn next_tool(&mut self, core: &Core) {
-        let idx = ToolKind::ALL
+    fn tool_index(&self) -> usize {
+        self.visible_tools
             .iter()
             .position(|t| *t == self.tool)
-            .unwrap_or(0);
-        self.switch_tool_to(core, ToolKind::ALL[(idx + 1) % ToolKind::ALL.len()]);
+            .unwrap_or(0)
+    }
+
+    pub fn next_tool(&mut self, core: &Core) {
+        let idx = self.tool_index();
+        let n = self.visible_tools.len();
+        self.switch_tool_to(core, self.visible_tools[(idx + 1) % n]);
     }
 
     pub fn prev_tool(&mut self, core: &Core) {
-        let idx = ToolKind::ALL
-            .iter()
-            .position(|t| *t == self.tool)
-            .unwrap_or(0);
-        let n = ToolKind::ALL.len();
-        self.switch_tool_to(core, ToolKind::ALL[(idx + n - 1) % n]);
+        let idx = self.tool_index();
+        let n = self.visible_tools.len();
+        self.switch_tool_to(core, self.visible_tools[(idx + n - 1) % n]);
     }
 
     pub fn selected_provider(&self) -> Option<&Provider> {
@@ -745,9 +767,11 @@ mod model_list;
 mod picker;
 mod providers;
 mod routing;
+mod tool_picker;
 
 pub use model_list::ModelListState;
 pub use picker::{ModelPickerState, PickerRow};
+pub use tool_picker::ToolPickerState;
 
 #[cfg(test)]
 mod tests;

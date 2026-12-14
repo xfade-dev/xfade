@@ -103,6 +103,10 @@ fn draw_content(f: &mut Frame, app: &App, stats: &[StatsRow], mode: GradientMode
         draw_model_list(f, app, area);
     }
 
+    if app.tool_picker.is_some() {
+        draw_tool_picker(f, app, area);
+    }
+
     if app.show_help {
         draw_help_overlay(f, app, area);
     }
@@ -122,9 +126,11 @@ fn draw_too_small(f: &mut Frame, area: Rect) {
 }
 
 fn tool_tabs(app: &App, width: u16) -> Line<'static> {
-    let tools = ToolKind::ALL;
+    let tools = &app.visible_tools;
     let tab_width = |t: &ToolKind| display_width(t.as_str()) + 2;
     let total: usize = tools.iter().map(tab_width).sum();
+    // Two columns are kept for the trailing `+` entry.
+    let width = width.saturating_sub(2);
     let (mut start, mut end) = (0, tools.len());
     if total > width as usize {
         let selected = tools.iter().position(|t| *t == app.tool).unwrap_or(0);
@@ -158,6 +164,14 @@ fn tool_tabs(app: &App, width: u16) -> Line<'static> {
     if end < tools.len() {
         spans.push(Span::styled(" ›", Style::default().fg(Color::DarkGray)));
     }
+    spans.push(Span::styled(
+        " +",
+        Style::default().fg(if app.visible_tools.len() < ToolKind::ALL.len() {
+            Color::Cyan
+        } else {
+            Color::DarkGray
+        }),
+    ));
     Line::from(spans)
 }
 
@@ -168,6 +182,7 @@ mod model_list;
 mod picker;
 mod routing;
 mod theme;
+mod tool_picker;
 
 use dashboard::*;
 use fader::*;
@@ -176,6 +191,7 @@ use model_list::*;
 use picker::*;
 use routing::*;
 use theme::*;
+use tool_picker::*;
 
 fn keycap_line(pairs: &[(&str, &str)]) -> Line<'static> {
     let mut spans = Vec::with_capacity(pairs.len() * 4);
@@ -208,6 +224,13 @@ fn keycap_line(pairs: &[(&str, &str)]) -> Line<'static> {
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     let hint_line = if app.active_screen() == crate::tui::app::ActiveScreen::Help {
         keycap_line(&[("?/Esc/q", "close help")])
+    } else if app.is_picking_tools() {
+        keycap_line(&[
+            ("↑/↓", "move"),
+            ("Space", "toggle"),
+            ("Enter", "save"),
+            ("Esc", "cancel"),
+        ])
     } else if app.is_model_listing() {
         keycap_line(&[
             ("type", "filter"),
@@ -340,6 +363,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             ("d", "del"),
             ("t/p", "probe"),
             ("m/r", "route"),
+            ("T", "tools"),
             ("g", "cfg"),
             ("?", "help"),
             ("q", "quit"),
@@ -481,6 +505,7 @@ fn draw_help_overlay(f: &mut Frame, app: &App, area: Rect) {
             row("j/k, ↑/↓", "Move provider selection"),
             row("Home / End, G", "Jump to first / last provider"),
             row("1-9, ←/→, h/l", "Switch tool tab (or Tab / Shift+Tab)"),
+            row("T", "Show / hide tool tabs (the + entry)"),
             Line::from(""),
             sec("Providers & Gateway"),
             row("Enter / Space", "Switch active provider for current tool"),

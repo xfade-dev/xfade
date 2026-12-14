@@ -472,6 +472,15 @@ impl Core {
         Ok(cfg)
     }
 
+    /// Set which agent tools are shown on the home screen and persist it.
+    /// Purely a display preference: every tool keeps working through the CLI
+    /// and the proxy whether or not it is listed.
+    pub fn update_visible_tools(&self, tools: &[ToolKind]) -> Result<()> {
+        let mut cfg = Config::try_load(&self.data_dir)?;
+        cfg.set_visible_tool_kinds(tools);
+        cfg.save(&self.data_dir)
+    }
+
     /// Enable or disable the macOS "allow all applications" ACL for newly written
     /// Keychain entries.
     pub fn set_keychain_allow_all(&self, allow_all: bool) -> Result<Config> {

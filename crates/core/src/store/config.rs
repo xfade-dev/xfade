@@ -1,4 +1,5 @@
 use crate::error::{CoreError, Result};
+use crate::models::ToolKind;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::str::FromStr;
@@ -44,6 +45,11 @@ fn default_true() -> bool {
     true
 }
 
+/// Tools shown on the home screen until the user adds more.
+fn default_visible_tools() -> Vec<String> {
+    vec!["claude".into(), "codex".into()]
+}
+
 /// Global config, persisted at `<data_dir>/config.json`.
 ///
 /// `base_url` and `model` act as shared defaults for every tool (like CC Switch's
@@ -84,6 +90,11 @@ pub struct Config {
     /// Read when the proxy starts: restart the daemon after changing it.
     #[serde(default)]
     pub require_client_token: bool,
+    /// Agent tools shown as tabs on the home screen. Stored as raw ids so a
+    /// typo in this display preference can never make `config.json`
+    /// unloadable; unknown ids are ignored (see [`Config::visible_tool_kinds`]).
+    #[serde(default = "default_visible_tools")]
+    pub visible_tools: Vec<String>,
 }
 
 impl Default for Config {
@@ -97,7 +108,33 @@ impl Default for Config {
             ttft_timeout_secs: None,
             idle_timeout_secs: None,
             require_client_token: false,
+            visible_tools: default_visible_tools(),
         }
+    }
+}
+
+impl Config {
+    /// The visible tools as `ToolKind`s: unknown ids dropped, de-duplicated,
+    /// and ordered like `ToolKind::ALL`.
+    pub fn visible_tool_kinds(&self) -> Vec<ToolKind> {
+        ToolKind::ALL
+            .iter()
+            .copied()
+            .filter(|t| {
+                self.visible_tools
+                    .iter()
+                    .any(|id| id.trim().parse::<ToolKind>() == Ok(*t))
+            })
+            .collect()
+    }
+
+    /// Store the visible tools in canonical order.
+    pub fn set_visible_tool_kinds(&mut self, tools: &[ToolKind]) {
+        self.visible_tools = ToolKind::ALL
+            .iter()
+            .filter(|t| tools.contains(t))
+            .map(|t| t.as_str().to_string())
+            .collect();
     }
 }
 
@@ -155,6 +192,7 @@ mod tests {
             ttft_timeout_secs: Some(120),
             idle_timeout_secs: Some(90),
             require_client_token: true,
+            ..Config::default()
         };
         c.save(dir.path()).unwrap();
         let loaded = Config::load(dir.path());
@@ -194,5 +232,47 @@ mod tests {
         );
         assert!(SecretsBackend::File.to_string() == "file");
         assert!("bogus".parse::<SecretsBackend>().is_err());
+    }
+
+    #[test]
+    fn visible_tools_default_to_claude_and_codex() {
+        let c = Config::default();
+        assert_eq!(
+            c.visible_tool_kinds(),
+            vec![ToolKind::ClaudeCode, ToolKind::Codex]
+        );
+    }
+
+    #[test]
+    fn visible_tools_ignore_unknown_ids_dedupe_and_keep_canonical_order() {
+        let c = Config {
+            visible_tools: vec![
+                "cline".into(),
+                "not-a-tool".into(),
+                "claude-code".into(),
+                "cline".into(),
+            ],
+            ..Config::default()
+        };
+        assert_eq!(
+            c.visible_tool_kinds(),
+            vec![ToolKind::ClaudeCode, ToolKind::Cline]
+        );
+    }
+
+    #[test]
+    fn set_visible_tool_kinds_roundtrips_through_config_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = Config::default();
+        c.set_visible_tool_kinds(&[ToolKind::OpenCode, ToolKind::Agy, ToolKind::ClaudeCode]);
+        c.save(dir.path()).unwrap();
+        let loaded = Config::load(dir.path());
+        assert_eq!(
+            loaded.visible_tool_kinds(),
+            vec![ToolKind::ClaudeCode, ToolKind::OpenCode, ToolKind::Agy]
+        );
+        // A config written before this field existed keeps the default.
+        std::fs::write(dir.path().join("config.json"), r#"{"secrets":"file"}"#).unwrap();
+        assert_eq!(Config::load(dir.path()).visible_tool_kinds().len(), 2);
     }
 }
