@@ -635,7 +635,7 @@ impl App {
         if !add.model.trim().is_empty() {
             extra_map.insert("model".into(), serde_json::json!(add.model.trim()));
         }
-        if !add.model_list.is_empty() {
+        if self.tool.supports_model_list() && !add.model_list.is_empty() {
             extra_map.insert("model_list".into(), serde_json::json!(add.model_list));
         }
         let extra = if extra_map.is_empty() {

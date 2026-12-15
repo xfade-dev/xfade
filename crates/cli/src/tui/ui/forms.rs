@@ -6,6 +6,9 @@ pub(super) fn draw_edit(f: &mut Frame, app: &App, area: Rect) {
     };
     let key_placeholder = e.api_key.is_empty();
     let cursor = Some(app.text_cursor);
+    let supports_model_list = app.tool.supports_model_list();
+    let protocol_focus = 2 + usize::from(supports_model_list);
+    let api_key_focus = protocol_focus + 1;
     let mut lines = vec![
         input_line(
             "Base URL:",
@@ -23,49 +26,64 @@ pub(super) fn draw_edit(f: &mut Frame, app: &App, area: Rect) {
             false,
             cursor,
         ),
-        models_line(&e.model_list),
-        choice_line(
-            "Protocol:",
-            &PROTOCOL_CHOICES[1..],
-            &e.protocol,
-            e.field == EditField::Protocol,
-        ),
-        input_line(
-            "API Key:",
-            if key_placeholder {
-                "(blank = keep current key)".into()
-            } else {
-                e.api_key.clone()
-            },
-            e.field == EditField::ApiKey,
-            true,
-            key_placeholder,
-            cursor,
-        ),
     ];
+    if supports_model_list {
+        lines.push(models_line(&e.model_list));
+    }
+    lines.push(choice_line(
+        "Protocol:",
+        &PROTOCOL_CHOICES[1..],
+        &e.protocol,
+        e.field == EditField::Protocol,
+    ));
+    lines.push(input_line(
+        "API Key:",
+        if key_placeholder {
+            "(blank = keep current key)".into()
+        } else {
+            e.api_key.clone()
+        },
+        e.field == EditField::ApiKey,
+        true,
+        key_placeholder,
+        cursor,
+    ));
     let (focus, hint) = match e.field {
         EditField::BaseUrl => (
             0,
-            "blank Base URL = official login   [Tab] next   [Enter] save   [Esc] cancel",
+            "blank Base URL = official login   [Tab] next   [Enter] save   [Esc] cancel"
+                .to_string(),
         ),
-        EditField::Model => (
-            1,
-            if e.available_models.is_empty() {
-                "Model override (blank = clear) · [Ctrl+L] multi-model list   [Tab] next   [Enter] save   [Esc] cancel"
+        EditField::Model => {
+            let ctrl_l = if supports_model_list {
+                " · [Ctrl+L] multi-model list"
             } else {
-                "←/→ cycle probed · [Ctrl+P] pick · [Ctrl+L] multi-model list   [Tab] next   [Enter] save   [Esc] cancel"
-            },
-        ),
+                ""
+            };
+            (
+                1,
+                if e.available_models.is_empty() {
+                    format!(
+                        "Model override (blank = clear){ctrl_l}   [Tab] next   [Enter] save   [Esc] cancel"
+                    )
+                } else {
+                    format!(
+                        "←/→ cycle probed · [Ctrl+P] pick{ctrl_l}   [Tab] next   [Enter] save   [Esc] cancel"
+                    )
+                },
+            )
+        }
         EditField::Protocol => (
-            3,
-            "←/→ or Space on Protocol   [Tab] next   [Enter] save   [Esc] cancel",
+            protocol_focus,
+            "←/→ or Space on Protocol   [Tab] next   [Enter] save   [Esc] cancel".to_string(),
         ),
         EditField::ApiKey => (
-            4,
-            "blank API Key = keep current key   [Tab] next   [Enter] save   [Esc] cancel",
+            api_key_focus,
+            "blank API Key = keep current key   [Tab] next   [Enter] save   [Esc] cancel"
+                .to_string(),
         ),
     };
-    lines.extend(hint_lines(hint));
+    lines.extend(hint_lines(&hint));
     if e.field == EditField::Model && !e.available_models.is_empty() {
         lines.push(Line::from(Span::styled(
             format!(
@@ -300,6 +318,10 @@ pub(super) fn draw_add(f: &mut Frame, app: &App, area: Rect) {
     };
     let key_hint = add.api_key.is_empty();
     let cursor = Some(app.text_cursor);
+    let supports_model_list = app.tool.supports_model_list();
+    let api_key_focus = 3 + usize::from(supports_model_list);
+    let protocol_focus = api_key_focus + 1;
+    let official_focus = protocol_focus + 1;
     let mut lines = vec![
         input_line(
             "ID:",
@@ -325,58 +347,66 @@ pub(super) fn draw_add(f: &mut Frame, app: &App, area: Rect) {
             model_hint,
             cursor,
         ),
-        models_line(&add.model_list),
-        input_line(
-            "API Key:",
-            if key_hint {
-                "(blank = global key)".into()
-            } else {
-                add.api_key.clone()
-            },
-            add.field == AddField::ApiKey,
-            true,
-            key_hint,
-            cursor,
-        ),
-        choice_line(
-            "Protocol:",
-            &PROTOCOL_CHOICES,
-            &add.protocol,
-            add.field == AddField::Protocol,
-        ),
-        input_line(
-            "Official:",
-            if add.official { "[x]" } else { "[ ]" }.into(),
-            add.field == AddField::Official,
-            false,
-            false,
-            None,
-        ),
     ];
+    if supports_model_list {
+        lines.push(models_line(&add.model_list));
+    }
+    lines.push(input_line(
+        "API Key:",
+        if key_hint {
+            "(blank = global key)".into()
+        } else {
+            add.api_key.clone()
+        },
+        add.field == AddField::ApiKey,
+        true,
+        key_hint,
+        cursor,
+    ));
+    lines.push(choice_line(
+        "Protocol:",
+        &PROTOCOL_CHOICES,
+        &add.protocol,
+        add.field == AddField::Protocol,
+    ));
+    lines.push(input_line(
+        "Official:",
+        if add.official { "[x]" } else { "[ ]" }.into(),
+        add.field == AddField::Official,
+        false,
+        false,
+        None,
+    ));
     let (focus, hint) = match add.field {
         AddField::Id => (0, "Name for this provider, e.g. kimi. Must be new for this tool."),
         AddField::BaseUrl => (
             1,
             "Upstream endpoint, e.g. https://api.moonshot.cn/v1. Blank = global default.",
         ),
-        AddField::Model => (
-            2,
-            if add.available_models.is_empty() {
-                "Model sent upstream. Blank = global default. [Ctrl+L] multi-model list."
-            } else {
+        AddField::Model => {
+            let hint = if add.available_models.is_empty() {
+                if supports_model_list {
+                    "Model sent upstream. Blank = global default. [Ctrl+L] multi-model list."
+                } else {
+                    "Model sent upstream. Blank = global default."
+                }
+            } else if supports_model_list {
                 "←/→ cycle probed · [Ctrl+P] pick · [Ctrl+L] multi-model list. Blank = global default."
-            },
-        ),
+            } else {
+                "←/→ cycle probed · [Ctrl+P] pick. Blank = global default."
+            };
+            (2, hint)
+        }
         AddField::ApiKey => (
-            4,
+            api_key_focus,
             "Key for this provider. Blank = copy the global API key. Stored in the secrets backend.",
         ),
         AddField::Protocol => (
-            5,
+            protocol_focus,
             "←/→ or Space. How xfade talks to this upstream. auto = chat (messages for anthropic.com).",
         ),
         AddField::Official => (
-            6,
+            official_focus,
             "Space toggles. Official = use the tool's own login; no URL or key is stored.",
         ),
     };

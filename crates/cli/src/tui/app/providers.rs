@@ -28,7 +28,11 @@ impl App {
             field: EditField::BaseUrl,
             base_url: p.base_url.clone().unwrap_or_default(),
             model: p.extra["model"].as_str().unwrap_or("").to_string(),
-            model_list: extra_model_list(&p.extra),
+            model_list: if self.tool.supports_model_list() {
+                extra_model_list(&p.extra)
+            } else {
+                Vec::new()
+            },
             protocol: p.protocol.to_string(),
             api_key: String::new(),
             available_models,
@@ -204,8 +208,9 @@ impl App {
             }
         }
         // An empty list means "only the default model"; drop the key so the
-        // stored provider looks exactly like a pre-multi-model one.
-        if e.model_list.is_empty() {
+        // stored provider looks exactly like a pre-multi-model one. Single-model
+        // tools also drop any stale key left by older versions.
+        if !self.tool.supports_model_list() || e.model_list.is_empty() {
             map.remove("model_list");
         } else {
             map.insert(
@@ -222,10 +227,12 @@ impl App {
         // tool-native `extra.models` shape, or the adapters would go on
         // registering it. What counts as registered is decided by `model` and
         // `model_list` alone, so `models` itself is left out of that check.
-        let mut declared = map.clone();
-        declared.remove("models");
-        let registered = xfade_core::adapters::model_ids(&serde_json::Value::Object(declared));
-        prune_native_models(&mut map, &registered);
+        if self.tool.supports_model_list() {
+            let mut declared = map.clone();
+            declared.remove("models");
+            let registered = xfade_core::adapters::model_ids(&serde_json::Value::Object(declared));
+            prune_native_models(&mut map, &registered);
+        }
         provider.extra = serde_json::Value::Object(map);
         if let Ok(proto) = e.protocol.trim().parse::<ProviderProtocol>() {
             provider.protocol = proto;

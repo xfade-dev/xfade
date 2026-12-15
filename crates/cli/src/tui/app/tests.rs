@@ -2232,8 +2232,8 @@ fn picker_lists_models_already_configured_for_pi_and_opencode() {
 fn model_list_toggles_and_commits_into_edit_form() {
     let dir = tempfile::tempdir().unwrap();
     let core = test_core(&dir);
-    add(&core, ToolKind::ClaudeCode, "glm", Some("http://gw:3000"));
-    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    add(&core, ToolKind::Pi, "glm", Some("http://gw:3000"));
+    let mut app = App::new(ToolKind::Pi, &core);
     app.model_probes.insert(
         "glm".into(),
         ModelProbeResult::Models(vec!["glm-4".into(), "glm-4-plus".into()]),
@@ -2263,8 +2263,8 @@ fn model_list_toggles_and_commits_into_edit_form() {
 fn model_list_select_visible_and_clear() {
     let dir = tempfile::tempdir().unwrap();
     let core = test_core(&dir);
-    add(&core, ToolKind::ClaudeCode, "glm", Some("http://gw:3000"));
-    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    add(&core, ToolKind::Pi, "glm", Some("http://gw:3000"));
+    let mut app = App::new(ToolKind::Pi, &core);
     app.model_probes.insert(
         "glm".into(),
         ModelProbeResult::Models(vec!["glm-4".into(), "other".into()]),
@@ -2291,13 +2291,13 @@ fn model_list_select_visible_and_clear() {
 fn submit_edit_persists_model_list_and_drops_it_when_empty() {
     let dir = tempfile::tempdir().unwrap();
     let core = test_core(&dir);
-    add(&core, ToolKind::ClaudeCode, "glm", Some("http://gw:3000"));
-    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    add(&core, ToolKind::Pi, "glm", Some("http://gw:3000"));
+    let mut app = App::new(ToolKind::Pi, &core);
 
     app.start_edit();
     app.edit.as_mut().unwrap().model_list = vec!["glm-4-air".into()];
     app.submit_edit(&core);
-    let stored = core.db().get(ToolKind::ClaudeCode, "glm").unwrap().unwrap();
+    let stored = core.db().get(ToolKind::Pi, "glm").unwrap().unwrap();
     assert_eq!(stored.extra["model_list"][0], "glm-4-air");
 
     // An empty list must not leave an empty array behind.
@@ -2305,7 +2305,7 @@ fn submit_edit_persists_model_list_and_drops_it_when_empty() {
     assert_eq!(app.edit.as_ref().unwrap().model_list, vec!["glm-4-air"]);
     app.edit.as_mut().unwrap().model_list.clear();
     app.submit_edit(&core);
-    let stored = core.db().get(ToolKind::ClaudeCode, "glm").unwrap().unwrap();
+    let stored = core.db().get(ToolKind::Pi, "glm").unwrap().unwrap();
     assert!(stored.extra.get("model_list").is_none());
 }
 
@@ -2313,8 +2313,8 @@ fn submit_edit_persists_model_list_and_drops_it_when_empty() {
 fn model_list_select_visible_skips_the_custom_filter_row() {
     let dir = tempfile::tempdir().unwrap();
     let core = test_core(&dir);
-    add(&core, ToolKind::ClaudeCode, "glm", Some("http://gw:3000"));
-    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    add(&core, ToolKind::Pi, "glm", Some("http://gw:3000"));
+    let mut app = App::new(ToolKind::Pi, &core);
     app.model_probes.insert(
         "glm".into(),
         ModelProbeResult::Models(vec!["glm-4".into(), "glm-4-air".into(), "other".into()]),
@@ -2335,8 +2335,8 @@ fn model_list_select_visible_skips_the_custom_filter_row() {
 fn model_list_commit_fills_a_blank_default_model() {
     let dir = tempfile::tempdir().unwrap();
     let core = test_core(&dir);
-    add(&core, ToolKind::ClaudeCode, "glm", Some("http://gw:3000"));
-    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    add(&core, ToolKind::Pi, "glm", Some("http://gw:3000"));
+    let mut app = App::new(ToolKind::Pi, &core);
     app.model_probes.insert(
         "glm".into(),
         ModelProbeResult::Models(vec!["glm-4".into(), "glm-4-air".into()]),
@@ -2364,6 +2364,116 @@ fn extra_model_list_mirrors_registered_ids_minus_default() {
     let map = serde_json::json!({"models": {"x": {}, "y": {}}});
     assert_eq!(extra_model_list(&map), vec!["x", "y"]);
     assert!(extra_model_list(&serde_json::json!({})).is_empty());
+}
+
+#[test]
+fn single_model_tools_reject_model_list_and_clean_stale_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    for tool in [
+        ToolKind::ClaudeCode,
+        ToolKind::Codex,
+        ToolKind::Aider,
+        ToolKind::Hermes,
+    ] {
+        let mut p = Provider::new("p", tool, Some("http://gw:3000".into()));
+        p.extra = serde_json::json!({"model": "m1", "model_list": ["m1", "m2"]});
+        core.add_provider(p, Some("sk-test")).unwrap();
+
+        let mut app = App::new(tool, &core);
+        app.start_edit();
+        assert!(
+            app.edit.as_ref().unwrap().model_list.is_empty(),
+            "stale model_list must be ignored for {tool}"
+        );
+        assert!(
+            !app.open_model_list(&core),
+            "overlay must stay closed for {tool}"
+        );
+        assert!(app.model_list.is_none(), "{tool}");
+        app.submit_edit(&core);
+        let stored = core.db().get(tool, "p").unwrap().unwrap();
+        assert_eq!(stored.extra["model"], "m1", "{tool}");
+        assert!(
+            stored.extra.get("model_list").is_none(),
+            "stale model_list must be removed for {tool}"
+        );
+
+        app.start_add(&core);
+        assert!(
+            !app.open_model_list(&core),
+            "overlay must stay closed for {tool}"
+        );
+        assert!(app.model_list.is_none(), "{tool}");
+    }
+}
+
+#[test]
+fn single_model_tools_preserve_model_metadata_on_edit() {
+    for tool in [
+        ToolKind::ClaudeCode,
+        ToolKind::Codex,
+        ToolKind::Aider,
+        ToolKind::Hermes,
+    ] {
+        for models in [
+            serde_json::json!({"m1": {"name": "One"}, "m2": {"name": "Two"}}),
+            serde_json::json!([{"id": "m1", "name": "One"}, {"id": "m2", "name": "Two"}]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let core = test_core(&dir);
+            let mut provider = Provider::new("p", tool, Some("http://gw:3000".into()));
+            provider.extra = serde_json::json!({
+                "model": "m1",
+                "model_list": ["m2"],
+                "models": models,
+            });
+            core.add_provider(provider, Some("sk-test")).unwrap();
+            let mut app = App::new(tool, &core);
+
+            app.start_edit();
+            app.submit_edit(&core);
+            let stored = core.db().get(tool, "p").unwrap().unwrap();
+            assert_eq!(stored.extra["models"], models, "{tool}");
+            assert!(stored.extra.get("model_list").is_none(), "{tool}");
+
+            app.start_edit();
+            app.edit.as_mut().unwrap().model.clear();
+            app.submit_edit(&core);
+            let stored = core.db().get(tool, "p").unwrap().unwrap();
+            assert!(stored.extra.get("model").is_none(), "{tool}");
+            assert_eq!(stored.extra["models"], models, "{tool}");
+        }
+    }
+}
+
+#[test]
+fn submit_add_persists_model_list_only_for_native_model_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    for (tool, id, persisted) in [
+        (ToolKind::ClaudeCode, "claude-x", false),
+        (ToolKind::Pi, "pi-x", true),
+    ] {
+        let mut app = App::new(tool, &core);
+        app.start_add(&core);
+        {
+            let add = app.add.as_mut().unwrap();
+            add.id = id.into();
+            add.base_url = "http://gw:3000".into();
+            add.api_key = "sk-test".into();
+            add.model = "m1".into();
+            add.model_list = vec!["m2".into()];
+        }
+        app.submit_input(&core);
+        let stored = core.db().get(tool, id).unwrap().unwrap();
+        assert_eq!(stored.extra["model"], "m1", "{tool}");
+        if persisted {
+            assert_eq!(stored.extra["model_list"][0], "m2", "{tool}");
+        } else {
+            assert!(stored.extra.get("model_list").is_none(), "{tool}");
+        }
+    }
 }
 
 #[test]

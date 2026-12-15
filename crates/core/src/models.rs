@@ -55,6 +55,21 @@ impl ToolKind {
         }
     }
 
+    /// Whether this tool's adapter registers `provider.extra.model_list` with
+    /// its native model picker (Claude Code, Codex, Aider and Hermes are
+    /// single-model and ignore the list).
+    pub fn supports_model_list(&self) -> bool {
+        matches!(
+            self,
+            ToolKind::OpenCode
+                | ToolKind::Pi
+                | ToolKind::OhMyPi
+                | ToolKind::Cline
+                | ToolKind::OpenClaw
+                | ToolKind::Agy
+        )
+    }
+
     /// Human-readable label for UI surfaces (tray menu, pickers).
     pub fn label(&self) -> &'static str {
         match self {
@@ -265,6 +280,22 @@ mod tests {
         }
         assert_eq!(ToolKind::canonical_str("*"), "*");
         assert_eq!(ToolKind::canonical_str("  claude-code  "), "claude");
+    }
+
+    #[test]
+    fn model_list_support_matches_native_adapter_coverage() {
+        for tool in ToolKind::ALL {
+            let expected = matches!(
+                tool,
+                ToolKind::OpenCode
+                    | ToolKind::Pi
+                    | ToolKind::OhMyPi
+                    | ToolKind::Cline
+                    | ToolKind::OpenClaw
+                    | ToolKind::Agy
+            );
+            assert_eq!(tool.supports_model_list(), expected, "{tool}");
+        }
     }
 
     #[test]

@@ -44,8 +44,11 @@ impl App {
     }
 
     /// Open the multi-select list for the add/edit form. Returns false (and
-    /// changes nothing) when neither form is open.
+    /// changes nothing) when neither form is open or the tool is single-model.
     pub fn open_model_list(&mut self, core: &Core) -> bool {
+        if !self.tool.supports_model_list() {
+            return false;
+        }
         let (scope, title, chosen) = if let Some(e) = self.edit.as_ref() {
             (
                 Some(e.provider_id.clone()),

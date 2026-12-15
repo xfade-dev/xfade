@@ -1628,11 +1628,11 @@ fn test_model_list_overlay_shows_ticks_and_hints() {
     let dir = tempfile::tempdir().unwrap();
     let core = test_core(&dir);
     core.add_provider(
-        Provider::new("glm", ToolKind::ClaudeCode, Some("http://gw:3000".into())),
+        Provider::new("glm", ToolKind::Pi, Some("http://gw:3000".into())),
         Some("sk-test"),
     )
     .unwrap();
-    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    let mut app = App::new(ToolKind::Pi, &core);
     app.model_probes.insert(
         "glm".into(),
         crate::tui::app::ModelProbeResult::Models(vec!["glm-4".into(), "glm-4-air".into()]),
@@ -1656,6 +1656,66 @@ fn test_model_list_overlay_shows_ticks_and_hints() {
     );
     assert!(!text.contains("Enter save"), "form keycaps leaked:\n{text}");
     assert!(!text.contains("Esc back"), "form keycaps leaked:\n{text}");
+}
+
+#[test]
+fn single_model_tools_hide_model_list_row_and_ctrl_l_hint() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    for (tool, hide) in [
+        (ToolKind::ClaudeCode, true),
+        (ToolKind::Codex, true),
+        (ToolKind::Aider, true),
+        (ToolKind::Hermes, true),
+        (ToolKind::Pi, false),
+        (ToolKind::OpenCode, false),
+        (ToolKind::OhMyPi, false),
+        (ToolKind::Cline, false),
+        (ToolKind::OpenClaw, false),
+        (ToolKind::Agy, false),
+    ] {
+        core.add_provider(
+            Provider::new("p", tool, Some("http://gw:3000".into())),
+            Some("sk-test"),
+        )
+        .unwrap();
+        for probed in [false, true] {
+            for adding in [false, true] {
+                let mut app = App::new(tool, &core);
+                if probed {
+                    app.model_probes.insert(
+                        "p".into(),
+                        crate::tui::app::ModelProbeResult::Models(vec!["m1".into()]),
+                    );
+                }
+                if adding {
+                    app.start_add(&core);
+                    app.add.as_mut().unwrap().field = AddField::Model;
+                } else {
+                    app.start_edit();
+                    app.edit.as_mut().unwrap().field = EditField::Model;
+                }
+                let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+                terminal.draw(|f| draw(f, &app, &[])).unwrap();
+                let text = buffer_text(&terminal);
+                assert_eq!(
+                    text.contains("Models:"),
+                    !hide,
+                    "{tool}, adding={adding}, probed={probed}:\n{text}"
+                );
+                assert_eq!(
+                    text.contains("[Ctrl+L] multi-model list"),
+                    !hide,
+                    "model field hint for {tool}, adding={adding}, probed={probed}:\n{text}"
+                );
+                assert_eq!(
+                    text.contains("[Ctrl+P] pick"),
+                    probed,
+                    "probed model hint for {tool}, adding={adding}, probed={probed}:\n{text}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
