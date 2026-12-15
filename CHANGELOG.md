@@ -2,6 +2,13 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## v0.19.2 — 2026-12-15
+
+### TUI Model Configuration
+- **fix(tui,core)**: Limit the `Models:` row, `Ctrl+L` multi-select overlay, and `extra.model_list` persistence to tools whose adapters register multiple models: Pi, Oh My Pi, OpenCode, OpenClaw, Antigravity, and Cline. Claude Code, Codex, Aider, and Hermes remain single-model; `Ctrl+P` and probed-model cycling remain available.
+- **fix(tui)**: Remove stale `extra.model_list` on edits for single-model tools without deleting native `extra.models` metadata or configured picker candidates. Preserve deselected-model pruning for supported tools and keep focused form fields visible with the conditional model-list row.
+- **test(tui,core)**: Cover all ten tools' capability flags, add/edit persistence, Model-field hints with and without probes, and array/map model metadata preservation.
+
 ## v0.19.1 — 2026-12-14
 
 ### TUI, Desktop & Core Ergonomics
