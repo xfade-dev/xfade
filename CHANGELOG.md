@@ -2,6 +2,17 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## v0.19.1 — 2026-12-14
+
+### TUI, Desktop & Core Ergonomics
+- **feat(tui,core)**: Added multi-model registration per provider (`extra.model_list`) across Pi, Oh My Pi, OpenCode, OpenClaw, Antigravity, and Cline while keeping `extra.model` as the selected default, along with TUI `Ctrl+L` multi-select model configuration (pruning deselected native `extra.models`) and `Ctrl+P` 4-source single-select model picker (session `/v1/models` probes, saved catalog, recent 2xx responses, and configured IDs) with type-to-filter.
+- **feat(tui,core,gui)**: Added `visible_tools` (`Option<Vec<String>>`) with automatic mode (Claude Code, Codex, and all tools with at least one provider until explicitly saved), `+` overflow indicator, `T` show-tools overlay (`a` to reset to auto, `q`/`Esc` to close, scrollable on short terminals), non-wrapping footer keycaps, shared `Core::default_tool()` startup resolution, and Xfade Desktop `ProvidersPage` tool rail parity (`More (N)` dropdown, `Show / hide tools…`, `Reset to auto`, and lightweight `get_tool_tabs` / `set_tool_tabs` commands).
+
+### Proxy, Adapters & Reliability
+- **fix(proxy)**: Fixed Responses/Anthropic/Gemini SSE streaming conversion edge cases, upstream error-frame passthrough, and upstream idle-timeout tracking.
+- **fix(adapters)**: Preserved and derived client API fields across Pi, Oh My Pi, and OpenClaw adapters, and added Oh My Pi `config.yml` synchronization.
+- **fix(core,deps)**: Improved daemon restart hints, normalized/backfilled model pricing records, and ignored unmaintained `zbus` v5 split advisories (`RUSTSEC-2026-0370`, `RUSTSEC-2026-0371`, `RUSTSEC-2026-0372`) pulled indirectly by `xfade-desktop`.
+
 ## v0.19.0 — 2026-12-13
 
 ### Xfade Desktop Redesign, Windows Support & Lifecycle Hardening

@@ -108,7 +108,7 @@ fn is_valid_yyyymmdd(s: &str) -> bool {
     (2020..=2039).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day)
 }
 
-fn dots_between_digits_to_hyphens(s: &str) -> String {
+pub(crate) fn dots_between_digits_to_hyphens(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     for (i, &b) in bytes.iter().enumerate() {

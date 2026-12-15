@@ -1692,3 +1692,124 @@ fn migrate_v3_normalizes_legacy_tool_ids_and_keeps_fresher_conflict() {
     let reopened = Database::open(&db_path).unwrap();
     assert_eq!(reopened.list_tier_routes(Some("claude")).unwrap().len(), 2);
 }
+
+#[test]
+fn test_backfill_request_and_session_costs_migration() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("xfade.db");
+    let db = Database::open(&db_path).unwrap();
+
+    // Reset schema_migrations v4 to simulate a pre-v4 DB with 0-cost rows
+    {
+        let conn = db.conn();
+        conn.execute("DELETE FROM schema_migrations WHERE version = 4", [])
+            .unwrap();
+    }
+
+    // Insert request logs with cost_usd_micros = 0 for models that previously failed lookup
+    db.insert_request_log(&RequestLog {
+        ts: "2026-12-10T00:00:00Z".into(),
+        endpoint: "chat".into(),
+        model: Some("deepseek-v4-flash".into()),
+        provider_id: "omini".into(),
+        tool: "claude".into(),
+        status: 200,
+        prompt_tokens: 1_000_000,
+        completion_tokens: 1_000_000,
+        cached_prompt_tokens: 0,
+        cache_write_tokens: 0,
+        duration_ms: 100,
+        error: None,
+        session_id: Some("sess-backfill".into()),
+        cost_usd_micros: 0,
+        route_match_status: None,
+        matched_tier: None,
+        match_layer: None,
+    })
+    .unwrap();
+    db.insert_request_log(&RequestLog {
+        ts: "2026-12-10T00:01:00Z".into(),
+        endpoint: "chat".into(),
+        model: Some("glm-5-2-260617".into()),
+        provider_id: "freebuff".into(),
+        tool: "claude".into(),
+        status: 200,
+        prompt_tokens: 1_000_000,
+        completion_tokens: 0,
+        cached_prompt_tokens: 0,
+        cache_write_tokens: 0,
+        duration_ms: 50,
+        error: None,
+        session_id: None,
+        cost_usd_micros: 0,
+        route_match_status: None,
+        matched_tier: None,
+        match_layer: None,
+    })
+    .unwrap();
+    // Already-recorded non-zero cost must never be overwritten
+    db.insert_request_log(&RequestLog {
+        ts: "2026-12-10T00:02:00Z".into(),
+        endpoint: "chat".into(),
+        model: Some("deepseek-v4-flash".into()),
+        provider_id: "omini".into(),
+        tool: "claude".into(),
+        status: 200,
+        prompt_tokens: 1_000_000,
+        completion_tokens: 0,
+        cached_prompt_tokens: 0,
+        cache_write_tokens: 0,
+        duration_ms: 50,
+        error: None,
+        session_id: None,
+        cost_usd_micros: 12345,
+        route_match_status: None,
+        matched_tier: None,
+        match_layer: None,
+    })
+    .unwrap();
+    db.insert_session("sess-backfill", "fp-backfill", "2026-12-10T00:00:00Z", None)
+        .unwrap();
+    db.update_session_progress(
+        "sess-backfill",
+        "claude",
+        "omini",
+        Some("deepseek-v4-flash"),
+        1_000_000,
+        1_000_000,
+        0,
+        "ok",
+        "2026-12-10T00:00:05Z",
+    )
+    .unwrap();
+    drop(db);
+
+    let migrated = Database::open(&db_path).unwrap();
+    let stats = migrated
+        .stats_since("2026-12-01T00:00:00Z", StatsGroupBy::Provider, None)
+        .unwrap();
+    let omini = stats.iter().find(|r| r.group == "omini").unwrap();
+    // 1M in ($0.036 = 36_000) + 1M out ($0.50 = 500_000) + preserved 12_345 = 548_345
+    assert_eq!(omini.cost_usd_micros, 548_345);
+    let freebuff = stats.iter().find(|r| r.group == "freebuff").unwrap();
+    // glm-5-2-260617 -> glm-5.2 ($0.62/1M in = 620_000)
+    assert_eq!(freebuff.cost_usd_micros, 620_000);
+
+    let sess = migrated.get_session("sess-backfill").unwrap().unwrap();
+    assert_eq!(sess.cost_usd_micros, 536_000);
+
+    // Reopening again is a no-op
+    drop(migrated);
+    let reopened = Database::open(&db_path).unwrap();
+    let stats_again = reopened
+        .stats_since("2026-12-01T00:00:00Z", StatsGroupBy::Provider, None)
+        .unwrap();
+    assert_eq!(
+        stats_again
+            .iter()
+            .find(|r| r.group == "omini")
+            .unwrap()
+            .cost_usd_micros,
+        548_345
+    );
+}
