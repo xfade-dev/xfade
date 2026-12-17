@@ -2,6 +2,15 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## v0.19.3 — 2026-12-17
+
+### Security & Reliability
+- **fix(proxy,core)**: Hardened proxy/drain path handling and `W1-6` security/reliability fixes.
+
+### Developer Experience & Governance
+- **chore(dev)**: Added minimal `justfile` (`W2-6`) with `fmt`, `clippy`, `test`, `check`, and `doctor` recipes.
+- **docs(agent)**: Added `AGENTS.md` and `CLAUDE.md` symlinks pointing to `AGENT.md` for unified agent governance.
+
 ## v0.19.2 — 2026-12-15
 
 ### TUI Model Configuration
