@@ -248,7 +248,6 @@ pub(crate) fn cmd_run_instant(tool: ToolKind, opts: RunOpts) -> Result<(), CoreE
         )));
     }
 
-    let plan = xfade_core::launch::launch_plan(&p, key.as_deref())?;
     warn_legacy_wire_api(tool);
     warm_project_map(&core);
 
@@ -261,6 +260,7 @@ pub(crate) fn cmd_run_instant(tool: ToolKind, opts: RunOpts) -> Result<(), CoreE
             xfade_core::sessions::handover::DEFAULT_MAX_DIFF_CHARS,
         );
         let md = brief.to_markdown();
+        let injection = brief.to_injection_xml(None, None);
         let copied = copy_to_clipboard(&md).is_ok();
         eprintln!("╭────────────────────── [xfade] Session Handover ──────────────────────╮");
         if copied {
@@ -273,41 +273,146 @@ pub(crate) fn cmd_run_instant(tool: ToolKind, opts: RunOpts) -> Result<(), CoreE
         match tool {
             ToolKind::ClaudeCode | ToolKind::Codex | ToolKind::OpenCode => {
                 if tool_args.is_empty() {
-                    tool_args.push(format!("Context Handover from previous session:\n\n{md}"));
+                    tool_args.push(injection);
                 } else {
                     let first = &mut tool_args[0];
-                    *first =
-                        format!("Context Handover from previous session:\n\n{md}\n\nTask: {first}");
+                    *first = format!("{injection}\n\n{first}");
                 }
             }
             ToolKind::Aider if !tool_args.iter().any(|a| a == "--message" || a == "-m") => {
-                tool_args.insert(
-                    0,
-                    format!("Context Handover from previous session:\n\n{md}"),
-                );
+                tool_args.insert(0, injection);
                 tool_args.insert(0, "--message".into());
             }
             _ => {}
         }
     }
 
-    let bin = xfade_core::run::resolve_command(xfade_core::run::tool_command(tool));
-    let status = Command::new(&bin)
-        .args(plan.args_prefix())
-        .args(&tool_args)
-        .envs(plan.env().to_vec())
-        .status()
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                CoreError::Io(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!("'{bin}' not found in PATH; is {} installed?", tool.label()),
-                ))
-            } else {
-                e.into()
+    let use_gateway = !opts.direct && !p.is_official();
+    let exit_code = if use_gateway {
+        if let (Some(_), Some(url)) = (&opts.base_url, p.base_url.as_deref()) {
+            if !matches!(core.is_domain_allowed(url), Ok(true)) {
+                let domain = xfade_core::store::db::normalize_domain(url);
+                eprintln!(
+                    "[xfade] warning: --base-url domain '{domain}' is not in the egress whitelist; \
+                     gateway requests will be blocked with 403 (run `xfade egress add {domain}` or pass `--direct`)"
+                );
             }
-        })?;
-    std::process::exit(status.code().unwrap_or(1));
+        }
+        run_instant_via_temp_gateway(&core, tool, &p, key.as_deref(), &tool_args)?
+    } else {
+        let plan = xfade_core::launch::launch_plan(&p, key.as_deref())?;
+        let bin = xfade_core::run::resolve_command(xfade_core::run::tool_command(tool));
+        let status = Command::new(&bin)
+            .args(plan.args_prefix())
+            .args(&tool_args)
+            .envs(plan.env().to_vec())
+            .status()
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    CoreError::Io(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("'{bin}' not found in PATH; is {} installed?", tool.label()),
+                    ))
+                } else {
+                    e.into()
+                }
+            })?;
+        status.code().unwrap_or(1)
+    };
+    std::process::exit(exit_code);
+}
+
+/// Known upstream credential env vars that must not leak into the child when
+/// launching through the temp gateway (parent process may still hold them).
+const UPSTREAM_CREDENTIAL_ENVS: &[&str] = &[
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "OPENAI_API_KEY_CODEX",
+    xfade_core::launch::CODEX_KEY_ENV,
+    "AIDER_OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "XAI_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "MOONSHOT_API_KEY",
+];
+
+fn run_instant_via_temp_gateway(
+    core: &Core,
+    tool: ToolKind,
+    upstream: &Provider,
+    key: Option<&str>,
+    tool_args: &[String],
+) -> Result<i32, CoreError> {
+    use std::process::Command;
+    use xfade_core::proxy::ProxyService;
+
+    let rt = tokio::runtime::Runtime::new().map_err(|e| CoreError::Proxy(format!("rt: {e}")))?;
+
+    let listener = rt
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .map_err(|e| CoreError::Proxy(format!("bind temp gateway: {e}")))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| CoreError::Proxy(format!("temp gateway addr: {e}")))?
+        .port();
+
+    let mut svc = ProxyService::new(core.clone())
+        .with_host_port("127.0.0.1", port)
+        .with_require_client_token(true)
+        .with_instant_route(upstream.clone())
+        .with_drain_budget(std::time::Duration::from_secs(5));
+    if let Some(k) = key {
+        svc = svc.with_secret_override(&upstream.key_ref, k);
+    }
+
+    let local_token = svc
+        .token_manager
+        .get_or_create(tool)
+        .map_err(|e| CoreError::Proxy(format!("temp gateway token: {e}")))?;
+
+    let mut gateway_provider = upstream.clone();
+    gateway_provider.base_url = Some(format!("http://127.0.0.1:{port}"));
+    let plan = xfade_core::launch::launch_plan(&gateway_provider, Some(local_token.as_str()))?;
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let serve_handle = rt.spawn(async move {
+        svc.serve_with_listener_and_shutdown(listener, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    // Brief readiness wait so the child does not race an unbound listener.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+
+    let bin = xfade_core::run::resolve_command(xfade_core::run::tool_command(tool));
+    let mut cmd = Command::new(&bin);
+    cmd.args(plan.args_prefix()).args(tool_args);
+    for name in UPSTREAM_CREDENTIAL_ENVS {
+        cmd.env_remove(name);
+    }
+    for (k, v) in plan.env() {
+        cmd.env(k, v);
+    }
+    let status = cmd.status();
+
+    let _ = shutdown_tx.send(());
+    let _ = rt.block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(5), serve_handle).await
+    });
+
+    match status {
+        Ok(s) => Ok(s.code().unwrap_or(1)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(CoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("'{bin}' not found in PATH; is {} installed?", tool.label()),
+            )))
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Resolve the provider for an instant launch. Order:

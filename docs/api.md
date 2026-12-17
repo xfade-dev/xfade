@@ -65,7 +65,9 @@ xfade project
 xfade self-update
 
 xfade run <provider> --tool <t> [-- <args>...]
-xfade <claude|codex|opencode|pi|omp|aider|cline|hermes|openclaw|agy> [<provider>] [--model M] [--base-url URL] [--key KEY] [-- <args>...]
+xfade <claude|codex|opencode|aider|agy> [<provider>] [--model M] [--base-url URL] [--key KEY] [--direct] [-- <args>...]
+# default: in-process temp gateway + virtual token (no raw key in child env)
+# --direct: legacy raw-key inject; official OAuth providers always skip the gateway
 
 xfade config                       # view global config
 xfade config set <key> <value>     # key: secrets|base_url|model|api|api_key|keychain_allow_all|require_client_token|ttft_timeout_secs|idle_timeout_secs

@@ -283,7 +283,7 @@ async fn aggregate_models(
         let auth_key = if provider.is_official() {
             None
         } else {
-            svc.core.secrets().get(&provider.key_ref).ok()
+            svc.resolve_secret(&provider.key_ref)
         };
         let client = svc.client.clone();
         let hdrs = headers.clone();

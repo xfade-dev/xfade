@@ -99,7 +99,7 @@ pub(super) fn log_request_full(
         let domain = explicit_domain
             .map(|d| d.to_string())
             .unwrap_or_else(|| extract_domain(p.base_url.as_deref().unwrap_or("")));
-        let key_opt = svc.core.secrets().get(&p.key_ref).ok();
+        let key_opt = svc.resolve_secret(&p.key_ref);
         (domain, key_fingerprint(&p, key_opt.as_deref()))
     } else {
         let domain = explicit_domain.map(|d| d.to_string()).unwrap_or_else(|| {

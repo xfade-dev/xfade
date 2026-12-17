@@ -17,6 +17,7 @@ fn status_client() -> Option<&'static Client> {
         return Some(c);
     }
     let built = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_millis(500))
         .build()
         .ok()?;

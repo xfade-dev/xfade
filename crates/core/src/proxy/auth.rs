@@ -46,7 +46,7 @@ use crate::store::tokens::token_matches;
 /// The credential a client presented: `Authorization: Bearer <t>` (OpenAI-style
 /// clients), `x-api-key: <t>` (Anthropic-native clients), or `x-goog-api-key: <t>`
 /// (Google Gemini / Antigravity CLI clients).
-fn presented_token(headers: &HeaderMap) -> Option<&str> {
+fn presented_header_token(headers: &HeaderMap) -> Option<&str> {
     if let Some(t) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -58,6 +58,59 @@ fn presented_token(headers: &HeaderMap) -> Option<&str> {
         .get("x-api-key")
         .or_else(|| headers.get("x-goog-api-key"))
         .and_then(|v| v.to_str().ok())
+}
+
+/// First `key` query parameter, percent-decoded (e.g. Gemini `?key=`).
+fn presented_query_key(uri: &axum::http::Uri) -> Option<String> {
+    let query = uri.query()?;
+    let parsed = reqwest::Url::parse(&format!("http://_/x?{query}")).ok()?;
+    parsed
+        .query_pairs()
+        .find(|(k, _)| k == "key")
+        .map(|(_, v)| v.into_owned())
+}
+
+/// Remove client credential headers and every `key` query parameter.
+fn strip_client_credentials(req: &mut Request) {
+    let headers = req.headers_mut();
+    headers.remove(header::AUTHORIZATION);
+    headers.remove("x-api-key");
+    headers.remove("x-goog-api-key");
+    headers.remove(header::COOKIE);
+    headers.remove(header::PROXY_AUTHORIZATION);
+
+    let uri = req.uri().clone();
+    let Some(query) = uri.query() else {
+        return;
+    };
+    let Ok(parsed) = reqwest::Url::parse(&format!("http://_/x?{query}")) else {
+        return;
+    };
+    let kept: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(k, _)| k != "key")
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let path = uri.path();
+    let new_uri = if kept.is_empty() {
+        path.to_string()
+    } else {
+        let mut tmp = reqwest::Url::parse("http://_/x").expect("static url");
+        {
+            let mut qp = tmp.query_pairs_mut();
+            qp.clear();
+            for (k, v) in &kept {
+                qp.append_pair(k, v);
+            }
+        }
+        match tmp.query() {
+            Some(q) => format!("{path}?{q}"),
+            None => path.to_string(),
+        }
+    };
+    if let Ok(parsed_uri) = new_uri.parse() {
+        *req.uri_mut() = parsed_uri;
+    }
 }
 
 /// Browser-origin defence for loopback-bound listeners.
@@ -98,24 +151,28 @@ pub async fn host_origin_guard(
 }
 
 /// auth_token check middleware: when a token is set, require it as
-/// `Authorization: Bearer <token>` or `x-api-key: <token>`; with
-/// `require_client_token`, only a valid per-tool client token is accepted;
-/// otherwise pass through. Applies to /v1/* and /__xfade/status; /health does not mount this layer.
+/// `Authorization: Bearer <token>`, `x-api-key` / `x-goog-api-key`, or query
+/// `key`; with `require_client_token`, only a valid per-tool client token is
+/// accepted; otherwise pass through. On every accepted request, client
+/// credential headers and query `key` parameters are stripped before the
+/// handler runs. Applies to /v1/* and /__xfade/status; /health does not mount
+/// this layer.
 pub async fn auth_guard(
     State(svc): State<Arc<ProxyService>>,
     mut req: Request,
     next: Next,
 ) -> Response {
-    let presented = presented_token(req.headers());
+    let header_tok = presented_header_token(req.headers()).map(str::to_owned);
+    let query_tok = presented_query_key(req.uri());
+    // Header credentials take priority over query `key` when both are present.
+    let presented = header_tok.as_deref().or(query_tok.as_deref());
+
+    let mut identity: Option<ClientIdentity> = None;
     if let Some(tok) = presented {
         if let Some(tool) = svc.token_manager.validate(tok) {
-            req.extensions_mut().insert(ClientIdentity(tool));
-            req.headers_mut().remove(header::AUTHORIZATION);
-            req.headers_mut().remove("x-api-key");
-            req.headers_mut().remove("x-goog-api-key");
-            return next.run(req).await;
-        }
-        if tok.starts_with("xfade-local-") {
+            identity = Some(ClientIdentity(tool));
+        } else if tok.starts_with("xfade-local-") {
+            // Invalid virtual tokens must not fall back to a query key.
             return (
                 StatusCode::UNAUTHORIZED,
                 "unauthorized: invalid client token",
@@ -123,24 +180,100 @@ pub async fn auth_guard(
                 .into_response();
         }
     }
-    if let Some(token) = &svc.auth_token {
-        let ok = presented.is_some_and(|p| token_matches(token, p));
-        if !ok {
-            return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+
+    if identity.is_none() {
+        if let Some(token) = &svc.auth_token {
+            let ok = presented.is_some_and(|p| token_matches(token, p));
+            if !ok {
+                return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+            }
+        } else if svc.require_client_token {
+            return (
+                StatusCode::UNAUTHORIZED,
+                "unauthorized: a valid xfade client token is required (run `xfade use`)",
+            )
+                .into_response();
         }
-    } else if svc.require_client_token {
-        return (
-            StatusCode::UNAUTHORIZED,
-            "unauthorized: a valid xfade client token is required (run `xfade use`)",
-        )
-            .into_response();
     }
+
+    if let Some(id) = identity {
+        req.extensions_mut().insert(id);
+    }
+    strip_client_credentials(&mut req);
     next.run(req).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn credentials_are_stripped_for_all_accepted_auth_modes() {
+        use axum::{middleware::from_fn_with_state, routing::get, Router};
+        use tower::ServiceExt;
+
+        for mode in ["permissive", "virtual", "static", "query"] {
+            let dir = tempfile::tempdir().unwrap();
+            let core = crate::proxy::testsupport::test_core(&dir, &[]);
+            let mut svc = ProxyService::new(core);
+            let token = svc.token_manager.get_or_create(ToolKind::Agy).unwrap();
+            if mode == "static" {
+                svc = svc.with_auth_token(Some("static-secret".into()));
+            } else if mode != "permissive" {
+                svc = svc.with_require_client_token(true);
+            }
+            let credential = match mode {
+                "virtual" | "query" => token.as_str(),
+                "static" => "static-secret",
+                _ => "unrecognized-client-secret",
+            };
+            let captured = Arc::new(std::sync::Mutex::new(None));
+            let sink = captured.clone();
+            let app = Router::new()
+                .route(
+                    "/test",
+                    get(move |req: Request| async move {
+                        *sink.lock().unwrap() = Some((
+                            req.headers().clone(),
+                            req.uri().clone(),
+                            req.extensions().get::<ClientIdentity>().copied(),
+                        ));
+                        StatusCode::OK
+                    }),
+                )
+                .layer(from_fn_with_state(Arc::new(svc), auth_guard));
+            let mut request = Request::builder()
+                .uri(format!(
+                    "/test?%6bey={credential}&key=second-secret&alt=sse"
+                ))
+                .header("cookie", "private-cookie")
+                .header("proxy-authorization", "private-proxy")
+                .header("x-custom", "keep-me");
+            if mode != "query" {
+                request = request.header("x-goog-api-key", credential);
+            }
+            let response = app
+                .oneshot(request.body(axum::body::Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{mode}");
+            let (headers, uri, identity) = captured.lock().unwrap().take().unwrap();
+            for header in [
+                "authorization",
+                "x-api-key",
+                "x-goog-api-key",
+                "cookie",
+                "proxy-authorization",
+            ] {
+                assert!(!headers.contains_key(header), "{mode}: {header}");
+            }
+            assert_eq!(uri.query(), Some("alt=sse"), "{mode}");
+            assert_eq!(headers["x-custom"], "keep-me");
+            if mode == "virtual" || mode == "query" {
+                assert_eq!(identity, Some(ClientIdentity(ToolKind::Agy)));
+            }
+        }
+    }
 
     #[test]
     fn loopback_detection() {

@@ -43,15 +43,15 @@ CONFIGURATION & ASSETS:
   backup       Backup management
 
 TOOL LAUNCHERS (Zero-config instant run):
-  claude       Launch Claude Code with a provider injected via env
-  codex        Launch Codex — config overrides via `-c` + key via env
-  opencode     Launch OpenCode — inline OPENCODE_CONFIG_CONTENT
-  aider        Launch Aider with a provider injected via env
+  claude       Launch Claude Code via in-process gateway (--direct: raw key)
+  codex        Launch Codex via in-process gateway (--direct: raw key)
+  opencode     Launch OpenCode via in-process gateway (--direct: raw key)
+  aider        Launch Aider via in-process gateway (--direct: raw key)
   pi, omp      Launch Pi / Oh My Pi
   cline        Launch Cline
   hermes       Launch Hermes Agent
   openclaw     Launch OpenClaw
-  agy          Launch Antigravity CLI with inline `--settings` + env
+  agy          Launch Antigravity via in-process gateway (--direct: raw key)
 
 GENERAL:
   self-update  Update xfade to the latest GitHub release
@@ -289,11 +289,11 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         cmd: Option<PricingCmd>,
     },
-    /// Launch Claude Code with a provider injected via env (instant `run`)
+    /// Launch Claude Code via in-process gateway (instant `run`; `--direct` for raw key)
     Claude(RunOpts),
-    /// Launch Codex — config overrides via `-c` + key via env (instant `run`)
+    /// Launch Codex via in-process gateway (instant `run`; `--direct` for raw key)
     Codex(RunOpts),
-    /// Launch OpenCode — inline OPENCODE_CONFIG_CONTENT (instant `run`)
+    /// Launch OpenCode via in-process gateway (instant `run`; `--direct` for raw key)
     #[command(name = "opencode")]
     OpenCode(RunOpts),
     /// Launch Pi — config-file tool, instant launch unsupported (see `xfade use`)
@@ -301,7 +301,7 @@ pub(crate) enum Cmd {
     /// Launch Oh My Pi — config-file tool, instant launch unsupported (see `xfade use`)
     #[command(name = "omp", alias = "oh-my-pi")]
     OhMyPi(RunOpts),
-    /// Launch Aider with a provider injected via env (instant `run`)
+    /// Launch Aider via in-process gateway (instant `run`; `--direct` for raw key)
     Aider(RunOpts),
     /// Launch Cline — config-file tool, instant launch unsupported (see `xfade use`)
     Cline(RunOpts),
@@ -310,13 +310,13 @@ pub(crate) enum Cmd {
     /// Launch OpenClaw — config-file tool, instant launch unsupported (see `xfade use`)
     #[command(name = "openclaw")]
     OpenClaw(RunOpts),
-    /// Launch Antigravity CLI with inline `--settings` + Gemini env (instant `run`)
+    /// Launch Antigravity via in-process gateway (instant `run`; `--direct` for raw key)
     #[command(name = "agy", alias = "antigravity")]
     Agy(RunOpts),
 }
 
 /// Instant-launch options for the per-tool subcommands:
-/// `xfade <tool> [name] [--model m] [--base-url u] [--key k] [-- <args>]`.
+/// `xfade <tool> [name] [--model m] [--base-url u] [--key k] [--direct] [-- <args>]`.
 #[derive(clap::Args)]
 pub(crate) struct RunOpts {
     /// Provider or preset name; omit to launch the tool's active provider
@@ -330,6 +330,9 @@ pub(crate) struct RunOpts {
     /// API key (stored key first, then the global key)
     #[arg(long)]
     pub(crate) key: Option<String>,
+    /// Bypass the local gateway and inject the raw upstream key (legacy)
+    #[arg(long)]
+    pub(crate) direct: bool,
     /// Capture and copy handover context from the previous session into clipboard
     #[arg(long)]
     pub(crate) handover: bool,

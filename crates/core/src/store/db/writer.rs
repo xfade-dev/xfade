@@ -83,12 +83,21 @@ impl Database {
     /// Block until every write queued so far has been applied. Cheap (no-op)
     /// when nothing was ever queued.
     pub fn flush_writes(&self) {
+        let _ = self.flush_writes_with_timeout(FLUSH_TIMEOUT);
+    }
+
+    /// Like [`Self::flush_writes`], but with an explicit budget. Returns `false`
+    /// if the writer did not acknowledge within `budget` (best-effort; does not
+    /// claim zero loss under lock contention).
+    pub fn flush_writes_with_timeout(&self, budget: Duration) -> bool {
         let Some(Some(tx)) = self.writer.tx.get() else {
-            return;
+            return true;
         };
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
         if tx.send(Msg::Flush(ack_tx)).is_ok() {
-            let _ = ack_rx.recv_timeout(FLUSH_TIMEOUT);
+            ack_rx.recv_timeout(budget).is_ok()
+        } else {
+            true
         }
     }
 }

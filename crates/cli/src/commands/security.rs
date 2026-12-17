@@ -148,8 +148,10 @@ pub(crate) fn cmd_doctor(core: &Core, fix: bool, strict: bool) -> Result<(), Cor
 
     println!();
     println!("Install & Runtime Health:");
+    let mut had_runtime_warn = false;
     match std::env::current_exe() {
         Ok(exe) if is_homebrew_install(&exe) => {
+            had_runtime_warn = true;
             println!(
                 "  [WARN] binary {} is Homebrew-managed; use `brew upgrade xfade`, not `xfade self-update`",
                 exe.display()
@@ -159,6 +161,7 @@ pub(crate) fn cmd_doctor(core: &Core, fix: bool, strict: bool) -> Result<(), Cor
             println!("  [PASS] binary {} is not Homebrew-managed", exe.display());
         }
         Err(_) => {
+            had_runtime_warn = true;
             println!("  [WARN] could not resolve the current executable path");
         }
     }
@@ -175,9 +178,11 @@ pub(crate) fn cmd_doctor(core: &Core, fix: bool, strict: bool) -> Result<(), Cor
                 println!("  [PASS] daemon v{v} matches CLI v{cli_version}");
             }
             Some(v) => {
+                had_runtime_warn = true;
                 println!("  [WARN] daemon v{v} != CLI v{cli_version}; run `xfade serve restart`");
             }
             None => {
+                had_runtime_warn = true;
                 println!(
                     "  [WARN] daemon on port {} did not report a version (older build); run `xfade serve restart`",
                     cfg.port
@@ -197,6 +202,7 @@ pub(crate) fn cmd_doctor(core: &Core, fix: bool, strict: bool) -> Result<(), Cor
                 .filter(|l| l.contains("waiting on the OS keychain"))
                 .count();
             if wait_count > 0 {
+                had_runtime_warn = true;
                 println!(
                     "  [WARN] serve.log recorded {wait_count} OS keychain wait(s); run `xfade doctor --fix` then `xfade serve restart`"
                 );
@@ -204,14 +210,31 @@ pub(crate) fn cmd_doctor(core: &Core, fix: bool, strict: bool) -> Result<(), Cor
         }
     }
 
-    if strict && report.overall_trust != xfade_core::security::TrustState::Guarded {
-        return Err(CoreError::ConfigParse {
-            path: "doctor".into(),
-            msg: format!(
-                "strict mode failed: trust status is {} (expected GUARDED)",
-                report.overall_trust
-            ),
-        });
+    if strict {
+        let mut failing: Vec<String> = report
+            .checks
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c.status,
+                    xfade_core::security::CheckStatus::Warn
+                        | xfade_core::security::CheckStatus::Fail
+                )
+            })
+            .map(|c| c.name.clone())
+            .collect();
+        if report.overall_trust != xfade_core::security::TrustState::Guarded {
+            failing.push(format!("overall trust {}", report.overall_trust));
+        }
+        if had_runtime_warn {
+            failing.push("runtime health".into());
+        }
+        if !failing.is_empty() {
+            return Err(CoreError::ConfigParse {
+                path: "doctor".into(),
+                msg: format!("strict mode failed: {}", failing.join(", ")),
+            });
+        }
     }
 
     Ok(())
@@ -382,6 +405,7 @@ pub(crate) fn cmd_status(core: &Core) -> Result<(), CoreError> {
         {
             daemon_circuits = rt.block_on(async move {
                 let client = reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
                     .timeout(std::time::Duration::from_millis(500))
                     .build()
                     .ok()?;

@@ -860,6 +860,33 @@ async fn circuit_opens_after_threshold_and_skips() {
 }
 
 #[tokio::test]
+async fn upstream_redirects_never_reach_the_target() {
+    for status in [301, 302, 303, 307, 308] {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = MockUpstream::spawn().await;
+        let target = MockUpstream::spawn().await;
+        let location = format!("{}/v1/chat/completions", target.url());
+        upstream.respond_with_headers(status, &[("location", &location)], "redirect");
+        let core = test_core(&dir, &[("primary", &upstream.url(), "route-secret")]);
+        core.db()
+            .set_routes(&["primary".into()], None, "chat")
+            .unwrap();
+        let url = spawn_service(ProxyService::new(core)).await;
+        let (code, _) =
+            http_post_json(&url, "/v1/chat/completions", "{}", "Bearer client-secret").await;
+        assert!(
+            code >= 400,
+            "redirect {status} must not count as success: {code}"
+        );
+        assert_eq!(target.call_count().await, 0, "followed {status}");
+        assert_eq!(
+            upstream.last_request().await.authorization,
+            "Bearer route-secret"
+        );
+    }
+}
+
+#[tokio::test]
 async fn serve_with_shutdown_stops_and_releases_port() {
     let dir = tempfile::tempdir().unwrap();
     let core = test_core(&dir, &[]);
@@ -3475,4 +3502,234 @@ async fn test_pi_glm_model_hits_matrix_authoritative_tier_route() {
     assert_eq!(logs[0].route_match_status.as_deref(), Some("matched"));
     assert_eq!(logs[0].matched_tier.as_deref(), Some("balanced"));
     assert_eq!(logs[0].match_layer.as_deref(), Some("tier"));
+}
+
+#[tokio::test]
+async fn instant_pin_routing_state_ignores_db_route_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(
+        &dir,
+        &[
+            ("pinned", "https://upstream.example/v1", "sk-pin"),
+            ("other", "https://other.example/v1", "sk-other"),
+        ],
+    );
+    // Shared DB routes point at a different provider — pin must ignore this.
+    core.db()
+        .set_routes(&["other".into()], Some("db-model"), "chat")
+        .unwrap();
+    core.db().set_smart_enabled(true).unwrap();
+    core.db().set_routing_v2_exec_enabled(true).unwrap();
+
+    let mut pinned = crate::models::Provider::new(
+        "pinned",
+        crate::models::ToolKind::Codex,
+        Some("https://upstream.example/v1".into()),
+    );
+    pinned.extra = serde_json::json!({"model": "pin-model"});
+    pinned.protocol = crate::models::ProviderProtocol::Chat;
+
+    let svc = ProxyService::new(core.clone()).with_instant_route(pinned);
+    let state = svc.routing_state();
+
+    assert_eq!(state.providers.len(), 1);
+    assert_eq!(state.providers[0].id, "pinned");
+    assert!(!state.smart_enabled);
+    assert!(!state.routing_v2_exec);
+    assert!(state.tier_routes.is_empty());
+    assert!(state.model_routes.is_empty());
+    assert!(state.overrides.is_empty());
+
+    let routes = state
+        .effective_routes_for_tool(Some(crate::models::ToolKind::Codex))
+        .expect("pinned tool routes");
+    assert_eq!(routes.0, vec!["pinned".to_string()]);
+    assert_eq!(routes.1.as_deref(), Some("pin-model"));
+    assert_eq!(routes.2, "chat");
+
+    // Mutate DB after pin: routing_state must stay frozen.
+    core.db()
+        .set_routes(&["other".into()], Some("after"), "responses")
+        .unwrap();
+    let again = svc.routing_state();
+    assert_eq!(again.providers.len(), 1);
+    assert_eq!(again.providers[0].id, "pinned");
+    assert_eq!(
+        again
+            .effective_routes_for_tool(Some(crate::models::ToolKind::Codex))
+            .unwrap()
+            .0,
+        vec!["pinned".to_string()]
+    );
+}
+
+#[test]
+fn resolve_secret_prefers_in_memory_override() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir, &[("yy", "https://up.example/v1", "sk-vault")]);
+    let p = core
+        .list(Some(crate::models::ToolKind::Codex))
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == "yy")
+        .unwrap();
+
+    let svc = ProxyService::new(core).with_secret_override(&p.key_ref, "sk-override");
+    assert_eq!(
+        svc.resolve_secret(&p.key_ref).as_deref(),
+        Some("sk-override")
+    );
+    assert_eq!(svc.resolve_secret("missing-ref"), None);
+}
+
+#[tokio::test]
+async fn instant_temp_gateway_forwards_with_override_and_enforces_egress() {
+    let dir = tempfile::tempdir().unwrap();
+    let up = MockUpstream::spawn().await;
+    up.respond_with(
+        200,
+        r#"{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+    );
+    let decoy = MockUpstream::spawn().await;
+
+    let core = test_core(&dir, &[("decoy", &decoy.url(), "sk-decoy")]);
+    core.db()
+        .set_routes(&["decoy".into()], None, "chat")
+        .unwrap();
+
+    let mut pinned =
+        crate::models::Provider::new("pinned-one", crate::models::ToolKind::Aider, Some(up.url()));
+    pinned.protocol = crate::models::ProviderProtocol::Chat;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let key_ref = pinned.key_ref.clone();
+    let svc = ProxyService::new(core.clone())
+        .with_host_port("127.0.0.1", port)
+        .with_require_client_token(true)
+        .with_instant_route(pinned)
+        .with_secret_override(key_ref, "sk-override-key")
+        .with_drain_budget(std::time::Duration::from_secs(1));
+    let token = svc
+        .token_manager
+        .get_or_create(crate::models::ToolKind::Aider)
+        .unwrap();
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        svc.serve_with_listener_and_shutdown(listener, async move {
+            let _ = rx.await;
+        })
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let (code, body) = http_post_json(
+        &format!("http://127.0.0.1:{port}"),
+        "/v1/chat/completions",
+        r#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#,
+        &format!("Bearer {token}"),
+    )
+    .await;
+    assert_eq!(code, 200, "temp gateway forward failed: {body}");
+    assert_eq!(
+        up.last_request().await.authorization,
+        "Bearer sk-override-key"
+    );
+    assert_eq!(decoy.call_count().await, 0);
+
+    let _ = tx.send(());
+    handle.await.unwrap().unwrap();
+
+    // Off-whitelist non-loopback domain pinned in memory must still be blocked by egress.
+    let mut blocked = crate::models::Provider::new(
+        "off-whitelist",
+        crate::models::ToolKind::Aider,
+        Some("https://blocked-override.invalid/v1".into()),
+    );
+    blocked.protocol = crate::models::ProviderProtocol::Chat;
+    let blocked_ref = blocked.key_ref.clone();
+    let svc2 = ProxyService::new(core)
+        .with_require_client_token(true)
+        .with_instant_route(blocked)
+        .with_secret_override(blocked_ref, "sk-secret");
+    let url2 = spawn_service(svc2).await;
+    let (code2, body2) = http_post_json(
+        &url2,
+        "/v1/chat/completions",
+        r#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#,
+        &format!("Bearer {token}"),
+    )
+    .await;
+    assert_eq!(code2, 403, "{body2}");
+    assert!(body2.contains("xfade_egress_blocked"), "{body2}");
+}
+
+#[tokio::test]
+async fn instant_temp_gateways_stay_isolated_under_concurrency() {
+    let dir = tempfile::tempdir().unwrap();
+    let up_a = MockUpstream::spawn().await;
+    let up_b = MockUpstream::spawn().await;
+    up_a.respond_with(
+        200,
+        r#"{"id":"a","usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+    );
+    up_b.respond_with(
+        200,
+        r#"{"id":"b","usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+    );
+
+    let core = test_core(&dir, &[]);
+    let mut prov_a =
+        crate::models::Provider::new("prov-a", crate::models::ToolKind::Codex, Some(up_a.url()));
+    prov_a.protocol = crate::models::ProviderProtocol::Chat;
+    let mut prov_b =
+        crate::models::Provider::new("prov-b", crate::models::ToolKind::Codex, Some(up_b.url()));
+    prov_b.protocol = crate::models::ProviderProtocol::Chat;
+
+    let ref_a = prov_a.key_ref.clone();
+    let ref_b = prov_b.key_ref.clone();
+    let svc_a = ProxyService::new(core.clone())
+        .with_require_client_token(true)
+        .with_instant_route(prov_a)
+        .with_secret_override(ref_a, "sk-a");
+    let svc_b = ProxyService::new(core)
+        .with_require_client_token(true)
+        .with_instant_route(prov_b)
+        .with_secret_override(ref_b, "sk-b");
+
+    let tok_a = svc_a
+        .token_manager
+        .get_or_create(crate::models::ToolKind::Codex)
+        .unwrap();
+    let tok_b = svc_b
+        .token_manager
+        .get_or_create(crate::models::ToolKind::Codex)
+        .unwrap();
+
+    let url_a = spawn_service(svc_a).await;
+    let url_b = spawn_service(svc_b).await;
+    let auth_a = format!("Bearer {tok_a}");
+    let auth_b = format!("Bearer {tok_b}");
+
+    let ((ca, _), (cb, _)) = tokio::join!(
+        http_post_json(
+            &url_a,
+            "/v1/chat/completions",
+            r#"{"model":"m","messages":[]}"#,
+            &auth_a,
+        ),
+        http_post_json(
+            &url_b,
+            "/v1/chat/completions",
+            r#"{"model":"m","messages":[]}"#,
+            &auth_b,
+        ),
+    );
+    assert_eq!(ca, 200);
+    assert_eq!(cb, 200);
+    assert_eq!(up_a.last_request().await.authorization, "Bearer sk-a");
+    assert_eq!(up_b.last_request().await.authorization, "Bearer sk-b");
+    assert_eq!(up_a.call_count().await, 1);
+    assert_eq!(up_b.call_count().await, 1);
 }

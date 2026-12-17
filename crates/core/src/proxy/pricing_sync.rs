@@ -146,6 +146,7 @@ pub async fn sync_pricing_catalog(db: &Database, url: Option<&str>) -> Result<Sy
     }
 
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .map_err(|e| CoreError::Proxy(format!("failed to initialize HTTP client: {e}")))?;

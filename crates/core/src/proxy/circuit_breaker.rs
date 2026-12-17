@@ -329,6 +329,18 @@ impl CircuitBreaker {
         p.record_failure(&self.config);
     }
 
+    /// Restore a provider into `Open` with a previously recorded failure count
+    /// and `opened_at` timestamp (so remaining cooldown is preserved across
+    /// restarts). Probe reservation is always cleared.
+    pub fn restore_open(&self, provider_id: &str, fails: u32, opened_at_secs: i64) {
+        let p = self.get_or_create(provider_id);
+        p.consecutive_failures.store(fails, Ordering::Release);
+        p.opened_at_secs.store(opened_at_secs, Ordering::Release);
+        p.consecutive_successes.store(0, Ordering::Release);
+        p.probe_in_flight.store(false, Ordering::Release);
+        p.state.store(STATE_OPEN, Ordering::Release);
+    }
+
     /// Inspect the current `CircuitState` for `provider_id` without mutating state.
     pub fn state(&self, provider_id: &str) -> CircuitState {
         if let Ok(map) = self.providers.read() {
@@ -736,6 +748,29 @@ mod tests {
 
         // Next probe is now admitted
         assert!(cb.allow_request("p-probe"));
+    }
+
+    #[test]
+    fn restore_open_preserves_remaining_cooldown() {
+        let cb = CircuitBreaker::new(CircuitBreakerConfig {
+            failure_threshold: 5,
+            success_threshold: 1,
+            timeout_seconds: 15,
+            error_rate_threshold: 0.9,
+            min_requests: 20,
+        });
+        let now = now_secs();
+        // 10s of a 15s cooldown already elapsed → ~5s remaining, not a fresh 15s.
+        let opened_at = now - 10;
+        cb.restore_open("restored-p", 5, opened_at);
+        assert_eq!(cb.state("restored-p"), CircuitState::Open);
+        assert_eq!(cb.consecutive_failures("restored-p"), 5);
+        assert!(!cb.allow_request("restored-p"));
+        let rem = cb.remaining_cooldown_secs("restored-p").expect("open");
+        assert!(
+            (3..=5).contains(&rem),
+            "remaining cooldown should be ~5s, got {rem} (must not reset to full 15s)"
+        );
     }
 
     #[test]

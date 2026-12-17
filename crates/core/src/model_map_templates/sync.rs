@@ -316,6 +316,7 @@ pub async fn sync_model_map_templates_with_db(
     }
 
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .map_err(|e| {

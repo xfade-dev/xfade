@@ -19,7 +19,7 @@ keyring = { workspace = true }
 toml = { workspace = true }
 serde_yaml = { workspace = true }
 dirs = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
 axum = { workspace = true }
 reqwest = { workspace = true }
 futures = { workspace = true }
