@@ -33,6 +33,10 @@ redact-check:
 check-win:
     CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc AR_x86_64_pc_windows_gnu=x86_64-w64-mingw32-ar cargo check -p xfade --target x86_64-pc-windows-gnu
 
+# Clean build artifacts
+clean:
+    cargo clean
+
 # Pre-release verification
 preflight: check
     @test -z "$(git status --porcelain)" || (echo "ERROR: working tree is dirty" && exit 1)

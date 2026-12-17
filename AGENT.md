@@ -4,10 +4,7 @@ Guidance for AI agents working on this repository.
 
 ## What this is
 
-xfade is a terminal AI-context control plane: it switches API providers between
-AI coding tools (Claude Code / Codex / OpenCode / Pi / Oh My Pi / Aider / Cline /
-Hermes Agent / OpenClaw) and exposes a local proxy with OpenAI/Anthropic-compatible
-endpoints, failover routing, protocol conversion, and a resident daemon.
+xfade is a local model gateway for AI coding tools (Claude Code / Codex / OpenCode / Pi / Oh My Pi / Aider / Cline / Hermes Agent / OpenClaw / Antigravity): it switches API providers without exposing bare keys in tool configs and exposes a local proxy with OpenAI/Anthropic-compatible endpoints, failover routing, protocol conversion, and a resident daemon.
 
 Rust workspace, single binary (`xfade` CLI) + optional Tauri GUI.
 
@@ -27,6 +24,9 @@ homebrew/          # formula template (mirrored to the standalone tap repo)
 
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"   # rustup toolchain may not be on PATH
+just check                             # fmt-check + clippy + headless tests (XFADE_SECRETS=file)
+just preflight                         # check + clean working tree + version sync
+just clean                             # clean Cargo build artifacts
 cargo build --release -p xfade         # binary at target/release/xfade
 cargo test                             # full test suite
 cargo clippy --all-targets --workspace -- -D warnings
