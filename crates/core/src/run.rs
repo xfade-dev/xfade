@@ -13,6 +13,7 @@
 
 use crate::adapters::agy::agy_env_pairs;
 use crate::adapters::claude_code::claude_env_pairs;
+use crate::adapters::client_base_url;
 use crate::error::{CoreError, Result};
 use crate::models::{Provider, ToolKind};
 
@@ -113,7 +114,10 @@ pub fn run_env(provider: &Provider, api_key: Option<&str>) -> Result<Vec<(String
                     "AIDER_OPENAI_API_KEY".to_string(),
                     api_key.unwrap_or_default().to_string(),
                 ),
-                ("AIDER_OPENAI_API_BASE".to_string(), base_url.to_string()),
+                (
+                    "AIDER_OPENAI_API_BASE".to_string(),
+                    client_base_url(base_url, "openai-completions"),
+                ),
             ];
             if let Some(m) = provider.extra.get("model").and_then(|v| v.as_str()) {
                 let m = if m.contains('/') {
@@ -303,6 +307,17 @@ mod tests {
         let env = run_env(&p, Some("sk")).unwrap();
         let model = env.iter().find(|(k, _)| k == "AIDER_MODEL").unwrap();
         assert_eq!(model.1, "openai/deepseek-chat");
+    }
+
+    #[test]
+    fn aider_bare_host_appends_v1() {
+        // LiteLLM requests `{api_base}/chat/completions`; bare hosts (such as
+        // the local temp gateway) must carry `/v1`.
+        let p = Provider::new("gw", ToolKind::Aider, Some("http://127.0.0.1:24860".into()));
+        let env = run_env(&p, Some("xfade-local-aider-1")).unwrap();
+        assert!(env
+            .iter()
+            .any(|(k, v)| { k == "AIDER_OPENAI_API_BASE" && v == "http://127.0.0.1:24860/v1" }));
     }
 
     #[test]

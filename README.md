@@ -179,6 +179,7 @@ Reproducible Criterion microbenchmarks run on local loopback:
 # Provider Management
 xfade add <id> --tool <t> [--protocol chat|messages|responses] [--base-url URL] [--key KEY]
 xfade use <id> --tool <t> [--direct]      # switch provider (default: zero-raw-key gateway)
+xfade claude [name] [--direct]            # instant launch via in-process gateway
 xfade ls [--tool <t>]                     # list configured providers & active state
 xfade current                             # show active provider for each tool
 

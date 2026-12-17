@@ -295,7 +295,7 @@ where
         .and_then(|t| svc.core.db().get(t, route_id).ok().flatten())
     {
         let domain = extract_domain(p.base_url.as_deref().unwrap_or(""));
-        let key_opt = svc.core.secrets().get(&p.key_ref).ok();
+        let key_opt = svc.resolve_secret(&p.key_ref);
         (domain, key_fingerprint(&p, key_opt.as_deref()))
     } else {
         ("unknown".to_string(), format!("ref:{route_id}#unknown"))

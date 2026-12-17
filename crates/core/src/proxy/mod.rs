@@ -74,6 +74,13 @@ pub struct ProxyService {
     pub require_client_token: bool,
     pub host: String,
     pub port: u16,
+    /// Max time from shutdown signal to forced exit (incl. flush). Tests may shorten.
+    pub drain_budget: std::time::Duration,
+    /// When set, `routing_state()` returns a frozen single-provider snapshot
+    /// (used by `xfade <tool>` in-process temp gateways).
+    instant_route: Option<crate::models::Provider>,
+    /// In-memory secrets that shadow the vault for this process only.
+    secret_overrides: HashMap<String, String>,
     /// Static-order planner (Smart Fader off).
     pub default_router: Arc<dyn crate::router::Router>,
     /// Intent-aware tiered planner (Smart Fader on).
@@ -112,14 +119,15 @@ impl HealthSnapshot {
 impl ProxyService {
     pub fn new(core: Core) -> Self {
         let circuit_breaker = Arc::new(CircuitBreaker::default());
-        // Restore persisted circuit state from database on startup.
+        // Restore persisted circuit state from database on startup without
+        // resetting opened_at (which would extend the cooldown).
         if let Ok(circuits) = core.db().load_circuits() {
             let now = now_secs();
+            let timeout = circuit_breaker.config().timeout_seconds as i64;
             for (id, c) in circuits {
                 if c.is_open(now) {
-                    for _ in 0..c.fails.max(FAIL_THRESHOLD) {
-                        circuit_breaker.record_failure(&id);
-                    }
+                    let opened_at = c.cooldown_until_secs - timeout;
+                    circuit_breaker.restore_open(&id, c.fails.max(FAIL_THRESHOLD), opened_at);
                 } else {
                     let _ = core.db().delete_circuit(&id);
                 }
@@ -129,6 +137,7 @@ impl ProxyService {
         let require_client_token = cfg.require_client_token;
         let timeouts = robustness::TimeoutConfig::from_config(&cfg);
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(timeouts.connect_timeout)
             .pool_max_idle_per_host(4)
             .build()
@@ -152,6 +161,9 @@ impl ProxyService {
             require_client_token,
             host: "127.0.0.1".to_string(),
             port: 0,
+            drain_budget: router::DRAIN_BUDGET,
+            instant_route: None,
+            secret_overrides: HashMap::new(),
             default_router: Arc::new(crate::router::DefaultRouter),
             smart_router: Arc::new(crate::router::SmartRouter::default()),
             health_cache: Mutex::new(HealthSnapshot::default()),
@@ -164,6 +176,9 @@ impl ProxyService {
     /// `(PRAGMA data_version, Database::routing_gen())` changes (or when
     /// `XFADE_ROUTING_CACHE=0` is set for diagnostics).
     pub fn routing_state(&self) -> Arc<crate::router::state::RoutingState> {
+        if let Some(pinned) = &self.instant_route {
+            return Arc::new(pinned_routing_state(pinned));
+        }
         let bypass = std::env::var_os("XFADE_ROUTING_CACHE").is_some_and(|v| v == "0");
         let cur_key = (
             self.core.db().data_version().unwrap_or(0),
@@ -190,6 +205,14 @@ impl ProxyService {
             *guard = Arc::new(fresh);
         }
         Arc::clone(&guard)
+    }
+
+    /// Look up an upstream secret, preferring process-local overrides.
+    pub fn resolve_secret(&self, key_ref: &str) -> Option<String> {
+        if let Some(v) = self.secret_overrides.get(key_ref) {
+            return Some(v.clone());
+        }
+        self.core.secrets().get(key_ref).ok()
     }
 
     /// Pick the active router from the cached routing snapshot.
@@ -268,6 +291,26 @@ impl ProxyService {
         self
     }
 
+    pub fn with_drain_budget(mut self, budget: std::time::Duration) -> Self {
+        self.drain_budget = budget;
+        self
+    }
+
+    /// Pin this service to a single in-memory provider/route (no DB writes).
+    pub fn with_instant_route(mut self, provider: crate::models::Provider) -> Self {
+        self.instant_route = Some(provider);
+        self
+    }
+
+    pub fn with_secret_override(
+        mut self,
+        key_ref: impl Into<String>,
+        secret: impl Into<String>,
+    ) -> Self {
+        self.secret_overrides.insert(key_ref.into(), secret.into());
+        self
+    }
+
     pub fn circuit_open(&self, provider_id: &str) -> bool {
         match self.circuit_breaker.state(provider_id) {
             CircuitState::Closed | CircuitState::HalfOpen => false,
@@ -322,6 +365,42 @@ impl ProxyService {
         db.write_behind(move |db| {
             let _ = db.save_circuit(&id, &c);
         });
+    }
+}
+
+fn pinned_routing_state(provider: &crate::models::Provider) -> crate::router::state::RoutingState {
+    use crate::router::state::RoutingState;
+    use crate::store::db::RoutesConfig;
+    use std::collections::{BTreeMap, HashMap, HashSet};
+
+    let model_override = provider
+        .extra
+        .get("model")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let routes: RoutesConfig = (
+        vec![provider.id.clone()],
+        model_override,
+        provider.protocol.as_str().to_string(),
+    );
+    let mut tool_routes = HashMap::new();
+    tool_routes.insert(provider.tool.as_str().to_string(), routes.clone());
+    RoutingState {
+        // Sentinel generation: never treated as equal to a DB reload key.
+        generation: (i64::MAX, u64::MAX),
+        tier_routes: HashMap::new(),
+        overrides: HashMap::new(),
+        catalog: HashSet::new(),
+        providers: vec![provider.clone()],
+        tool_routes,
+        global_routes: Some(routes),
+        route_models: BTreeMap::new(),
+        legacy_model_mappings: BTreeMap::new(),
+        model_routes: BTreeMap::new(),
+        smart_enabled: false,
+        failover_4xx: false,
+        models_merge: false,
+        routing_v2_exec: false,
     }
 }
 

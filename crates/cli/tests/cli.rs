@@ -790,6 +790,25 @@ fn per_slot_flag_on_non_claude_fails() {
         .stderr(predicate::str::contains("only valid for `--tool claude`"));
 }
 
+#[test]
+fn doctor_strict_rejects_warn_even_when_overall_guarded() {
+    let home = tempfile::tempdir().unwrap();
+    xfade(home.path()).args(["doctor"]).assert().success();
+    xfade(home.path())
+        .args(["doctor", "--strict"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("Local Client Auth"));
+    xfade(home.path())
+        .args(["config", "set", "require_client_token", "true"])
+        .assert()
+        .success();
+    xfade(home.path())
+        .args(["doctor", "--strict"])
+        .assert()
+        .success();
+}
+
 // --- instant-launch subcommands (`xfade claude ...`) -----------------------
 //
 // Any test that reaches the exec step sets PATH to the (binary-less) fake
@@ -1024,6 +1043,144 @@ fn instant_bare_launch_official_when_no_active() {
         .failure()
         .stdout(predicate::str::contains("auto-created").not())
         .stderr(predicate::str::contains("not found in PATH"));
+}
+
+/// Install a fake `claude` on PATH that dumps its environment, then assert
+/// default instant launch goes through the temp gateway (loopback URL +
+/// virtual token) while `--direct` still injects the raw upstream key.
+fn install_env_capturing_bin(bin_dir: &std::path::Path, bin_name: &str, dump: &std::path::Path) {
+    fs::create_dir_all(bin_dir).unwrap();
+    // Absolute `/usr/bin/env`: tests set PATH to `bin_dir` only, so a bare
+    // `env` would fail with "not found" and leave an empty dump.
+    let script = format!("#!/bin/sh\n/usr/bin/env >{}\nexit 0\n", dump.display());
+    let path = bin_dir.join(bin_name);
+    fs::write(&path, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+fn install_env_capturing_claude(bin_dir: &std::path::Path, dump: &std::path::Path) {
+    install_env_capturing_bin(bin_dir, "claude", dump);
+}
+
+#[test]
+fn instant_default_temp_gateway_scrubs_raw_key_from_child_env() {
+    let home = tempfile::tempdir().unwrap();
+    let bin_dir = home.path().join("bin");
+    let dump = home.path().join("claude-env.txt");
+    install_env_capturing_claude(&bin_dir, &dump);
+
+    let raw = "sk-raw-secret-must-not-leak-xyz";
+    xfade(home.path())
+        .env("PATH", &bin_dir)
+        .env("ANTHROPIC_AUTH_TOKEN", raw) // parent leak candidate; must be scrubbed
+        .args(["claude", "kimi", "--key", raw])
+        .assert()
+        .success();
+
+    let env_dump = fs::read_to_string(&dump).expect("fake claude should dump env");
+    assert!(
+        !env_dump.contains(raw),
+        "raw upstream key must not appear in child env:\n{env_dump}"
+    );
+    assert!(
+        env_dump
+            .lines()
+            .any(|l| l.starts_with("ANTHROPIC_BASE_URL=http://127.0.0.1:")),
+        "child must point at loopback temp gateway:\n{env_dump}"
+    );
+    assert!(
+        env_dump
+            .lines()
+            .any(|l| l.starts_with("ANTHROPIC_AUTH_TOKEN=xfade-local-")),
+        "child must receive virtual token, not raw key:\n{env_dump}"
+    );
+}
+
+#[test]
+fn instant_direct_still_injects_raw_key() {
+    let home = tempfile::tempdir().unwrap();
+    let bin_dir = home.path().join("bin");
+    let dump = home.path().join("claude-env.txt");
+    install_env_capturing_claude(&bin_dir, &dump);
+
+    let raw = "sk-direct-legacy-key-abc";
+    xfade(home.path())
+        .env("PATH", &bin_dir)
+        .args(["claude", "kimi", "--key", raw, "--direct"])
+        .assert()
+        .success();
+
+    let env_dump = fs::read_to_string(&dump).expect("fake claude should dump env");
+    assert!(
+        env_dump.contains(raw),
+        "--direct must still inject the raw key:\n{env_dump}"
+    );
+    assert!(
+        !env_dump.contains("ANTHROPIC_BASE_URL=http://127.0.0.1:"),
+        "--direct must keep the upstream base URL, not the temp gateway:\n{env_dump}"
+    );
+}
+
+#[test]
+fn instant_aider_temp_gateway_appends_v1_and_scrubs_raw_key() {
+    let home = tempfile::tempdir().unwrap();
+    let bin_dir = home.path().join("bin");
+    let dump = home.path().join("aider-env.txt");
+    install_env_capturing_bin(&bin_dir, "aider", &dump);
+
+    let raw = "sk-aider-raw-secret-123";
+    xfade(home.path())
+        .env("PATH", &bin_dir)
+        .env("AIDER_OPENAI_API_KEY", raw)
+        .args(["aider", "deepseek", "--key", raw])
+        .assert()
+        .success();
+
+    let env_dump = fs::read_to_string(&dump).expect("fake aider should dump env");
+    assert!(
+        !env_dump.contains(raw),
+        "raw upstream key must not appear in child env:\n{env_dump}"
+    );
+    assert!(
+        env_dump
+            .lines()
+            .any(|l| l.starts_with("AIDER_OPENAI_API_BASE=http://127.0.0.1:")
+                && l.ends_with("/v1")),
+        "aider temp gateway base URL must end with /v1:\n{env_dump}"
+    );
+    assert!(
+        env_dump
+            .lines()
+            .any(|l| l.starts_with("AIDER_OPENAI_API_KEY=xfade-local-aider-")),
+        "aider must receive virtual token, not raw key:\n{env_dump}"
+    );
+}
+
+#[test]
+fn instant_off_whitelist_base_url_warns_about_egress_block() {
+    let home = tempfile::tempdir().unwrap();
+    let bin_dir = home.path().join("bin");
+    let dump = home.path().join("claude-env.txt");
+    install_env_capturing_claude(&bin_dir, &dump);
+
+    xfade(home.path())
+        .env("PATH", &bin_dir)
+        .args([
+            "claude",
+            "official",
+            "--base-url",
+            "https://unlisted-override.example/anthropic",
+            "--key",
+            "sk-override-1",
+        ])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("not in the egress whitelist"))
+        .stderr(predicate::str::contains("unlisted-override.example"));
 }
 
 // --- unified session view ---------------------------------------------------

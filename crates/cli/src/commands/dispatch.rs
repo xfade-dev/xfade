@@ -507,7 +507,10 @@ pub(crate) fn run(cli: Cli) -> Result<(), CoreError> {
                         let rt = tokio::runtime::Runtime::new()
                             .map_err(|e| CoreError::Proxy(format!("rt: {e}")))?;
                         rt.block_on(async {
-                            let client = reqwest::Client::new();
+                            let client = reqwest::Client::builder()
+                                .redirect(reqwest::redirect::Policy::none())
+                                .build()
+                                .map_err(|e| CoreError::Proxy(format!("http client: {e}")))?;
                             let mut req = client.get(&url);
                             if let Some(t) = &cfg.auth_token {
                                 req = req.header("Authorization", format!("Bearer {t}"));
@@ -528,7 +531,8 @@ pub(crate) fn run(cli: Cli) -> Result<(), CoreError> {
                                     "daemon: not responding (check ~/.config/xfade/serve.log)"
                                 ),
                             }
-                        });
+                            Ok::<(), CoreError>(())
+                        })?;
                         Ok(())
                     }
                 }

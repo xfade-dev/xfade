@@ -14,6 +14,7 @@ impl Core {
         };
         let targets = Self::unique_probe_targets(&filtered);
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(5))
             .build()
             .map_err(|e| CoreError::Proxy(format!("http client: {e}")))?;
@@ -167,6 +168,7 @@ pub async fn probe_models_http(
     timeout: std::time::Duration,
 ) -> std::result::Result<Vec<String>, String> {
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
         .build()
         .map_err(|e| format!("http client: {e}"))?;

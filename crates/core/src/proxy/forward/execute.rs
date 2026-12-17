@@ -548,7 +548,7 @@ pub(super) async fn failover_loop(ctx: ForwardCtx<'_>) -> Response {
         let auth_key = if provider.is_official() {
             None
         } else {
-            svc.core.secrets().get(&provider.key_ref).ok()
+            svc.resolve_secret(&provider.key_ref)
         };
 
         // Per-route body preparation: each entry may carry its own protocol and model
@@ -896,7 +896,30 @@ pub(super) async fn failover_loop(ctx: ForwardCtx<'_>) -> Response {
             }
 
             let status = resp.status();
-            if status.is_success() || status.is_redirection() {
+            if status.is_redirection() {
+                log_request(
+                    svc,
+                    session_id,
+                    endpoint,
+                    &model,
+                    route_id,
+                    provider.tool.as_str(),
+                    status.as_u16() as i64,
+                    Usage::default(),
+                    start.elapsed().as_millis() as i64,
+                    Some("upstream_redirect_blocked".into()),
+                );
+                probe_guard.disarm();
+                svc.record_failure(&cb_key);
+                failover_trajectory.push(serde_json::json!({"provider": route_id, "status": status.as_u16(), "error": "upstream_redirect_blocked"}));
+                last_err = Some((
+                    StatusCode::BAD_GATEWAY,
+                    r#"{"error":"upstream_redirect_blocked"}"#.into(),
+                    None,
+                ));
+                continue 'routes;
+            }
+            if status.is_success() {
                 let is_stream = is_stream_response(&resp);
                 let resp_headers = resp.headers().clone();
                 if !is_stream {
