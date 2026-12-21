@@ -2009,3 +2009,73 @@ fn add_and_edit_support_key_stdin_and_key_env() {
         .failure();
 }
 
+#[test]
+fn offline_commands_make_zero_outbound_network_connections() {
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let home = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let proxy_url = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&hits);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+
+    let acceptor = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((_stream, _)) => {
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let commands: &[&[&str]] = &[
+        &["ls"],
+        &["current"],
+        &["presets"],
+        &["pricing", "list"],
+        &["route", "list", "--tool", "claude", "--offline"],
+        &["audit"],
+        &["egress", "list"],
+        &["doctor", "--security"],
+        &["status"],
+    ];
+
+    for args in commands {
+        let out = xfade(home.path())
+            .env("HTTP_PROXY", &proxy_url)
+            .env("HTTPS_PROXY", &proxy_url)
+            .env("ALL_PROXY", &proxy_url)
+            .env("http_proxy", &proxy_url)
+            .env("https_proxy", &proxy_url)
+            .env("all_proxy", &proxy_url)
+            .env("NO_PROXY", "")
+            .env("no_proxy", "")
+            .args(*args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "offline command {:?} failed: stderr={}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = acceptor.join();
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "offline commands attempted outbound connections through proxy sink"
+    );
+}

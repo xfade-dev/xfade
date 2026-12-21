@@ -213,6 +213,19 @@ xfade serve restart                        # restart the daemon (pick up a new b
 3. **Zero Sponsored Brokers & Zero Kickbacks**: We do not promote third-party proxy brokers, add attribution headers, or take affiliate cuts on model calls.
 4. **Independent Verification**: Releases are signed with Sigstore keyless signing and verifiable via GitHub Build Provenance.
 
+### Outbound Network Inventory
+
+Outside of local loopback probes (`127.0.0.1`), xfade only initiates outbound requests when explicitly triggered by you:
+
+| Trigger | Destination | Source |
+| :--- | :--- | :--- |
+| Gateway forwarding / `/v1/models` probe (`catalog refresh`, `model-map template apply --probe`) | Your configured provider `base_url` | `crates/core/src/proxy/`, `crates/core/src/service/catalog.rs` |
+| `xfade self-update` | `https://api.github.com/repos/xfade-dev/xfade/releases/latest` and matching release assets | `crates/cli/src/commands/system.rs` |
+| `xfade pricing sync` | `https://openrouter.ai/api/v1/models` (or `--url`) | `crates/core/src/proxy/pricing_sync.rs` |
+| `xfade model-map sync` | OpenRouter models API (or `--url`) | `crates/core/src/model_map_templates/sync.rs` |
+
+This list is enforced in CI by `scripts/ci/outbound-guard.sh`.
+
 ---
 
 ## Security

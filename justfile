@@ -21,6 +21,9 @@ test:
 isolation:
     bash scripts/ci/isolation-guard.sh
 
+outbound-check:
+    bash scripts/ci/outbound-guard.sh
+
 e2e:
     cargo build -p xfade
     XFADE_BIN=target/debug/xfade bash scripts/e2e-test.sh

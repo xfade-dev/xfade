@@ -213,6 +213,19 @@ xfade serve restart                        # 重启守护进程（升级后让�
 3. **零中转赞助与零返佣**：不设中转商推广位，不加归因头，不参与任何模型调用分成。
 4. **全链路可独立核验**：所有发布二进制均经过 Sigstore 签名，并提供 CycloneDX 软件物料清单（SBOM）。
 
+### 公开外联清单
+
+除本机回环健康探测（`127.0.0.1`）外，xfade 仅在你显式触发以下命令或请求时发起外部网络连接：
+
+| 触发入口 | 目标地址 | 代码位置 |
+| :--- | :--- | :--- |
+| 网关转发 / `/v1/models` 探测（`catalog refresh`、`model-map template apply --probe`） | 你配置的 Provider `base_url` | `crates/core/src/proxy/`、`crates/core/src/service/catalog.rs` |
+| `xfade self-update` | `https://api.github.com/repos/xfade-dev/xfade/releases/latest` 及对应 Release 资产 | `crates/cli/src/commands/system.rs` |
+| `xfade pricing sync` | `https://openrouter.ai/api/v1/models`（或 `--url`） | `crates/core/src/proxy/pricing_sync.rs` |
+| `xfade model-map sync` | OpenRouter models API（或 `--url`） | `crates/core/src/model_map_templates/sync.rs` |
+
+该清单由 CI 脚本 `scripts/ci/outbound-guard.sh` 强制校验。
+
 ---
 
 ## 安全披露

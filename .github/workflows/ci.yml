@@ -30,6 +30,8 @@ jobs:
         # --exclude xfade-desktop: the Tauri GUI needs GTK/WebKit system libs and a
         # sidecar binary; it is linted in the `gui` job below.
         run: cargo clippy --all-targets --workspace --exclude xfade-desktop -- -D warnings
+      - name: outbound network guard
+        run: bash scripts/ci/outbound-guard.sh
       - name: test
         run: cargo test --workspace --exclude xfade-desktop
 
