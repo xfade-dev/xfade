@@ -1050,15 +1050,26 @@ fn instant_bare_launch_official_when_no_active() {
 /// virtual token) while `--direct` still injects the raw upstream key.
 fn install_env_capturing_bin(bin_dir: &std::path::Path, bin_name: &str, dump: &std::path::Path) {
     fs::create_dir_all(bin_dir).unwrap();
-    // Absolute `/usr/bin/env`: tests set PATH to `bin_dir` only, so a bare
-    // `env` would fail with "not found" and leave an empty dump.
-    let script = format!("#!/bin/sh\n/usr/bin/env >{}\nexit 0\n", dump.display());
-    let path = bin_dir.join(bin_name);
-    fs::write(&path, script).unwrap();
-    #[cfg(unix)]
+    #[cfg(windows)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        // Windows `resolve_command` probes PATHEXT (`.CMD` etc.) and `cmd.exe`
+        // runs `.cmd` shims using its built-in `set` (no PATH dependency).
+        let script = format!("@echo off\r\nset >\"{}\"\r\nexit /b 0\r\n", dump.display());
+        let path = bin_dir.join(format!("{bin_name}.cmd"));
+        fs::write(&path, script).unwrap();
+    }
+    #[cfg(not(windows))]
+    {
+        // Absolute `/usr/bin/env`: tests set PATH to `bin_dir` only, so a bare
+        // `env` would fail with "not found" and leave an empty dump.
+        let script = format!("#!/bin/sh\n/usr/bin/env >\"{}\"\nexit 0\n", dump.display());
+        let path = bin_dir.join(bin_name);
+        fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
 }
 
