@@ -1,9 +1,64 @@
 use crate::args::{parse_set_value, PerSlotModels, RunOpts};
 use crate::commands::{build_core, copy_to_clipboard, resolve_tool};
+use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 use xfade_core::{
     presets::presets_for, AddProviderInput, Core, CoreError, Provider, ProviderProtocol, ToolKind,
 };
+
+/// Resolve an API key supplied via `--key`, `--key-stdin`, or `--key-env`.
+///
+/// Emits a warning on stderr when `--key` is used in an interactive terminal
+/// so users are steered away from putting secrets in shell history or argv.
+pub(crate) fn resolve_key_input(
+    key: Option<String>,
+    key_stdin: bool,
+    key_env: Option<String>,
+) -> Result<Option<String>, CoreError> {
+    if key_stdin {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| CoreError::ConfigParse {
+                path: "stdin".into(),
+                msg: format!("failed to read API key from stdin: {e}"),
+            })?;
+        let trimmed = buf.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::MissingApiKey(
+                "--key-stdin received empty input".into(),
+            ));
+        }
+        return Ok(Some(trimmed.to_string()));
+    }
+    if let Some(var) = key_env {
+        let var = var.trim();
+        if var.is_empty() {
+            return Err(CoreError::ConfigParse {
+                path: "key-env".into(),
+                msg: "environment variable name for --key-env cannot be empty".into(),
+            });
+        }
+        let val = std::env::var(var).map_err(|_| {
+            CoreError::MissingApiKey(format!(
+                "environment variable '{var}' is not set or invalid"
+            ))
+        })?;
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::MissingApiKey(format!(
+                "environment variable '{var}' is empty"
+            )));
+        }
+        return Ok(Some(trimmed.to_string()));
+    }
+    if key.is_some() && std::io::stderr().is_terminal() {
+        eprintln!(
+            "warning: passing --key on the command line may expose it in shell history and process lists; prefer --key-stdin or --key-env <VAR>"
+        );
+    }
+    Ok(key)
+}
 
 /// Interactive-mode decision: skip interactivity once NAME (positional) is provided.
 /// NAME present + --base-url absent => official provider (base_url=None), no key needed;
@@ -215,8 +270,9 @@ pub(crate) fn cmd_run_instant(tool: ToolKind, opts: RunOpts) -> Result<(), CoreE
             ),
         });
     }
+    let resolved_key = resolve_key_input(opts.key.clone(), opts.key_stdin, opts.key_env.clone())?;
     let core = build_core()?;
-    let mut p = resolve_instant_provider(&core, tool, &opts)?;
+    let mut p = resolve_instant_provider(&core, tool, &opts, resolved_key.as_deref())?;
 
     // One-off overrides on the clone: never persisted, never written to the
     // tool's own config.
@@ -229,10 +285,10 @@ pub(crate) fn cmd_run_instant(tool: ToolKind, opts: RunOpts) -> Result<(), CoreE
         p.base_url = Some(u.clone());
     }
 
-    // Key precedence: --key > the provider's stored secret > the global key.
-    // A --base-url override that flips an official provider to third-party
-    // requires a key.
-    let key = match &opts.key {
+    // Key precedence: CLI key (--key/--key-stdin/--key-env) > the provider's
+    // stored secret > the global key. A --base-url override that flips an
+    // official provider to third-party requires a key.
+    let key = match &resolved_key {
         Some(k) => Some(k.clone()),
         None if p.is_official() => None,
         None => core
@@ -243,7 +299,7 @@ pub(crate) fn cmd_run_instant(tool: ToolKind, opts: RunOpts) -> Result<(), CoreE
     };
     if !p.is_official() && key.is_none() {
         return Err(CoreError::MissingApiKey(format!(
-            "provider '{}/{}' has no API key; pass --key or set a global key (`xfade config set api_key <sk-...>`)",
+            "provider '{}/{}' has no API key; pass --key-stdin, --key-env <VAR>, or set a global key (`xfade config set api_key <key>`)",
             tool, p.id
         )));
     }
@@ -427,6 +483,7 @@ pub(crate) fn resolve_instant_provider(
     core: &Core,
     tool: ToolKind,
     opts: &RunOpts,
+    resolved_key: Option<&str>,
 ) -> Result<Provider, CoreError> {
     let registered = core.list(Some(tool))?;
     let name = match &opts.name {
@@ -466,16 +523,15 @@ pub(crate) fn resolve_instant_provider(
         } else if is_local_proxy {
             Some("xfade-local-proxy".to_string())
         } else {
-            match &opts.key {
-                Some(k) => Some(k.clone()),
-                None => core.global_api_key(),
-            }
+            resolved_key
+                .map(str::to_string)
+                .or_else(|| core.global_api_key())
         };
         if !p.is_official() && key.is_none() {
             return Err(CoreError::MissingApiKey(format!(
-                "'{name}' is a third-party preset and needs an API key: pass --key, set a global \
-                 key (`xfade config set api_key <sk-...>`), or add it first \
-                 (`xfade add {name} --tool {tool} --base-url <url> --key <sk-...>`)"
+                "'{name}' is a third-party preset and needs an API key: pass --key-stdin, \
+                 --key-env <VAR>, set a global key (`xfade config set api_key <key>`), or add it first \
+                 (`xfade add {name} --tool {tool} --base-url <url> --key-stdin`)"
             )));
         }
         core.add_provider(p.clone(), key.as_deref())?;
@@ -483,13 +539,12 @@ pub(crate) fn resolve_instant_provider(
         return Ok(p);
     }
     if let Some(url) = &opts.base_url {
-        let key = match &opts.key {
-            Some(k) => Some(k.clone()),
-            None => core.global_api_key(),
-        };
+        let key = resolved_key
+            .map(str::to_string)
+            .or_else(|| core.global_api_key());
         if key.is_none() {
             return Err(CoreError::MissingApiKey(format!(
-                "creating '{name}' with --base-url needs an API key: pass --key or set a global key"
+                "creating '{name}' with --base-url needs an API key: pass --key-stdin, --key-env <VAR>, or set a global key"
             )));
         }
         let p = Provider::new(&name, tool, Some(url.clone()));

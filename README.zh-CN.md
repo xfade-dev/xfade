@@ -16,7 +16,7 @@
 
 | 核心维度 | 传统 CLI 配置方式 | 常见桌面切换器 / 中转代理 | xfade 本地可信网关 |
 | :--- | :--- | :--- | :--- |
-| **磁盘密钥安全** | 明文落盘在 `settings.json` / `config.toml` | 明文落盘或未加密 SQLite | **客户端配置零裸 Key**（客户端仅持虚拟凭证 `xfade-local-<tool>-*`；默认使用系统钥匙串 + 加密 `vault.enc`，`file` 明文后端需显式开启） |
+| **磁盘密钥安全** | 明文落盘在 `settings.json` / `config.toml` | 明文落盘或未加密 SQLite | **客户端配置零裸 Key**（客户端仅持虚拟凭证 `xfade-local-<tool>-*`；默认使用系统钥匙串 + 加密 `vault.enc`；显式开启的 `secrets=file` 后端为 `0600` 权限明文 `secrets.json`） |
 | **Failover 粒度** | 报错中断退出会话 | 任意 4xx 盲目重试打遍所有上游 | **首字节前精细换路**（TTFT 超时、200 假成功错误体兜底、429 退避，首字节后绝不重放） |
 | **上游协议** | 强绑定客户端自身协议 | 全局单一转译规则 | **每个上游独立协议**（Chat、Messages、Responses 独立配置与双向流式转译） |
 | **额外转发延迟 (F10)**| 0 ms | 5 ms – 50 ms（Node/Python 运行时） | **~0.32 ms**（Rust Axum 极速内核，实测往返仅 0.35 ms） |
@@ -83,13 +83,13 @@ scripts/verify-release.sh v0.19.2
 真实 API 密钥安全存储在 OS 系统钥匙串（或加密存储）中：
 
 ```bash
-# 添加 Anthropic 官方 Messages 协议节点
+# 添加 Anthropic 官方 Messages 协议节点（从标准输入读取，避免进入命令历史）
 xfade add anthropic --tool claude --protocol messages \
-  --base-url https://api.anthropic.com --key sk-ant-api03-...
+  --base-url https://api.anthropic.com --key-stdin
 
-# 添加 DeepSeek 或 Kimi 等 OpenAI Chat 兼容节点
+# 或从环境变量读取 DeepSeek / Kimi 等 OpenAI Chat 兼容节点密钥
 xfade add kimi --tool claude --protocol chat \
-  --base-url https://api.moonshot.cn/v1 --key sk-xxx
+  --base-url https://api.moonshot.cn/v1 --key-env MOONSHOT_API_KEY
 ```
 
 ### 2. 默认网关切换（凭据隔离）
@@ -178,7 +178,7 @@ Criterion 自动化微基准实测数据（本地回环环境）：
 
 ```bash
 # Provider 管理
-xfade add <id> --tool <t> [--protocol chat|messages|responses] [--base-url URL] [--key KEY]
+xfade add <id> --tool <t> [--protocol chat|messages|responses] [--base-url URL] [--key-stdin | --key-env VAR]
 xfade use <id> --tool <t> [--direct]      # 切换 provider（默认启用零裸 Key 网关模式）
 xfade ls [--tool <t>]                     # 查看已配置列表及当前激活状态
 xfade current                             # 显示各工具当前激活的 Provider
@@ -208,7 +208,7 @@ xfade serve restart                        # 重启守护进程（升级后让�
 
 ## 中立与隐私承诺
 
-1. **客户端配置零裸 Key**：客户端配置文件与运行时日志中不写入外部真实 API Key；默认密钥存储为系统钥匙串 + 加密 `vault.enc`，`file` 明文后端仅在显式开启时使用。
+1. **客户端配置零裸 Key**：客户端配置文件与运行时日志中不写入外部真实 API Key；默认密钥存储为系统钥匙串 + 加密 `vault.enc`。显式开启的 `secrets=file` 后端为 `0600` 权限的明文 `secrets.json`（仅建议用于无头环境）。
 2. **零遥测外发**：除用户明确配置的上游 API 及显式执行的更新/同步命令外，网关没有任何未经许可的外部通信。
 3. **零中转赞助与零返佣**：不设中转商推广位，不加归因头，不参与任何模型调用分成。
 4. **全链路可独立核验**：所有发布二进制均经过 Sigstore 签名，并提供 CycloneDX 软件物料清单（SBOM）。

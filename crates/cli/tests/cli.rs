@@ -1894,3 +1894,118 @@ fn route_apply_scope_flags_and_alias_normalization_cli() {
     assert!(resolved.get("trace").is_some());
 }
 
+#[test]
+fn add_and_edit_support_key_stdin_and_key_env() {
+    let home = tempfile::tempdir().unwrap();
+
+    // --key-stdin trims trailing newline and persists into secret store
+    xfade(home.path())
+        .args([
+            "add",
+            "stdin-prov",
+            "--tool",
+            "claude",
+            "--base-url",
+            "https://api.example.com/v1",
+            "--key-stdin",
+        ])
+        .write_stdin("sk-from-stdin-12345\n")
+        .assert()
+        .success();
+
+    // --key-env reads from the named environment variable
+    xfade(home.path())
+        .env("XFADE_TEST_KEY_ENV", "sk-from-env-67890")
+        .args([
+            "add",
+            "env-prov",
+            "--tool",
+            "codex",
+            "--base-url",
+            "https://api.example.com/v1",
+            "--key-env",
+            "XFADE_TEST_KEY_ENV",
+        ])
+        .assert()
+        .success();
+
+    let secrets_path = home.path().join(".xfade-data/secrets.json");
+    let secrets = fs::read_to_string(&secrets_path).unwrap();
+    assert!(secrets.contains("sk-from-stdin-12345"));
+    assert!(secrets.contains("sk-from-env-67890"));
+
+    // edit --key-stdin replaces the stored secret
+    xfade(home.path())
+        .args(["edit", "stdin-prov", "--tool", "claude", "--key-stdin"])
+        .write_stdin("sk-rotated-stdin-99999\n")
+        .assert()
+        .success();
+
+    // edit --key-env replaces the stored secret
+    xfade(home.path())
+        .env("XFADE_TEST_KEY_ROTATE", "sk-rotated-env-88888")
+        .args([
+            "edit",
+            "env-prov",
+            "--tool",
+            "codex",
+            "--key-env",
+            "XFADE_TEST_KEY_ROTATE",
+        ])
+        .assert()
+        .success();
+
+    let secrets = fs::read_to_string(&secrets_path).unwrap();
+    assert!(secrets.contains("sk-rotated-stdin-99999"));
+    assert!(secrets.contains("sk-rotated-env-88888"));
+
+    // Empty stdin fails cleanly
+    xfade(home.path())
+        .args([
+            "add",
+            "empty-stdin",
+            "--tool",
+            "claude",
+            "--base-url",
+            "https://api.example.com/v1",
+            "--key-stdin",
+        ])
+        .write_stdin("   \n")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("empty input"));
+
+    // Unset env var fails cleanly without printing any secret
+    xfade(home.path())
+        .env_remove("XFADE_MISSING_TEST_KEY")
+        .args([
+            "add",
+            "missing-env",
+            "--tool",
+            "claude",
+            "--base-url",
+            "https://api.example.com/v1",
+            "--key-env",
+            "XFADE_MISSING_TEST_KEY",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("XFADE_MISSING_TEST_KEY"));
+
+    // Conflicting flags are rejected by clap
+    xfade(home.path())
+        .args([
+            "add",
+            "conflict",
+            "--tool",
+            "claude",
+            "--base-url",
+            "https://api.example.com/v1",
+            "--key",
+            "inline",
+            "--key-stdin",
+        ])
+        .assert()
+        .failure();
+}
+

@@ -84,8 +84,14 @@ pub(crate) enum Cmd {
         tool: Option<ToolKind>,
         #[arg(long)]
         base_url: Option<String>,
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["key_stdin", "key_env"])]
         key: Option<String>,
+        /// Read the API key from stdin (avoids shell history and process list exposure)
+        #[arg(long, conflicts_with_all = ["key", "key_env"])]
+        key_stdin: bool,
+        /// Read the API key from an environment variable
+        #[arg(long, value_name = "VAR", conflicts_with_all = ["key", "key_stdin"])]
+        key_env: Option<String>,
         /// Tool-specific config, repeatable: --set model=kimi-k2.5
         #[arg(long = "set", value_parser = parse_kv)]
         sets: Vec<(String, String)>,
@@ -191,8 +197,14 @@ pub(crate) enum Cmd {
         /// Wire protocol the upstream speaks (`chat`, `messages`, or `responses`)
         #[arg(long)]
         protocol: Option<ProviderProtocol>,
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["key_stdin", "key_env"])]
         key: Option<String>,
+        /// Read the API key from stdin (avoids shell history and process list exposure)
+        #[arg(long, conflicts_with_all = ["key", "key_env"])]
+        key_stdin: bool,
+        /// Read the API key from an environment variable
+        #[arg(long, value_name = "VAR", conflicts_with_all = ["key", "key_stdin"])]
+        key_env: Option<String>,
         #[arg(long = "set", value_parser = parse_kv)]
         sets: Vec<(String, String)>,
         /// Claude Code only: model for the `opus` slot (ANTHROPIC_DEFAULT_OPUS_MODEL)
@@ -328,8 +340,14 @@ pub(crate) struct RunOpts {
     #[arg(long)]
     pub(crate) base_url: Option<String>,
     /// API key (stored key first, then the global key)
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["key_stdin", "key_env"])]
     pub(crate) key: Option<String>,
+    /// Read the API key from stdin (avoids shell history and process list exposure)
+    #[arg(long, conflicts_with_all = ["key", "key_env"])]
+    pub(crate) key_stdin: bool,
+    /// Read the API key from an environment variable
+    #[arg(long, value_name = "VAR", conflicts_with_all = ["key", "key_stdin"])]
+    pub(crate) key_env: Option<String>,
     /// Bypass the local gateway and inject the raw upstream key (legacy)
     #[arg(long)]
     pub(crate) direct: bool,

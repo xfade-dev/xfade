@@ -16,7 +16,7 @@ English | [简体中文](README.zh-CN.md)
 
 | Feature | Standard CLI Setup | Other Switchers / Proxies | xfade Gateway |
 | :--- | :--- | :--- | :--- |
-| **API Keys on Disk** | Raw plaintext in `settings.json` / `config.toml` | Raw plaintext in local configs / unencrypted DB | **Zero raw keys in client configs** (client holds virtual `xfade-local-<tool>-*`; default storage is OS Keyring + encrypted `vault.enc`, with explicit opt-in `file` backend) |
+| **API Keys on Disk** | Raw plaintext in `settings.json` / `config.toml` | Raw plaintext in local configs / unencrypted DB | **Zero raw keys in client configs** (client holds virtual `xfade-local-<tool>-*`; default storage is OS Keyring + encrypted `vault.enc`; explicit opt-in `secrets=file` backend is a `0600` plaintext `secrets.json`) |
 | **Failover Timing** | Hard error / session exit | Blind failover on any 4xx (wastes quota) | **Pre-commit failover** (TTFT timeout, 200 error body, 429 `Retry-After`, zero replay) |
 | **Protocols** | Locked to client's native protocol | Rigid global translation | **Per-provider independent protocol** (Chat, Messages, Responses) |
 | **Added Latency (F10)** | 0 ms | 5 ms – 50 ms (Python/Node runtime) | **~0.32 ms** (Rust Axum sub-millisecond overhead) |
@@ -82,13 +82,13 @@ scripts/verify-release.sh v0.19.2
 Add upstream providers. Real API keys are securely stored in your OS keychain (or encrypted local store):
 
 ```bash
-# Add an Anthropic Messages provider
+# Add an Anthropic Messages provider (reads key from stdin; avoids shell history)
 xfade add anthropic --tool claude --protocol messages \
-  --base-url https://api.anthropic.com --key sk-ant-api03-...
+  --base-url https://api.anthropic.com --key-stdin
 
-# Add a DeepSeek or Kimi OpenAI-compatible Chat provider
+# Or read a DeepSeek / Kimi OpenAI-compatible Chat key from an environment variable
 xfade add kimi --tool claude --protocol chat \
-  --base-url https://api.moonshot.cn/v1 --key sk-xxx
+  --base-url https://api.moonshot.cn/v1 --key-env MOONSHOT_API_KEY
 ```
 
 ### 2. Switch with Credential Isolation (Default)
@@ -177,7 +177,7 @@ Reproducible Criterion microbenchmarks run on local loopback:
 
 ```bash
 # Provider Management
-xfade add <id> --tool <t> [--protocol chat|messages|responses] [--base-url URL] [--key KEY]
+xfade add <id> --tool <t> [--protocol chat|messages|responses] [--base-url URL] [--key-stdin | --key-env VAR]
 xfade use <id> --tool <t> [--direct]      # switch provider (default: zero-raw-key gateway)
 xfade claude [name] [--direct]            # instant launch via in-process gateway
 xfade ls [--tool <t>]                     # list configured providers & active state
@@ -208,8 +208,8 @@ xfade serve restart                        # restart the daemon (pick up a new b
 
 ## Neutrality & Privacy Pledge
 
-1. **Zero Raw Keys in Client Configs**: We do not store plain upstream API keys in client config files or logs. By default, xfade stores secrets in OS Keyring + encrypted `vault.enc`; the plaintext `file` backend is explicit opt-in.
-2. **Zero Telemetry**: xfade makes no unsolicited analytics or tracking requests.
+1. **Zero Raw Keys in Client Configs**: We do not store plain upstream API keys in client config files or logs. By default, xfade stores secrets in OS Keyring + encrypted `vault.enc`; the opt-in `secrets=file` backend stores secrets in a `0600` plaintext `secrets.json` (recommended only for headless environments).
+2. **Zero Telemetry**: xfade makes no unsolicited analytics, crash-report, or tracking requests.
 3. **Zero Sponsored Brokers & Zero Kickbacks**: We do not promote third-party proxy brokers, add attribution headers, or take affiliate cuts on model calls.
 4. **Independent Verification**: Releases are signed with Sigstore keyless signing and verifiable via GitHub Build Provenance.
 

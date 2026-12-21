@@ -1,6 +1,6 @@
 use crate::args::{
-    build_route_models, parse_set_value, BackupCmd, Cli, Cmd, ConfigCmd, PerSlotModels, ProxyCmd,
-    ServeCmd, SessionsCmd,
+    build_route_models, parse_set_value, BackupCmd, Cli, Cmd, ConfigCmd, PerSlotModels,
+    ProxyCmd, ServeCmd, SessionsCmd,
 };
 use crate::commands::model_map::cmd_model_map;
 use crate::commands::pricing::cmd_pricing;
@@ -32,26 +32,32 @@ pub(crate) fn run(cli: Cli) -> Result<(), CoreError> {
             name,
             base_url,
             key,
+            key_stdin,
+            key_env,
             protocol,
             sets,
             official,
             opus_model,
             sonnet_model,
             haiku_model,
-        } => cmd_add(
-            tool,
-            name,
-            base_url,
-            key,
-            protocol,
-            sets,
-            official,
-            PerSlotModels {
-                opus: opus_model,
-                sonnet: sonnet_model,
-                haiku: haiku_model,
-            },
-        ),
+        } => {
+            let resolved_key =
+                crate::commands::provider::resolve_key_input(key, key_stdin, key_env)?;
+            cmd_add(
+                tool,
+                name,
+                base_url,
+                resolved_key,
+                protocol,
+                sets,
+                official,
+                PerSlotModels {
+                    opus: opus_model,
+                    sonnet: sonnet_model,
+                    haiku: haiku_model,
+                },
+            )
+        }
         Cmd::Ls { tool } => {
             let core = build_core()?;
             let list = core.list(tool)?;
@@ -141,7 +147,7 @@ pub(crate) fn run(cli: Cli) -> Result<(), CoreError> {
                         return Err(CoreError::MissingApiKey(format!(
                             "'{name}' is a third-party preset and needs an API key.\n\
                              First add it with a key:\n\
-                             \x20 xfade add {name} --tool {tool} --base-url {} --key <sk-...>\n\
+                             \x20 xfade add {name} --tool {tool} --base-url {} --key-stdin\n\
                              Then switch:\n\
                              \x20 xfade use {name} --tool {tool}",
                             preset.base_url.as_deref().unwrap_or("")
@@ -348,11 +354,15 @@ pub(crate) fn run(cli: Cli) -> Result<(), CoreError> {
             base_url,
             protocol,
             key,
+            key_stdin,
+            key_env,
             sets,
             opus_model,
             sonnet_model,
             haiku_model,
         } => {
+            let resolved_key =
+                crate::commands::provider::resolve_key_input(key, key_stdin, key_env)?;
             let core = build_core()?;
             let tool = resolve_tool(&core, &name, tool)?;
             let mut p = core
@@ -381,7 +391,7 @@ pub(crate) fn run(cli: Cli) -> Result<(), CoreError> {
             if !map.is_empty() {
                 p.extra = serde_json::Value::Object(map);
             }
-            core.update_provider_and_reapply(&p, key.as_deref())?;
+            core.update_provider_and_reapply(&p, resolved_key.as_deref())?;
             println!("updated {tool}/{name}");
             Ok(())
         }
