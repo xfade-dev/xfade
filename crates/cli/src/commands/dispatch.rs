@@ -1,5 +1,5 @@
 use crate::args::{
-    build_route_models, parse_set_value, BackupCmd, Cli, Cmd, ConfigCmd, PerSlotModels,
+    build_route_models, parse_set_value, BackupCmd, Cli, Cmd, ConfigCmd, ImportCmd, PerSlotModels,
     ProxyCmd, ServeCmd, SessionsCmd,
 };
 use crate::commands::model_map::cmd_model_map;
@@ -395,19 +395,87 @@ pub(crate) fn run(cli: Cli) -> Result<(), CoreError> {
             println!("updated {tool}/{name}");
             Ok(())
         }
-        Cmd::Import { tool } => {
+        Cmd::Import { tool, source } => {
             let core = build_core()?;
-            let tools: Vec<ToolKind> = tool.map_or_else(|| ToolKind::ALL.to_vec(), |t| vec![t]);
-            for t in tools {
-                match core.import(t)? {
-                    Some(p) => println!(
-                        "imported {t} snapshot: {}",
-                        p.base_url.as_deref().unwrap_or("(no base url in config)")
-                    ),
-                    None => println!("{t}: nothing to import"),
+            match source {
+                Some(ImportCmd::CcSwitch { path, dry_run }) => {
+                    let report = xfade_core::import_cc_switch::import_cc_switch(
+                        &core,
+                        path.as_deref(),
+                        dry_run,
+                    )?;
+                    let mode = if report.dry_run {
+                        "dry-run preview"
+                    } else {
+                        "import complete"
+                    };
+                    println!(
+                        "CC Switch {mode}: {} ({} {}, {} skipped, {} key(s) {})",
+                        report.source_db.display(),
+                        report.imported_count(),
+                        if report.dry_run {
+                            "would import"
+                        } else {
+                            "imported"
+                        },
+                        report.skipped_count(),
+                        report.keys_migrated_count(),
+                        if report.dry_run {
+                            "detected"
+                        } else {
+                            "moved to secret store"
+                        },
+                    );
+                    for entry in &report.entries {
+                        let tool_label = entry
+                            .tool
+                            .map(|t| t.as_str().to_string())
+                            .unwrap_or_else(|| entry.app_type.clone());
+                        let detail = match &entry.note {
+                            Some(n) => n.clone(),
+                            None => {
+                                let url = entry.base_url.as_deref().unwrap_or("(no base url)");
+                                let key_tag = if entry.has_key {
+                                    "key=secret-store"
+                                } else {
+                                    "key=none"
+                                };
+                                if entry.model_slots.is_empty() {
+                                    format!("{url} [{key_tag}]")
+                                } else {
+                                    format!(
+                                        "{url} [{key_tag}] slots={}",
+                                        entry.model_slots.join(",")
+                                    )
+                                }
+                            }
+                        };
+                        println!(
+                            "  {:<12} {:<10} {:<20} {}",
+                            entry.status, tool_label, entry.id, detail
+                        );
+                    }
+                    println!(
+                        "\nNext step: run `xfade doctor --security` to verify zero raw keys in tool configs.\n\
+                         Once verified, back up and remove the plaintext CC Switch database if you no longer need it."
+                    );
+                    Ok(())
+                }
+                None => {
+                    let tools: Vec<ToolKind> =
+                        tool.map_or_else(|| ToolKind::ALL.to_vec(), |t| vec![t]);
+                    for t in tools {
+                        match core.import(t)? {
+                            Some(p) => println!(
+                                "imported {t} snapshot: {}",
+                                p.base_url.as_deref().unwrap_or("(no base url in config)")
+                            ),
+                            None => println!("{t}: nothing to import"),
+                        }
+                    }
+                    Ok(())
                 }
             }
-            Ok(())
         }
         Cmd::Backup { cmd } => match cmd {
             BackupCmd::Ls { tool } => {

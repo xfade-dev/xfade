@@ -5,6 +5,7 @@ pub mod daemon;
 pub mod daemon_spawner;
 pub mod error;
 pub mod fsutil;
+pub mod import_cc_switch;
 pub mod launch;
 pub mod model_alias;
 pub mod model_map_templates;

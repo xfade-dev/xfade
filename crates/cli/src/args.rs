@@ -230,10 +230,12 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         cmd: Option<ConfigCmd>,
     },
-    /// Manually import the tool's current config as the imported snapshot
+    /// Import configs (tool snapshot by default, or `cc-switch` to migrate from CC Switch)
     Import {
         #[arg(long)]
         tool: Option<ToolKind>,
+        #[command(subcommand)]
+        source: Option<ImportCmd>,
     },
     /// Backup management
     Backup {
@@ -447,6 +449,20 @@ pub(crate) enum ServeCmd {
 pub(crate) enum SessionsCmd {
     /// Show one session's details and its model-switch timeline
     Show { id: String },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ImportCmd {
+    /// Migrate providers and keys from a CC Switch SQLite database into xfade
+    #[command(name = "cc-switch")]
+    CcSwitch {
+        /// Explicit path to cc-switch.db or its containing directory
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Preview discovered providers without writing to xfade
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand)]
