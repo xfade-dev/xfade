@@ -1220,10 +1220,17 @@ fn stats_and_sessions_display_cost_estimation() {
     let data_dir = home.path().join(".xfade-data");
     std::fs::create_dir_all(&data_dir).unwrap();
     let db = xfade_core::store::db::Database::open(&data_dir.join("xfade.db")).unwrap();
+    let now = time::OffsetDateTime::now_utc();
+    let ts_start = (now - time::Duration::minutes(2))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let ts_end = (now - time::Duration::minutes(1))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
 
     // Insert a request log with cost_usd_micros: 39_600 = $0.0396
     db.insert_request_log(&xfade_core::store::db::RequestLog {
-        ts: "2026-11-20T12:00:00Z".into(),
+        ts: ts_start.clone(),
         endpoint: "chat".into(),
         model: Some("claude-3-7-sonnet".into()),
         provider_id: "prov1".into(),
@@ -1242,13 +1249,8 @@ fn stats_and_sessions_display_cost_estimation() {
     .unwrap();
 
     // Insert session and update progress with cost_usd_micros
-    db.insert_session(
-        "s-test-cost-1",
-        "fp1",
-        "2026-11-20T12:00:00Z",
-        Some("first cost prompt"),
-    )
-    .unwrap();
+    db.insert_session("s-test-cost-1", "fp1", &ts_start, Some("first cost prompt"))
+        .unwrap();
     db.update_session_progress(
         "s-test-cost-1",
         "claude",
@@ -1258,7 +1260,7 @@ fn stats_and_sessions_display_cost_estimation() {
         1_000,
         39_600,
         "ok",
-        "2026-11-20T12:01:00Z",
+        &ts_end,
     )
     .unwrap();
 
@@ -1891,3 +1893,4 @@ fn route_apply_scope_flags_and_alias_normalization_cli() {
     assert!(resolved.get("candidates").is_some());
     assert!(resolved.get("trace").is_some());
 }
+
