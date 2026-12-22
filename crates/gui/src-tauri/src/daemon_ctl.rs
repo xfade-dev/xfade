@@ -457,6 +457,45 @@ pub fn uninstall_args() -> Vec<String> {
 }
 
 #[cfg_attr(target_os = "windows", allow(dead_code))]
+fn format_sidecar_missing_error(path: &Path) -> String {
+    format!(
+        "xfade sidecar not found at {} (rebuild with `bash crates/gui/build-sidecar.sh` or reinstall Xfade.app)",
+        path.display()
+    )
+}
+
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn format_sidecar_spawn_error(path: Option<&Path>, err: &str) -> String {
+    match path {
+        Some(p) => format!("failed to spawn xfade sidecar at {}: {err}", p.display()),
+        None => format!("failed to spawn xfade sidecar: {err}"),
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn expected_sidecar_path() -> Option<PathBuf> {
+    xfade_core::daemon_spawner::daemon_exe().ok().or_else(|| {
+        let exe = std::env::current_exe().ok()?;
+        let exe_dir = exe.parent()?;
+        let base_dir = if exe_dir.ends_with("deps") {
+            exe_dir.parent().unwrap_or(exe_dir)
+        } else {
+            exe_dir
+        };
+        Some(base_dir.join("xfade"))
+    })
+}
+
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn check_sidecar_exists(path: &Path) -> Result<(), String> {
+    if path.exists() {
+        Ok(())
+    } else {
+        Err(format_sidecar_missing_error(path))
+    }
+}
+
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 fn format_sidecar_error(code: Option<i32>, stderr: &[u8], stdout: &[u8]) -> String {
     let err_text = String::from_utf8_lossy(stderr).trim().to_string();
     let detail = if !err_text.is_empty() {
@@ -530,15 +569,19 @@ pub async fn start(
     }
     #[cfg(not(target_os = "windows"))]
     {
+        let sidecar_path = expected_sidecar_path();
+        if let Some(ref p) = sidecar_path {
+            check_sidecar_exists(p)?;
+        }
         let args = install_args(&host, port, auth_token);
         let output = app
             .shell()
             .sidecar("xfade")
-            .map_err(|e| e.to_string())?
+            .map_err(|e| format_sidecar_spawn_error(sidecar_path.as_deref(), &e.to_string()))?
             .args(&args)
             .output()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format_sidecar_spawn_error(sidecar_path.as_deref(), &e.to_string()))?;
         if output.status.success() {
             Ok(())
         } else {
@@ -588,7 +631,7 @@ fn in_app_bundle(p: &Path) -> bool {
 /// or away from a deleted binary; never hijacks a CLI install or points at a dev build.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn should_relink_launch_agent(registered: &Path, current: &Path) -> bool {
-    if !in_app_bundle(current) {
+    if !current.exists() || !in_app_bundle(current) {
         return false;
     }
     let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
@@ -836,6 +879,29 @@ mod tests {
             format_sidecar_error(None, b"", b""),
             "xfade serve install failed (exit None)"
         );
+    }
+
+    #[test]
+    fn sidecar_missing_and_spawn_errors_include_path_context() {
+        let missing = PathBuf::from("/tmp/missing-xfade-app/Contents/MacOS/xfade");
+        let err = check_sidecar_exists(&missing).unwrap_err();
+        assert!(err.contains(&missing.display().to_string()), "got: {err}");
+        assert!(err.contains("xfade sidecar not found"), "got: {err}");
+        assert!(err.contains("build-sidecar.sh"), "got: {err}");
+
+        let spawn_err =
+            format_sidecar_spawn_error(Some(&missing), "No such file or directory (os error 2)");
+        assert!(
+            spawn_err.contains(&missing.display().to_string()),
+            "got: {spawn_err}"
+        );
+        assert!(
+            spawn_err.contains("No such file or directory (os error 2)"),
+            "got: {spawn_err}"
+        );
+
+        let no_path = format_sidecar_spawn_error(None, "boom");
+        assert_eq!(no_path, "failed to spawn xfade sidecar: boom");
     }
 
     #[tokio::test]
@@ -1103,6 +1169,7 @@ mod tests {
         assert!(!should_relink_launch_agent(&new_app, &new_app));
         assert!(!should_relink_launch_agent(&cli, &new_app));
         assert!(!should_relink_launch_agent(&old_app, &dev));
+        assert!(!should_relink_launch_agent(&old_app, &gone));
     }
 
     #[test]

@@ -6981,7 +6981,7 @@ dependencies = [
 
 [[package]]
 name = "xfade"
-version = "0.19.2"
+version = "0.19.3"
 dependencies = [
  "assert_cmd",
  "axum",
@@ -7006,7 +7006,7 @@ dependencies = [
 
 [[package]]
 name = "xfade-core"
-version = "0.19.2"
+version = "0.19.3"
 dependencies = [
  "axum",
  "criterion",
@@ -7032,7 +7032,7 @@ dependencies = [
 
 [[package]]
 name = "xfade-desktop"
-version = "0.19.2"
+version = "0.19.3"
 dependencies = [
  "log",
  "reqwest 0.12.28",
