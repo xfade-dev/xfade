@@ -30,7 +30,7 @@ e2e:
 
 # Static scan for plaintext keys, local paths, and deprecated positioning terms (W2-2 / W2-4)
 redact-check:
-    @! rg -n --max-columns 300 "(--key sk-|sk-ant-[a-zA-Z0-9_-]{20,}|sk-proj-[a-zA-Z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}|/Users/[a-zA-Z0-9._-]+|/home/[a-zA-Z0-9._-]+|Agent Control Plane|control plane)" README.md README.zh-CN.md AGENT.md docs/getting-started.md docs/api.md docs/architecture.md
+    @! rg -n --max-columns 300 "(--key sk-|sk-ant-[a-zA-Z0-9_-]{20,}|sk-proj-[a-zA-Z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35}|/Users/[a-zA-Z0-9._-]+|/home/[a-zA-Z0-9._-]+|Agent Control Plane|control plane)" README.md README.zh-CN.md AGENTS.md crates/gui/AGENTS.md docs/getting-started.md docs/api.md docs/architecture.md
 
 # Windows cross-check (catches cfg(windows) issues early)
 check-win:
