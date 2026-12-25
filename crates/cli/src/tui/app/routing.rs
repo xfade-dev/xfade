@@ -157,7 +157,20 @@ impl App {
         }
     }
 
+    pub fn handle_terminal_resize(&mut self, height: u16) {
+        self.last_term_height = height;
+        if height < crate::tui::ui::explain_bar_min_height() {
+            if let Some(mm) = self.model_map.as_mut() {
+                mm.explain_bar.focused = false;
+            }
+            if let Some(r) = self.routes_edit.as_mut() {
+                r.explain_bar.focused = false;
+            }
+        }
+    }
+
     pub fn refresh_explain_bar(&mut self, core: &Core) {
+        self.sync_last_explain_query();
         let tool_str = self.tool.as_str().to_string();
         let snap = self.runtime_snapshot.as_ref();
         if let Some(mm) = self.model_map.as_mut() {
@@ -1431,6 +1444,10 @@ impl App {
                     mm.rows = rows;
                     mm.models_merge = models_merge;
                     mm.selected_row = 0;
+                    mm.rules_cursor = RulesCursor::Matrix {
+                        tier_idx: 0,
+                        provider_idx: 0,
+                    };
                     mm.template_picker = None;
                     mm.tab = ModelMapTab::Rules;
                 }
@@ -1523,7 +1540,12 @@ impl App {
                     mm.rows = rows;
                     mm.models_merge = models_merge;
                     mm.selected_row = 0;
+                    mm.rules_cursor = RulesCursor::Matrix {
+                        tier_idx: 0,
+                        provider_idx: 0,
+                    };
                     mm.profile_picker = None;
+                    mm.tab = ModelMapTab::Rules;
                 }
                 self.model_map_refresh_matrix(core);
                 self.refresh_explain_bar(core);
@@ -1743,6 +1765,7 @@ impl App {
             .as_ref()
             .and_then(|p| core.preview_route_plan(p, &ApplyOptions::default()).ok());
         if let Some(mm) = self.model_map.as_mut() {
+            mm.tab = ModelMapTab::Rules;
             mm.template_picker = None;
             mm.profile_picker = None;
             mm.unmatched_overlay = None;
@@ -1787,7 +1810,8 @@ impl App {
             .and_then(|mm| mm.suggest_overlay.as_ref())
             .and_then(|sg| sg.plan.clone());
         let Some(plan) = plan else {
-            self.message = Some("No suggested plan available (press c to refresh catalog)".into());
+            self.message =
+                Some("No suggested plan available (x → Refresh provider catalog)".into());
             return;
         };
         match core.commit_route_plan(&plan, &ApplyOptions::default()) {
@@ -1876,6 +1900,7 @@ impl App {
                 }
             })
             .collect();
+        mm.tab = ModelMapTab::Rules;
         mm.template_picker = None;
         mm.profile_picker = None;
         mm.suggest_overlay = None;
@@ -1934,7 +1959,7 @@ impl App {
         };
         if item.candidate_models.is_empty() {
             self.message = Some(format!(
-                "No probed models for '{}'; press c to refresh catalog",
+                "No probed models for '{}'; press x → Refresh provider catalog",
                 item.provider_id
             ));
             return;

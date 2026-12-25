@@ -339,7 +339,7 @@ fn event_loop(
         let key = match event::read().map_err(|e| CoreError::Proxy(format!("read event: {e}")))? {
             Event::Key(key) => key,
             Event::Resize(_, h) => {
-                app.last_term_height = h;
+                app.handle_terminal_resize(h);
                 dirty = true;
                 continue;
             }

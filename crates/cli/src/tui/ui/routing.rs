@@ -229,7 +229,7 @@ fn draw_model_map_body(
         if let Some(plan) = sg.plan.as_ref() {
             if plan.rationale.is_empty() {
                 lines.push(Line::from(Span::styled(
-                    "  (no catalog models available; press Esc then c to refresh catalog)",
+                    "  (no catalog models available; press Esc then x → Refresh provider catalog)",
                     Style::default().fg(Color::Yellow),
                 )));
             } else {
@@ -264,7 +264,7 @@ fn draw_model_map_body(
                 Span::styled(mode_str, Style::default().fg(Color::Green)),
             ]),
             Line::from(Span::styled(
-                "  ←/→ model  Tab provider  Space toggle Tier/Override  Enter apply",
+                "  Enter pick model · a apply · Tab provider · Space Tier/Override",
                 Style::default().fg(Color::DarkGray),
             )),
             Line::from(""),
@@ -846,6 +846,15 @@ fn draw_rules_tab(f: &mut Frame, mm: &crate::tui::app::ModelMapState, area: Rect
         "  OVERRIDES (legacy exact / * — [a] add, [Enter] pick, [d] delete)",
         Style::default().fg(Color::DarkGray),
     )));
+    // Scroll vertically so the active RulesCursor row is always visible even
+    // at 22–24 row terminals with many legacy Overrides.
+    let active_line_idx = match mm.rules_cursor {
+        RulesCursor::Override(idx) => lines.len().saturating_add(idx),
+        RulesCursor::Matrix { tier_idx, .. } => {
+            let hdr_offset = lines.len().saturating_sub(if tight { 5 } else { 6 });
+            hdr_offset.saturating_add(tier_idx)
+        }
+    };
     if mm.rows.is_empty() {
         lines.push(Line::from(Span::styled(
             "  (no overrides configured; press [a] to add)",
@@ -868,7 +877,20 @@ fn draw_rules_tab(f: &mut Frame, mm: &crate::tui::app::ModelMapState, area: Rect
         }
     }
 
-    f.render_widget(Paragraph::new(lines), area);
+    let max_h = area.height as usize;
+    let total_lines = lines.len();
+    let scroll_y = if max_h == 0 || total_lines <= max_h {
+        0
+    } else {
+        match mm.rules_cursor {
+            RulesCursor::Matrix { .. } => 0,
+            RulesCursor::Override(_) => active_line_idx
+                .saturating_sub(max_h / 2)
+                .min(total_lines.saturating_sub(max_h)),
+        }
+    };
+
+    f.render_widget(Paragraph::new(lines).scroll((scroll_y as u16, 0)), area);
 }
 
 pub(super) fn draw_routes(f: &mut Frame, app: &App, area: Rect) {

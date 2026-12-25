@@ -3529,3 +3529,79 @@ fn routes_explain_bar_focus_expand_and_esc_preserves_routes() {
     assert!(!app.routes_edit.as_ref().unwrap().explain_bar.focused);
     assert!(app.is_routing());
 }
+
+#[test]
+fn review_fix_profile_switch_and_suggest_reset_tab_and_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+    core.db().set_model_mapping("sonnet", "p1", "m1").unwrap();
+    core.db()
+        .save_model_map_profile("empty-ish", "", None)
+        .unwrap();
+    core.db()
+        .remove_model_mapping("sonnet", Some("p1"))
+        .unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    // Simulate cursor previously on Override(3) (past new row count)
+    app.model_map.as_mut().unwrap().rules_cursor = RulesCursor::Override(3);
+    app.model_map_switch_tab(&core, ModelMapTab::Profiles);
+    app.model_map_profile_switch(&core);
+    let mm = app.model_map.as_ref().unwrap();
+    assert_eq!(
+        mm.tab,
+        ModelMapTab::Rules,
+        "profile switch must return mm.tab to Rules"
+    );
+    assert_eq!(
+        mm.rules_cursor,
+        RulesCursor::Matrix {
+            tier_idx: 0,
+            provider_idx: 0
+        },
+        "profile switch must reset stale Override cursor"
+    );
+
+    // Suggest opened from Templates must also reset mm.tab to Rules.
+    app.model_map_switch_tab(&core, ModelMapTab::Templates);
+    app.model_map_open_suggest(&core);
+    assert_eq!(app.model_map.as_ref().unwrap().tab, ModelMapTab::Rules);
+}
+
+#[test]
+fn review_fix_resize_below_22_unfocuses_explain_bar() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    app.focus_explain_bar(&core, false);
+    assert!(app.model_map.as_ref().unwrap().explain_bar.focused);
+    app.handle_terminal_resize(20);
+    assert!(!app.model_map.as_ref().unwrap().explain_bar.focused);
+
+    app.cancel_edit();
+    app.start_routes(&core);
+    app.focus_explain_bar(&core, false);
+    assert!(app.routes_edit.as_ref().unwrap().explain_bar.focused);
+    app.handle_terminal_resize(20);
+    assert!(!app.routes_edit.as_ref().unwrap().explain_bar.focused);
+}
+
+#[test]
+fn review_fix_paste_into_explain_bar_updates_last_query() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    app.focus_explain_bar(&core, false);
+    app.edit_clear_field();
+    app.edit_paste("claude-opus-4-6");
+    app.refresh_explain_bar(&core);
+    assert_eq!(app.last_explain_query.as_deref(), Some("claude-opus-4-6"));
+}

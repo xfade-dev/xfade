@@ -403,16 +403,34 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                     ("x", "actions"),
                     ("Esc", "back"),
                 ],
-                crate::tui::app::ModelMapTab::Templates => &[
-                    ("↑/↓", "tpl"),
-                    ("←/→", "prov"),
-                    ("Enter", "apply"),
-                    ("p", "probe"),
-                    ("Space", "mode"),
-                    ("Tab", "view"),
-                    ("x", "actions"),
-                    ("Esc", "back"),
-                ],
+                crate::tui::app::ModelMapTab::Templates => {
+                    if mm
+                        .template_picker
+                        .as_ref()
+                        .is_some_and(|tp| tp.focus == crate::tui::app::TemplateFocus::Rows)
+                    {
+                        &[
+                            ("↑/↓", "row"),
+                            ("Enter", "pick"),
+                            ("←/→", "prov"),
+                            ("d", "clr"),
+                            ("Tab", "view"),
+                            ("x", "actions"),
+                            ("Esc", "back"),
+                        ]
+                    } else {
+                        &[
+                            ("↑/↓", "tpl"),
+                            ("←/→", "prov"),
+                            ("e", "edit"),
+                            ("Enter", "apply"),
+                            ("p", "probe"),
+                            ("Tab", "view"),
+                            ("x", "actions"),
+                            ("Esc", "back"),
+                        ]
+                    }
+                }
                 crate::tui::app::ModelMapTab::Profiles => {
                     if mm
                         .profile_picker

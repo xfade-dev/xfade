@@ -193,11 +193,24 @@ pub(super) fn draw_explain_overlay(f: &mut Frame, app: &App, area: Rect) {
             }
         }
     }
+    let inner_w = w.saturating_sub(2) as usize;
+    let clamped_lines: Vec<Line<'_>> = lines
+        .into_iter()
+        .map(|line| {
+            let raw: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            if display_width(&raw) <= inner_w {
+                line
+            } else {
+                let first_style = line.spans.first().map(|s| s.style).unwrap_or_default();
+                Line::from(Span::styled(truncate_display(&raw, inner_w), first_style))
+            }
+        })
+        .collect();
     f.render_widget(Clear, popup);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::Cyan))
         .title(" Route Explain · Live Resolver ");
-    f.render_widget(Paragraph::new(lines).block(block), popup);
+    f.render_widget(Paragraph::new(clamped_lines).block(block), popup);
 }

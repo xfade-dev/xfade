@@ -2092,3 +2092,40 @@ fn routes_view_renders_inline_explain_bar_and_collapses_when_short() {
         "Routes footer must show / explain:\n{text20}"
     );
 }
+
+#[test]
+fn review_fix_rules_scrolls_to_focused_override_and_templates_footer_matches_focus() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("glm", ToolKind::ClaudeCode, Some("http://gw:3000".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    for i in 0..8 {
+        core.db()
+            .set_model_mapping(&format!("ov-{i}"), "glm", &format!("m-{i}"))
+            .unwrap();
+    }
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    app.model_map.as_mut().unwrap().rules_cursor = crate::tui::app::RulesCursor::Override(7);
+
+    let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    term.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&term);
+    assert!(
+        text.contains("ov-7") && text.contains("▸"),
+        "focused override ov-7 must scroll into view at 24 rows:\n{text}"
+    );
+
+    // Templates footer must reflect Rows focus vs List focus.
+    app.model_map_switch_tab(&core, crate::tui::app::ModelMapTab::Templates);
+    app.model_map_template_enter_row_focus();
+    term.draw(|f| draw(f, &app, &[])).unwrap();
+    let row_text = buffer_text(&term);
+    assert!(
+        row_text.contains("Enter pick") && row_text.contains("d clr"),
+        "Templates Rows footer must match active keybinds:\n{row_text}"
+    );
+}
