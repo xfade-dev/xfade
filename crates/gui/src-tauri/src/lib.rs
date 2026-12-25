@@ -90,6 +90,7 @@ pub fn run() {
             commands::commit_route_plan,
             commands::undo_route_change,
             commands::refresh_provider_catalog,
+            commands::list_model_candidates,
             commands::list_model_overrides,
         ])
         .on_window_event(|window, event| {

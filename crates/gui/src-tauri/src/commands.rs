@@ -1066,6 +1066,124 @@ pub async fn refresh_provider_catalog(
         .map_err(err)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelCandidateSource {
+    Catalog,
+    History,
+    Configured,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelCandidateDto {
+    pub id: String,
+    pub source: ModelCandidateSource,
+    pub context_window: Option<u32>,
+}
+
+fn push_candidate(
+    out: &mut Vec<ModelCandidateDto>,
+    index: &mut std::collections::HashMap<String, usize>,
+    id: &str,
+    source: ModelCandidateSource,
+    context_window: Option<u32>,
+) {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Some(&i) = index.get(trimmed) {
+        if out[i].context_window.is_none() {
+            out[i].context_window = context_window;
+        }
+        return;
+    }
+    index.insert(trimmed.to_string(), out.len());
+    out.push(ModelCandidateDto {
+        id: trimmed.to_string(),
+        source,
+        context_window,
+    });
+}
+
+fn build_model_candidates(
+    core: &Core,
+    provider_id: Option<&str>,
+) -> CmdResult<Vec<ModelCandidateDto>> {
+    let scope = provider_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "*");
+    let mut out = Vec::new();
+    let mut index = std::collections::HashMap::new();
+
+    if let Ok(rows) = core.db().list_provider_catalog(scope) {
+        for row in rows {
+            push_candidate(
+                &mut out,
+                &mut index,
+                &row.model_id,
+                ModelCandidateSource::Catalog,
+                row.context_window,
+            );
+        }
+    }
+
+    if let Ok(history) = core.db().list_successful_provider_models(30) {
+        match scope {
+            Some(pid) => {
+                for m in history.get(pid).into_iter().flatten() {
+                    push_candidate(&mut out, &mut index, m, ModelCandidateSource::History, None);
+                }
+            }
+            None => {
+                for models in history.values() {
+                    for m in models {
+                        push_candidate(
+                            &mut out,
+                            &mut index,
+                            m,
+                            ModelCandidateSource::History,
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(providers) = core.list(None) {
+        for p in providers {
+            if scope.is_some_and(|pid| p.id != pid) {
+                continue;
+            }
+            for id in xfade_core::adapters::model_ids(&p.extra) {
+                push_candidate(
+                    &mut out,
+                    &mut index,
+                    &id,
+                    ModelCandidateSource::Configured,
+                    None,
+                );
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+#[tauri::command]
+pub async fn list_model_candidates(
+    state: State<'_, AppState>,
+    provider_id: Option<String>,
+) -> CmdResult<Vec<ModelCandidateDto>> {
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        build_model_candidates(&core, provider_id.as_deref())
+    })
+    .await
+    .map_err(err)?
+}
+
 #[tauri::command]
 pub async fn list_model_overrides(
     state: State<'_, AppState>,
@@ -1322,6 +1440,76 @@ mod tests {
         assert_eq!(
             after_reset.resolved_visible_tools,
             vec![ToolKind::ClaudeCode, ToolKind::Codex]
+        );
+    }
+
+    #[test]
+    fn list_model_candidates_dedupes_and_orders_catalog_history_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = test_core(&dir);
+        let mut p1 = Provider::new("p1", ToolKind::ClaudeCode, Some("http://p1".into()));
+        p1.extra = serde_json::json!({
+            "model": "cfg-m",
+            "model_list": ["cat-m"]
+        });
+        core.add_provider(p1, Some("sk-test")).unwrap();
+        core.add_provider(
+            Provider::new("other", ToolKind::ClaudeCode, Some("http://other".into())),
+            Some("sk-other"),
+        )
+        .unwrap();
+
+        core.db()
+            .upsert_provider_catalog_batch("p1", &["cat-m".to_string(), "only-cat".to_string()])
+            .unwrap();
+        core.db()
+            .conn()
+            .execute(
+                "UPDATE provider_catalog SET context_window = 200000 WHERE provider_id = 'p1' AND model_id = 'cat-m'",
+                [],
+            )
+            .unwrap();
+        core.db()
+            .upsert_provider_catalog_batch("other", &["other-only".to_string()])
+            .unwrap();
+
+        for model in ["hist-m", "cat-m"] {
+            core.db()
+                .insert_request_log(&xfade_core::store::db::RequestLog {
+                    ts: "2099-01-01T00:00:00Z".to_string(),
+                    endpoint: "/v1/messages".into(),
+                    model: Some(model.into()),
+                    provider_id: "p1".into(),
+                    tool: "claude".into(),
+                    status: 200,
+                    prompt_tokens: 10,
+                    completion_tokens: 5,
+                    cached_prompt_tokens: 0,
+                    cache_write_tokens: 0,
+                    duration_ms: 10,
+                    error: None,
+                    session_id: None,
+                    cost_usd_micros: 0,
+                    route_match_status: None,
+                    matched_tier: None,
+                    match_layer: None,
+                })
+                .unwrap();
+        }
+
+        let got = build_model_candidates(&core, Some("p1")).unwrap();
+        let summary: Vec<(&str, ModelCandidateSource, Option<u32>)> = got
+            .iter()
+            .map(|c| (c.id.as_str(), c.source, c.context_window))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("cat-m", ModelCandidateSource::Catalog, Some(200_000)),
+                ("only-cat", ModelCandidateSource::Catalog, None),
+                ("hist-m", ModelCandidateSource::History, None),
+                ("cfg-m", ModelCandidateSource::Configured, None),
+            ]
         );
     }
 }

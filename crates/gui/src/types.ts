@@ -151,6 +151,14 @@ export interface RoutingMatrixView {
   latest_undo_snapshot_id: string | null;
 }
 
+export type ModelCandidateSource = "catalog" | "history" | "configured";
+
+export interface ModelCandidateDto {
+  id: string;
+  source: ModelCandidateSource;
+  context_window: number | null;
+}
+
 export interface ModelOverrideRow {
   tool: string;
   client_model: string;
