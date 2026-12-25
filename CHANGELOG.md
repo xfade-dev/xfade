@@ -2,6 +2,16 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## v0.20.1 — 2026-12-25
+
+### Release & Desktop Packaging
+- **fix(release,gui)**: Aligned `@tauri-apps/api` (`2.12.5`) and `@tauri-apps/cli` (`2.12.6`) with `tauri` (`2.12.7`) in `Cargo.lock` so desktop bundling (`tauri build`) passes major/minor version checks.
+- **ci(release)**: Added `scripts/ci/check-release-sync.py` (enforced in CI `frontend` job and `just sync-check` / `just preflight`) to verify version, `Cargo.lock`, Tauri crate/npm major/minor, `CHANGELOG.md`, and release notes alignment.
+- **ci(release)**: Hardened `.github/workflows/release.yml` so `release` runs whenever all CLI targets succeed (`if: ${{ always() && needs.cli.result == 'success' }}`) and added `timeout-minutes: 30` on best-effort GUI packaging jobs.
+
+### Docs
+- **docs(release)**: Documented the Tauri alignment requirement, tag immutability rule, and post-release `xfade.dev` website sync steps in `RELEASE.md`.
+
 ## v0.20.0 — 2026-12-25
 
 ### Features
