@@ -322,7 +322,10 @@ pub enum ModelMapKeyEffect {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RulesCursor {
-    Matrix { tier_idx: usize, provider_idx: usize },
+    Matrix {
+        tier_idx: usize,
+        provider_idx: usize,
+    },
     Override(usize),
 }
 
@@ -363,6 +366,7 @@ pub struct RoutesState {
     pub editing_model: bool,
     pub target_protocol: String,
     pub model_override: Option<String>,
+    pub explain_bar: ExplainBarState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

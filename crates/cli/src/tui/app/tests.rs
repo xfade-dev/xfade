@@ -2727,12 +2727,8 @@ fn rules_cursor_moves_continuously_between_matrix_and_overrides() {
     let core = test_core(&dir);
     add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
     add(&core, ToolKind::ClaudeCode, "p2", Some("http://p2"));
-    core.db()
-        .set_model_mapping("sonnet", "p1", "m1")
-        .unwrap();
-    core.db()
-        .set_model_mapping("haiku", "p2", "m2")
-        .unwrap();
+    core.db().set_model_mapping("sonnet", "p1", "m1").unwrap();
+    core.db().set_model_mapping("haiku", "p2", "m2").unwrap();
 
     let mut app = App::new(ToolKind::ClaudeCode, &core);
     app.start_model_map(&core);
@@ -2863,12 +2859,7 @@ fn override_delete_does_not_remove_tier_matrix_cell() {
 
     let mut app = App::new(ToolKind::ClaudeCode, &core);
     app.start_model_map(&core);
-    app.model_map_commit_matrix_cell(
-        &core,
-        xfade_core::model_alias::Tier::Flagship,
-        "p1",
-        "v2-m",
-    );
+    app.model_map_commit_matrix_cell(&core, xfade_core::model_alias::Tier::Flagship, "p1", "v2-m");
     // Jump cursor to Override(0)
     app.model_map.as_mut().unwrap().rules_cursor = RulesCursor::Override(0);
     app.model_map_rules_delete(&core);
@@ -3082,7 +3073,10 @@ fn explain_bar_refreshes_immediately_after_matrix_and_override_edits() {
                 .iter()
                 .any(|e| e.model_override.as_deref() == Some("sonnet-live-v2"))
         });
-    assert!(!still_v2, "explain bar must refresh right after matrix clear");
+    assert!(
+        !still_v2,
+        "explain bar must refresh right after matrix clear"
+    );
 }
 
 #[test]
@@ -3336,7 +3330,9 @@ fn profiles_tab_save_switch_delete_and_refreshes_explain() {
     assert_eq!(core.db().list_model_map_profiles().unwrap().len(), 1);
 
     // Remove mapping, toggle mode, switch profile -> restores mapping and refreshes explain bar.
-    core.db().remove_model_mapping("sonnet", Some("p1")).unwrap();
+    core.db()
+        .remove_model_mapping("sonnet", Some("p1"))
+        .unwrap();
     let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Char(' ')));
     assert!(
         app.model_map
@@ -3348,7 +3344,11 @@ fn profiles_tab_save_switch_delete_and_refreshes_explain() {
             .merge
     );
     let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Enter));
-    assert!(core.db().get_model_mappings().unwrap().contains_key("sonnet"));
+    assert!(core
+        .db()
+        .get_model_mappings()
+        .unwrap()
+        .contains_key("sonnet"));
     assert!(app.model_map.as_ref().unwrap().explain_bar.result.is_some());
 
     // Delete profile with `d`
@@ -3386,21 +3386,39 @@ fn actions_menu_dispatches_all_seven_actions() {
 
     // 1: Explain
     app.model_map_open_actions();
-    app.model_map.as_mut().unwrap().actions_menu.as_mut().unwrap().selected = 1;
+    app.model_map
+        .as_mut()
+        .unwrap()
+        .actions_menu
+        .as_mut()
+        .unwrap()
+        .selected = 1;
     assert_eq!(app.model_map_actions_run(&core), ModelMapKeyEffect::None);
     assert!(app.explain_overlay.is_some());
     app.model_map_close_explain();
 
     // 2: Suggest
     app.model_map_open_actions();
-    app.model_map.as_mut().unwrap().actions_menu.as_mut().unwrap().selected = 2;
+    app.model_map
+        .as_mut()
+        .unwrap()
+        .actions_menu
+        .as_mut()
+        .unwrap()
+        .selected = 2;
     assert_eq!(app.model_map_actions_run(&core), ModelMapKeyEffect::None);
     assert!(app.model_map.as_ref().unwrap().suggest_overlay.is_some());
     app.model_map_close_suggest();
 
     // 3: RefreshCatalog
     app.model_map_open_actions();
-    app.model_map.as_mut().unwrap().actions_menu.as_mut().unwrap().selected = 3;
+    app.model_map
+        .as_mut()
+        .unwrap()
+        .actions_menu
+        .as_mut()
+        .unwrap()
+        .selected = 3;
     assert_eq!(
         app.model_map_actions_run(&core),
         ModelMapKeyEffect::RefreshCatalog
@@ -3409,7 +3427,13 @@ fn actions_menu_dispatches_all_seven_actions() {
 
     // 4: SyncTemplates
     app.model_map_open_actions();
-    app.model_map.as_mut().unwrap().actions_menu.as_mut().unwrap().selected = 4;
+    app.model_map
+        .as_mut()
+        .unwrap()
+        .actions_menu
+        .as_mut()
+        .unwrap()
+        .selected = 4;
     assert_eq!(
         app.model_map_actions_run(&core),
         ModelMapKeyEffect::SyncTemplates
@@ -3419,19 +3443,89 @@ fn actions_menu_dispatches_all_seven_actions() {
     // 5: ToggleMerge
     assert!(!app.model_map.as_ref().unwrap().models_merge);
     app.model_map_open_actions();
-    app.model_map.as_mut().unwrap().actions_menu.as_mut().unwrap().selected = 5;
+    app.model_map
+        .as_mut()
+        .unwrap()
+        .actions_menu
+        .as_mut()
+        .unwrap()
+        .selected = 5;
     assert_eq!(app.model_map_actions_run(&core), ModelMapKeyEffect::None);
     assert!(app.model_map.as_ref().unwrap().models_merge);
 
     // 6: Undo (no snapshot -> error message handled cleanly)
     app.model_map_open_actions();
-    app.model_map.as_mut().unwrap().actions_menu.as_mut().unwrap().selected = 6;
+    app.model_map
+        .as_mut()
+        .unwrap()
+        .actions_menu
+        .as_mut()
+        .unwrap()
+        .selected = 6;
     assert_eq!(app.model_map_actions_run(&core), ModelMapKeyEffect::None);
     assert!(app.message.is_some());
 
     // 0: FixUnmatched (0 unmatched -> clean notice)
     app.model_map_open_actions();
-    app.model_map.as_mut().unwrap().actions_menu.as_mut().unwrap().selected = 0;
+    app.model_map
+        .as_mut()
+        .unwrap()
+        .actions_menu
+        .as_mut()
+        .unwrap()
+        .selected = 0;
     assert_eq!(app.model_map_actions_run(&core), ModelMapKeyEffect::None);
-    assert!(app.message.as_deref().unwrap_or("").contains("No unmatched"));
+    assert!(app
+        .message
+        .as_deref()
+        .unwrap_or("")
+        .contains("No unmatched"));
+}
+
+#[test]
+fn routes_explain_bar_focus_expand_and_esc_preserves_routes() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.last_term_height = 24;
+    app.start_routes(&core);
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+    assert_eq!(
+        app.routes_edit.as_ref().unwrap().explain_bar.query,
+        "claude-sonnet-5-5[1m]"
+    );
+
+    crate::tui::handle_routes_key(&core, &mut app, key(KeyCode::Char('/')));
+    assert!(app.routes_edit.as_ref().unwrap().explain_bar.focused);
+
+    // Clear and type 'q' -> must go into query, not close Routes.
+    crate::tui::handle_routes_key(
+        &core,
+        &mut app,
+        KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+    );
+    crate::tui::handle_routes_key(&core, &mut app, key(KeyCode::Char('q')));
+    assert!(app.is_routing());
+    assert_eq!(app.routes_edit.as_ref().unwrap().explain_bar.query, "q");
+
+    // Enter expands shared full explain overlay.
+    crate::tui::handle_routes_key(&core, &mut app, key(KeyCode::Enter));
+    assert!(app.explain_overlay.is_some());
+    assert!(!app.routes_edit.as_ref().unwrap().explain_bar.focused);
+
+    // Esc closes overlay without closing Routes.
+    crate::tui::handle_routes_key(&core, &mut app, key(KeyCode::Esc));
+    assert!(app.explain_overlay.is_none());
+    assert!(app.is_routing());
+
+    // Focus bar -> Esc unfocuses without closing Routes.
+    crate::tui::handle_routes_key(&core, &mut app, key(KeyCode::Char('/')));
+    assert!(app.routes_edit.as_ref().unwrap().explain_bar.focused);
+    crate::tui::handle_routes_key(&core, &mut app, key(KeyCode::Esc));
+    assert!(!app.routes_edit.as_ref().unwrap().explain_bar.focused);
+    assert!(app.is_routing());
 }

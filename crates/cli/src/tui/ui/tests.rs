@@ -321,7 +321,7 @@ fn visual_profiles_cover_responsive_screens_without_color_leaks() {
         GradientMode::NoColor,
     ] {
         for (width, height) in [(30, 13), (60, 20), (80, 15), (80, 24), (120, 32), (160, 40)] {
-            for screen in 0..6 {
+            for screen in 0..9 {
                 let mut app = App::new(ToolKind::ClaudeCode, &core);
                 match screen {
                     1 => app.show_help = true,
@@ -329,6 +329,18 @@ fn visual_profiles_cover_responsive_screens_without_color_leaks() {
                     3 => app.start_config(&core),
                     4 => app.start_routes(&core),
                     5 => app.start_model_map(&core),
+                    6 => {
+                        app.start_model_map(&core);
+                        app.model_map_switch_tab(&core, crate::tui::app::ModelMapTab::Templates);
+                    }
+                    7 => {
+                        app.start_model_map(&core);
+                        app.model_map_switch_tab(&core, crate::tui::app::ModelMapTab::Profiles);
+                    }
+                    8 => {
+                        app.start_model_map(&core);
+                        app.model_map_open_actions();
+                    }
                     _ => {}
                 }
                 let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -1123,7 +1135,10 @@ fn model_map_view_renders_rules_and_merge_toggle() {
     terminal.draw(|f| draw(f, &app, &[])).unwrap();
     let tpl_text = buffer_text(&terminal);
     assert!(tpl_text.contains("Provider:"), "got:\n{tpl_text}");
-    assert!(tpl_text.contains("Claude Code Best Practice"), "got:\n{tpl_text}");
+    assert!(
+        tpl_text.contains("Claude Code Best Practice"),
+        "got:\n{tpl_text}"
+    );
 }
 
 #[test]
@@ -1899,7 +1914,10 @@ fn rules_matrix_degrades_below_88_cols_and_windows_over_4_providers() {
     let mut term80 = Terminal::new(TestBackend::new(80, 24)).unwrap();
     term80.draw(|f| draw(f, &app, &[])).unwrap();
     let text80 = buffer_text(&term80);
-    assert!(text80.contains("▸"), "compact view missing cursor:\n{text80}");
+    assert!(
+        text80.contains("▸"),
+        "compact view missing cursor:\n{text80}"
+    );
     assert!(
         text80.contains("flagship") || text80.contains("opus"),
         "compact view missing tier labels:\n{text80}"
@@ -1973,7 +1991,10 @@ fn templates_tab_renders_master_detail_split_and_narrow_stack() {
     let mut term110 = Terminal::new(TestBackend::new(110, 28)).unwrap();
     term110.draw(|f| draw(f, &app, &[])).unwrap();
     let text110 = buffer_text(&term110);
-    assert!(text110.contains("★"), "missing recommended star:\n{text110}");
+    assert!(
+        text110.contains("★"),
+        "missing recommended star:\n{text110}"
+    );
     assert!(
         text110.contains("Provider:") && text110.contains("Mode:") && text110.contains("Force:"),
         "missing right-pane explicit controls:\n{text110}"
@@ -2037,4 +2058,37 @@ fn profiles_tab_and_actions_overlay_render_cleanly() {
             "missing action '{expected}' in:\n{text_a}"
         );
     }
+}
+
+#[test]
+fn routes_view_renders_inline_explain_bar_and_collapses_when_short() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("glm", ToolKind::ClaudeCode, Some("http://gw:3000".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_routes(&core);
+
+    let mut term24 = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    term24.draw(|f| draw(f, &app, &[])).unwrap();
+    let text24 = buffer_text(&term24);
+    assert!(
+        text24.contains("Proxy Routes") && text24.contains("Explain:"),
+        "expected inline Explain bar inside Routes at 24 rows:\n{text24}"
+    );
+
+    let mut term20 = Terminal::new(TestBackend::new(100, 20)).unwrap();
+    term20.draw(|f| draw(f, &app, &[])).unwrap();
+    let text20 = buffer_text(&term20);
+    assert!(
+        !text20.contains("Explain:"),
+        "inline Explain bar must collapse below 22 rows in Routes:\n{text20}"
+    );
+    assert!(
+        text20.contains("/ explain"),
+        "Routes footer must show / explain:\n{text20}"
+    );
 }

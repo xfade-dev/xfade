@@ -370,11 +370,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         if mm.actions_menu.is_some() {
             &[("↑/↓", "move"), ("Enter", "run"), ("Esc/x", "close")]
         } else if mm.explain_bar.focused {
-            &[
-                ("type", "model"),
-                ("Enter", "detail"),
-                ("Esc", "done"),
-            ]
+            &[("type", "model"), ("Enter", "detail"), ("Esc", "done")]
         } else if mm.editing.is_some() {
             &[
                 ("Tab", "field"),
@@ -439,7 +435,9 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             }
         }
     } else if let Some(r) = app.routes_edit.as_ref() {
-        if r.editing_model {
+        if r.explain_bar.focused {
+            &[("type", "model"), ("Enter", "detail"), ("Esc", "done")]
+        } else if r.editing_model {
             &[
                 ("←/→", "probed"),
                 ("Ctrl+P", "models"),
@@ -452,6 +450,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 ("Space", "toggle"),
                 ("+/-", "order"),
                 ("e", "model"),
+                ("/", "explain"),
                 ("Enter", "save"),
                 ("Esc", "cancel"),
             ]

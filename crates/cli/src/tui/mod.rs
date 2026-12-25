@@ -355,6 +355,10 @@ fn event_loop(
                         .model_map
                         .as_ref()
                         .is_some_and(|mm| mm.explain_bar.focused)
+                        || app
+                            .routes_edit
+                            .as_ref()
+                            .is_some_and(|r| r.explain_bar.focused)
                     {
                         app.refresh_explain_bar(core);
                     }
@@ -525,8 +529,20 @@ fn event_loop(
         }
 
         if app.is_model_mapping() {
+            let prev_tpl_prov = app
+                .model_map
+                .as_ref()
+                .and_then(|mm| mm.template_picker.as_ref().map(|tp| tp.provider_idx));
             match handle_model_map_key(core, &mut app, key) {
-                ModelMapKeyEffect::None => {}
+                ModelMapKeyEffect::None => {
+                    let cur_tpl_prov = app
+                        .model_map
+                        .as_ref()
+                        .and_then(|mm| mm.template_picker.as_ref().map(|tp| tp.provider_idx));
+                    if cur_tpl_prov.is_some() && cur_tpl_prov != prev_tpl_prov {
+                        maybe_auto_probe_template_provider(core, &mut app, &model_probe_tx);
+                    }
+                }
                 ModelMapKeyEffect::ProbeAll => {
                     if !app.model_probing.is_empty() {
                         app.message = Some("model probe already running…".into());
@@ -548,45 +564,7 @@ fn event_loop(
         }
 
         if app.is_routing() {
-            let editing_model = app.routes_edit.as_ref().is_some_and(|r| r.editing_model);
-            if editing_model {
-                match key.code {
-                    KeyCode::Esc | KeyCode::Enter => app.routes_finish_edit_model(),
-                    KeyCode::Left => app.edit_left(),
-                    KeyCode::Right => app.edit_right(),
-                    KeyCode::Home => app.edit_cursor_home(),
-                    KeyCode::End => app.edit_cursor_end(),
-                    KeyCode::Delete => app.edit_delete_forward(),
-                    KeyCode::Backspace => app.edit_backspace(),
-                    KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        app.edit_cursor_home()
-                    }
-                    KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        app.edit_cursor_end()
-                    }
-                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        app.edit_clear_field()
-                    }
-                    KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        app.open_model_picker(core);
-                    }
-                    KeyCode::Char(c) => app.edit_char(c),
-                    _ => {}
-                }
-            } else {
-                match key.code {
-                    KeyCode::Esc | KeyCode::Char('q') => app.cancel_edit(),
-                    KeyCode::Char('?') => app.open_help(),
-                    KeyCode::Enter => app.submit_input(core),
-                    KeyCode::Char('j') | KeyCode::Down => app.routes_next(),
-                    KeyCode::Char('k') | KeyCode::Up => app.routes_prev(),
-                    KeyCode::Char(' ') => app.routes_toggle_selected(),
-                    KeyCode::Char('K') | KeyCode::Char('+') => app.routes_move_up(),
-                    KeyCode::Char('J') | KeyCode::Char('-') => app.routes_move_down(),
-                    KeyCode::Char('e') | KeyCode::Char('m') => app.routes_start_edit_model(),
-                    _ => {}
-                }
-            }
+            handle_routes_key(core, &mut app, key);
             continue;
         }
 
@@ -1045,6 +1023,112 @@ pub(crate) fn handle_model_map_key(
         },
     }
     ModelMapKeyEffect::None
+}
+
+pub(crate) fn handle_routes_key(core: &Core, app: &mut App, key: event::KeyEvent) {
+    if app.explain_overlay.is_some() {
+        match key.code {
+            KeyCode::Esc => app.model_map_close_explain(),
+            KeyCode::Left => app.edit_cursor_left(),
+            KeyCode::Right => app.edit_cursor_right(),
+            KeyCode::Home => app.edit_cursor_home(),
+            KeyCode::End => app.edit_cursor_end(),
+            KeyCode::Delete => app.model_map_explain_delete(core),
+            KeyCode::Backspace => app.model_map_explain_backspace(core),
+            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.edit_cursor_home()
+            }
+            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.edit_cursor_end()
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.model_map_explain_clear(core)
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                app.model_map_explain_char(core, c)
+            }
+            _ => {}
+        }
+        return;
+    }
+    let Some(r) = app.routes_edit.as_ref() else {
+        return;
+    };
+    if r.explain_bar.focused {
+        match key.code {
+            KeyCode::Esc => app.cancel_edit(),
+            KeyCode::Enter => app.expand_explain_bar_to_overlay(core),
+            KeyCode::Left => app.edit_cursor_left(),
+            KeyCode::Right => app.edit_cursor_right(),
+            KeyCode::Home => app.edit_cursor_home(),
+            KeyCode::End => app.edit_cursor_end(),
+            KeyCode::Delete => app.explain_bar_delete(core),
+            KeyCode::Backspace => app.explain_bar_backspace(core),
+            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.edit_cursor_home()
+            }
+            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.edit_cursor_end()
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.explain_bar_clear(core)
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                app.explain_bar_char(core, c)
+            }
+            _ => {}
+        }
+        return;
+    }
+    if r.editing_model {
+        match key.code {
+            KeyCode::Esc | KeyCode::Enter => app.routes_finish_edit_model(),
+            KeyCode::Left => app.edit_left(),
+            KeyCode::Right => app.edit_right(),
+            KeyCode::Home => app.edit_cursor_home(),
+            KeyCode::End => app.edit_cursor_end(),
+            KeyCode::Delete => app.edit_delete_forward(),
+            KeyCode::Backspace => app.edit_backspace(),
+            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.edit_cursor_home()
+            }
+            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.edit_cursor_end()
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.edit_clear_field()
+            }
+            KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.open_model_picker(core);
+            }
+            KeyCode::Char(c) => app.edit_char(c),
+            _ => {}
+        }
+    } else {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => app.cancel_edit(),
+            KeyCode::Char('?') => app.open_help(),
+            KeyCode::Char('/') => {
+                app.focus_explain_bar(core, app.last_term_height < ui::explain_bar_min_height())
+            }
+            KeyCode::Enter => app.submit_input(core),
+            KeyCode::Char('j') | KeyCode::Down => app.routes_next(),
+            KeyCode::Char('k') | KeyCode::Up => app.routes_prev(),
+            KeyCode::Char(' ') => app.routes_toggle_selected(),
+            KeyCode::Char('K') | KeyCode::Char('+') => app.routes_move_up(),
+            KeyCode::Char('J') | KeyCode::Char('-') => app.routes_move_down(),
+            KeyCode::Char('e') | KeyCode::Char('m') => app.routes_start_edit_model(),
+            _ => {}
+        }
+    }
 }
 
 /// Token/latency aggregates for the status line, over the last `STATS_DAYS`.

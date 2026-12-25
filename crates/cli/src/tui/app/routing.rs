@@ -168,6 +168,14 @@ impl App {
                 core.explain_route(&tool_str, &q, snap).ok()
             };
         }
+        if let Some(r) = self.routes_edit.as_mut() {
+            let q = r.explain_bar.query.trim().to_string();
+            r.explain_bar.result = if q.is_empty() {
+                None
+            } else {
+                core.explain_route(&tool_str, &q, snap).ok()
+            };
+        }
     }
 
     pub fn focus_explain_bar(&mut self, core: &Core, short_terminal: bool) {
@@ -176,12 +184,19 @@ impl App {
                 .model_map
                 .as_ref()
                 .map(|mm| mm.explain_bar.query.clone())
+                .or_else(|| {
+                    self.routes_edit
+                        .as_ref()
+                        .map(|r| r.explain_bar.query.clone())
+                })
                 .unwrap_or_else(|| self.default_explain_query());
             self.open_explain_overlay_with_query(core, query);
             return;
         }
         if let Some(mm) = self.model_map.as_mut() {
             mm.explain_bar.focused = true;
+        } else if let Some(r) = self.routes_edit.as_mut() {
+            r.explain_bar.focused = true;
         }
         self.reset_cursor_to_end();
     }
@@ -190,6 +205,9 @@ impl App {
         let query = if let Some(mm) = self.model_map.as_mut() {
             mm.explain_bar.focused = false;
             mm.explain_bar.query.clone()
+        } else if let Some(r) = self.routes_edit.as_mut() {
+            r.explain_bar.focused = false;
+            r.explain_bar.query.clone()
         } else {
             self.default_explain_query()
         };
@@ -214,6 +232,9 @@ impl App {
             mm.suggest_overlay = None;
             mm.unmatched_overlay = None;
             mm.explain_bar.focused = false;
+        }
+        if let Some(r) = self.routes_edit.as_mut() {
+            r.explain_bar.focused = false;
         }
         self.explain_overlay = Some(ExplainOverlayState { query, result });
         self.reset_cursor_to_end();
@@ -247,6 +268,14 @@ impl App {
         if let Some(mm) = self.model_map.as_ref() {
             if mm.explain_bar.focused {
                 let q = mm.explain_bar.query.trim();
+                if !q.is_empty() {
+                    self.last_explain_query = Some(q.to_string());
+                }
+            }
+        }
+        if let Some(r) = self.routes_edit.as_ref() {
+            if r.explain_bar.focused {
+                let q = r.explain_bar.query.trim();
                 if !q.is_empty() {
                     self.last_explain_query = Some(q.to_string());
                 }
@@ -505,7 +534,11 @@ impl App {
                     .any(|c| c.tier == tier && c.provider_id == provider_id)
             });
         if !has_cell {
-            self.message = Some(format!("Cell {} / {} is already empty", tier.as_str(), provider_id));
+            self.message = Some(format!(
+                "Cell {} / {} is already empty",
+                tier.as_str(),
+                provider_id
+            ));
             return;
         }
         let plan = RoutePlan {
@@ -546,7 +579,12 @@ impl App {
             .model_map
             .as_ref()
             .and_then(|mm| mm.unmatched_overlay.as_ref())
-            .and_then(|uf| uf.items.get(uf.selected).cloned().map(|it| (uf.selected, it)))
+            .and_then(|uf| {
+                uf.items
+                    .get(uf.selected)
+                    .cloned()
+                    .map(|it| (uf.selected, it))
+            })
         else {
             return false;
         };
@@ -595,10 +633,7 @@ impl App {
         let Some(cur) = self.model_map.as_ref().map(|mm| mm.tab) else {
             return;
         };
-        let idx = ModelMapTab::ALL
-            .iter()
-            .position(|t| *t == cur)
-            .unwrap_or(0);
+        let idx = ModelMapTab::ALL.iter().position(|t| *t == cur).unwrap_or(0);
         let next = ModelMapTab::ALL[(idx + 1) % ModelMapTab::ALL.len()];
         self.model_map_switch_tab(core, next);
     }
@@ -607,10 +642,7 @@ impl App {
         let Some(cur) = self.model_map.as_ref().map(|mm| mm.tab) else {
             return;
         };
-        let idx = ModelMapTab::ALL
-            .iter()
-            .position(|t| *t == cur)
-            .unwrap_or(0);
+        let idx = ModelMapTab::ALL.iter().position(|t| *t == cur).unwrap_or(0);
         let prev = ModelMapTab::ALL[(idx + ModelMapTab::ALL.len() - 1) % ModelMapTab::ALL.len()];
         self.model_map_switch_tab(core, prev);
     }
@@ -737,22 +769,6 @@ impl App {
         }
     }
 
-    pub fn model_map_next(&mut self) {
-        if let Some(mm) = self.model_map.as_mut() {
-            if !mm.rows.is_empty() {
-                mm.selected_row = (mm.selected_row + 1) % mm.rows.len();
-            }
-        }
-    }
-
-    pub fn model_map_prev(&mut self) {
-        if let Some(mm) = self.model_map.as_mut() {
-            if !mm.rows.is_empty() {
-                mm.selected_row = (mm.selected_row + mm.rows.len() - 1) % mm.rows.len();
-            }
-        }
-    }
-
     pub fn model_map_start_add(&mut self) {
         let default_provider = self
             .selected_provider()
@@ -772,27 +788,7 @@ impl App {
         self.reset_cursor_to_end();
     }
 
-    pub fn model_map_start_edit(&mut self) {
-        let Some((alias, provider_id, upstream_model)) = self
-            .model_map
-            .as_ref()
-            .and_then(|mm| mm.rows.get(mm.selected_row).cloned())
-        else {
-            return;
-        };
-        let available_models = Self::models_for_provider_choice(&self.model_probes, &provider_id);
-        if let Some(mm) = self.model_map.as_mut() {
-            mm.editing = Some(ModelMapEdit {
-                field: ModelMapField::UpstreamModel,
-                alias,
-                provider_id,
-                upstream_model,
-                available_models,
-            });
-        }
-        self.reset_cursor_to_end();
-    }
-
+    #[cfg(test)]
     pub fn model_map_delete(&mut self, core: &Core) {
         let Some((alias, provider_id, _)) = self
             .model_map
@@ -990,13 +986,6 @@ impl App {
         });
     }
 
-    pub fn model_map_close_template(&mut self) {
-        if let Some(mm) = self.model_map.as_mut() {
-            mm.template_picker = None;
-            mm.tab = ModelMapTab::Rules;
-        }
-    }
-
     pub fn model_map_template_refresh_preview(&mut self) {
         let Some(mm) = self.model_map.as_mut() else {
             return;
@@ -1138,6 +1127,7 @@ impl App {
         true
     }
 
+    #[cfg(test)]
     pub fn model_map_template_toggle_focus(&mut self) {
         if let Some(tp) = self
             .model_map
@@ -1186,6 +1176,7 @@ impl App {
         });
     }
 
+    #[cfg(test)]
     pub fn model_map_template_row_cycle_model(&mut self, core: Option<&Core>, forward: bool) {
         {
             let Some(mm) = self.model_map.as_mut() else {
@@ -1484,13 +1475,6 @@ impl App {
         }
     }
 
-    pub fn model_map_close_profile(&mut self) {
-        if let Some(mm) = self.model_map.as_mut() {
-            mm.profile_picker = None;
-            mm.tab = ModelMapTab::Rules;
-        }
-    }
-
     pub fn model_map_profile_step(&mut self, forward: bool) {
         if let Some(pp) = self
             .model_map
@@ -1714,6 +1698,10 @@ impl App {
             if let Some(mm) = self.model_map.as_mut() {
                 mm.explain_bar.query = ex.query.clone();
                 mm.explain_bar.result = ex.result.clone();
+            }
+            if let Some(r) = self.routes_edit.as_mut() {
+                r.explain_bar.query = ex.query.clone();
+                r.explain_bar.result = ex.result.clone();
             }
             if !ex.query.trim().is_empty() {
                 self.last_explain_query = Some(ex.query.clone());
@@ -2191,13 +2179,24 @@ impl App {
             }
         }
 
+        let default_query = self.default_explain_query();
+        let snap = core.runtime_snapshot(std::time::Duration::from_millis(150));
+        let explain_result = core
+            .explain_route(self.tool.as_str(), &default_query, snap.as_ref())
+            .ok();
         self.routes_edit = Some(RoutesState {
             entries,
             selected_row: 0,
             editing_model: false,
             target_protocol,
             model_override,
+            explain_bar: ExplainBarState {
+                query: default_query,
+                focused: false,
+                result: explain_result,
+            },
         });
+        self.explain_overlay = None;
         self.message = None;
     }
 

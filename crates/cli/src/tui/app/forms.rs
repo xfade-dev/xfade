@@ -104,6 +104,9 @@ impl App {
             }
         }
         if let Some(r) = self.routes_edit.as_mut() {
+            if r.explain_bar.focused {
+                return Some((&mut r.explain_bar.query, false));
+            }
             if r.editing_model {
                 if let Some(entry) = r.entries.get_mut(r.selected_row) {
                     return Some((&mut entry.model, false));
@@ -504,6 +507,10 @@ impl App {
             }
         }
         if let Some(r) = self.routes_edit.as_mut() {
+            if r.explain_bar.focused {
+                r.explain_bar.focused = false;
+                return;
+            }
             if r.editing_model {
                 r.editing_model = false;
                 return;

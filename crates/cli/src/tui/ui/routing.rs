@@ -76,12 +76,18 @@ fn draw_model_map_tab_bar(f: &mut Frame, mm: &crate::tui::app::ModelMapState, ar
 }
 
 fn draw_actions_menu_overlay(f: &mut Frame, app: &App, area: Rect) {
-    let Some(menu) = app.model_map.as_ref().and_then(|mm| mm.actions_menu.as_ref()) else {
+    let Some(menu) = app
+        .model_map
+        .as_ref()
+        .and_then(|mm| mm.actions_menu.as_ref())
+    else {
         return;
     };
     let items = app.model_map_actions_items();
     let w = area.width.saturating_sub(6).min(52);
-    let h = (items.len() as u16 + 4).min(area.height.saturating_sub(2)).max(6);
+    let h = (items.len() as u16 + 4)
+        .min(area.height.saturating_sub(2))
+        .max(6);
     let x = area.x + area.width.saturating_sub(w) / 2;
     let y = area.y + area.height.saturating_sub(h) / 2;
     let popup = Rect::new(x, y, w, h);
@@ -179,8 +185,7 @@ fn draw_model_map_body(
                 )));
             }
         }
-        let block = Block::default()
-            .borders(Borders::NONE);
+        let block = Block::default().borders(Borders::NONE);
         f.render_widget(Paragraph::new(lines).block(block), area);
         return;
     }
@@ -500,9 +505,8 @@ fn draw_templates_tab(
     let is_rec = tpl.and_then(|t| t.client_tool) == Some(app.tool);
 
     let compact = detail_h < 10;
-    let ctrl_txt = format!(
-        "  Provider: {prov}  Mode: {mode_lbl}  Force: {force_lbl} [F]  [p probe]"
-    );
+    let ctrl_txt =
+        format!("  Provider: {prov}  Mode: {mode_lbl}  Force: {force_lbl} [F]  [p probe]");
     let mut hdr_lines = vec![Line::from(Span::styled(
         truncate_display(&ctrl_txt, detail_w),
         Style::default().fg(Color::Cyan),
@@ -536,7 +540,8 @@ fn draw_templates_tab(
     let mut diff_lines: Vec<Line<'static>> = Vec::new();
     if let Some(plan_prev) = tp.plan_preview.as_ref() {
         use xfade_core::router::plan::{CellDiffAction, IssueSeverity};
-        let (mut added, mut updated, mut removed, mut kept_manual) = (0usize, 0usize, 0usize, 0usize);
+        let (mut added, mut updated, mut removed, mut kept_manual) =
+            (0usize, 0usize, 0usize, 0usize);
         for d in &plan_prev.cell_diffs {
             match d.action {
                 CellDiffAction::Add { .. } => added += 1,
@@ -755,7 +760,10 @@ fn draw_rules_tab(f: &mut Frame, mm: &crate::tui::app::ModelMapState, area: Rect
 
         for (t_idx, tier) in xfade_core::model_alias::Tier::ALL.iter().enumerate() {
             let mut row_spans = vec![Span::styled(
-                format!("  {}", pad_right_display(tier_display_label(*tier), tier_col_w)),
+                format!(
+                    "  {}",
+                    pad_right_display(tier_display_label(*tier), tier_col_w)
+                ),
                 Style::default().add_modifier(Modifier::BOLD),
             )];
             row_spans.push(Span::raw("  "));
@@ -950,5 +958,16 @@ pub(super) fn draw_routes(f: &mut Frame, app: &App, area: Rect) {
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::Cyan))
         .title(format!(" Proxy Routes ({enabled_count} active) "));
-    f.render_widget(Paragraph::new(lines).block(block), area);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if f.area().height >= EXPLAIN_BAR_MIN_HEIGHT && inner.height >= 6 {
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(3), Constraint::Length(3)])
+            .split(inner);
+        f.render_widget(Paragraph::new(lines), split[0]);
+        draw_explain_bar(f, split[1], &r.explain_bar, app.text_cursor);
+    } else {
+        f.render_widget(Paragraph::new(lines), inner);
+    }
 }
