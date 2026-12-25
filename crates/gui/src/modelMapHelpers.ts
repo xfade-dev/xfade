@@ -1,4 +1,4 @@
-import type { ModelCandidateDto, ModelTier } from "./types";
+import type { ModelCandidateDto, ModelTier, RoutePlan } from "./types";
 
 function matchRank(candidate: string, query: string): number | null {
   const c = candidate.toLowerCase();
@@ -58,4 +58,52 @@ export function formatCandidateMeta(candidate: ModelCandidateDto): string {
     return `${candidate.context_window} ctx · ${sourceLabel}`;
   }
   return sourceLabel;
+}
+
+export function buildUnmatchedFixPlan(input: {
+  tool: string;
+  clientModel: string;
+  providerId: string;
+  upstreamModel: string;
+  asOverride: boolean;
+  tier: ModelTier | null;
+}): RoutePlan {
+  const upstream = input.upstreamModel.trim();
+  const useTier = !input.asOverride && input.tier !== null;
+  return {
+    plan_version: 1,
+    tool: input.tool,
+    scope: { kind: "partial_upsert" },
+    origin: { kind: "manual" },
+    cell_ops: useTier
+      ? [
+          {
+            op: "upsert",
+            tier: input.tier as ModelTier,
+            provider_id: input.providerId,
+            upstream_model: upstream,
+            priority: null,
+            weight: null,
+          },
+        ]
+      : [],
+    override_ops: useTier
+      ? []
+      : [
+          {
+            op: "upsert",
+            client_model: input.clientModel,
+            provider_id: input.providerId,
+            upstream_model: upstream,
+            priority: null,
+          },
+        ],
+    rationale: [
+      {
+        target: input.clientModel,
+        reason: "unmatched quick-fix",
+        confidence: 1.0,
+      },
+    ],
+  };
 }

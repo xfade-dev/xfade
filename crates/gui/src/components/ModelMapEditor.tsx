@@ -29,6 +29,7 @@ import {
   switchModelMapProfile,
   undoRouteChange,
 } from "../api";
+import { buildUnmatchedFixPlan, inferUnmatchedTierHint } from "../modelMapHelpers";
 import { createRequestGate, formatCellDiffAction } from "../requestGuard";
 import { useConfirm } from "./ConfirmDialog";
 import ExplainRouteBar from "./ExplainRouteBar";
@@ -115,6 +116,16 @@ export default function ModelMapEditor() {
     upstreamModel: string;
     priority: string;
   } | null>(null);
+
+  const [fixUnmatched, setFixUnmatched] = useState<{
+    clientModel: string;
+    count: number;
+    providerId: string;
+    upstreamModel: string;
+    asOverride: boolean;
+    tier: ModelTier;
+  } | null>(null);
+  const [fixingUnmatched, setFixingUnmatched] = useState(false);
 
   const [planDrawerOpen, setPlanDrawerOpen] = useState(false);
   const [planMode, setPlanMode] = useState<"preset" | "suggest">("preset");
@@ -394,6 +405,48 @@ export default function ModelMapEditor() {
   const findCell = (tier: ModelTier, pid: string): MatrixCellView | undefined =>
     matrix?.cells.find((c) => c.tier === tier && c.provider_id === pid);
 
+  const openUnmatchedFix = (clientModel: string, count: number) => {
+    const inferred = inferUnmatchedTierHint(clientModel);
+    setFixUnmatched({
+      clientModel,
+      count,
+      providerId: providers[0] ?? "",
+      upstreamModel: "",
+      asOverride: inferred === null,
+      tier: inferred ?? "balanced",
+    });
+  };
+
+  const commitUnmatchedFix = async () => {
+    if (!fixUnmatched || !fixUnmatched.providerId || !fixUnmatched.upstreamModel.trim()) {
+      return;
+    }
+    setFixingUnmatched(true);
+    try {
+      const plan = buildUnmatchedFixPlan({
+        tool,
+        clientModel: fixUnmatched.clientModel,
+        providerId: fixUnmatched.providerId,
+        upstreamModel: fixUnmatched.upstreamModel,
+        asOverride: fixUnmatched.asOverride,
+        tier: fixUnmatched.asOverride ? null : fixUnmatched.tier,
+      });
+      await commitRoutePlan(plan, true);
+      const mapped = `${fixUnmatched.clientModel} -> ${fixUnmatched.providerId}/${fixUnmatched.upstreamModel.trim()}`;
+      setFixUnmatched(null);
+      await load();
+      bumpExplain();
+      showToast(`Mapped ${mapped}`, "success");
+    } catch (e) {
+      showToast(String(e), "error");
+    } finally {
+      setFixingUnmatched(false);
+    }
+  };
+
+  const totalUnmatchedCount =
+    matrix?.recent_unmatched.reduce((acc, u) => acc + u.count, 0) ?? 0;
+
   return (
     <div className="space-y-4">
       {/* Header bar */}
@@ -454,6 +507,26 @@ export default function ModelMapEditor() {
           </button>
         </div>
       </div>
+
+      {/* Compact unmatched alert banner */}
+      {matrix && matrix.recent_unmatched.length > 0 && (
+        <div className="rounded-lg border border-amber-500/35 bg-[var(--warning-soft)] px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-800 dark:text-amber-200">
+          <span>
+            <strong>{totalUnmatchedCount}</strong> unmatched request(s) across{" "}
+            <strong>{matrix.recent_unmatched.length}</strong> model(s) in the last 7 days.
+          </span>
+          <button
+            type="button"
+            className="btn-secondary py-1 px-2.5 text-xs"
+            onClick={() => {
+              const first = matrix.recent_unmatched[0];
+              if (first) openUnmatchedFix(first.model, first.count);
+            }}
+          >
+            Fix unmatched
+          </button>
+        </div>
+      )}
 
       {/* Tier x Provider Matrix */}
       <div className="console-panel overflow-x-auto">
@@ -595,13 +668,21 @@ export default function ModelMapEditor() {
             {matrix && matrix.recent_unmatched.length > 0 && (
               <div>
                 <div className="font-medium text-[var(--ink-secondary)] mb-1.5">
-                  Unmatched models (last 7 days)
+                  Unmatched models (last 7 days — click to bind)
                 </div>
                 <div className="flex flex-wrap gap-1.5">
                   {matrix.recent_unmatched.map((u) => (
-                    <Badge key={u.model} mono tone="amber">
-                      {u.model} ({u.count})
-                    </Badge>
+                    <button
+                      key={u.model}
+                      type="button"
+                      className="inline-flex items-center rounded-md hover:opacity-85 transition-opacity focus:outline-none focus:ring-2 focus:ring-amber-500/50"
+                      onClick={() => openUnmatchedFix(u.model, u.count)}
+                      title="Click to map this unmatched model"
+                    >
+                      <Badge mono tone="amber">
+                        {u.model} ({u.count}) · Fix
+                      </Badge>
+                    </button>
                   ))}
                 </div>
               </div>
@@ -767,6 +848,152 @@ export default function ModelMapEditor() {
           </div>
         )}
       </div>
+
+      {/* Cell Edit Modal */}
+      {fixUnmatched && (
+        <div
+          className="fixed inset-0 z-40 bg-black/45 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setFixUnmatched(null)}
+        >
+          <div
+            className="console-panel shadow-2xl w-[460px] max-w-full overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 border-b border-[var(--border)] flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-semibold text-[var(--ink-primary)]">
+                  Fix unmatched model
+                </h3>
+                <p className="text-xs text-[var(--ink-muted)] font-mono mt-0.5">
+                  {fixUnmatched.clientModel} ({fixUnmatched.count}× in 7d)
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close"
+                className="p-1 rounded text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                onClick={() => setFixUnmatched(null)}
+              >
+                <XIcon size={14} />
+              </button>
+            </div>
+            <div className="p-5 space-y-3.5 text-xs">
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  className={
+                    fixUnmatched.asOverride
+                      ? "btn-primary flex-1 py-1.5 text-xs"
+                      : "btn-secondary flex-1 py-1.5 text-xs"
+                  }
+                  onClick={() =>
+                    setFixUnmatched({ ...fixUnmatched, asOverride: true })
+                  }
+                >
+                  Exact override
+                </button>
+                <button
+                  type="button"
+                  className={
+                    !fixUnmatched.asOverride
+                      ? "btn-primary flex-1 py-1.5 text-xs"
+                      : "btn-secondary flex-1 py-1.5 text-xs"
+                  }
+                  onClick={() =>
+                    setFixUnmatched({ ...fixUnmatched, asOverride: false })
+                  }
+                >
+                  Tier cell
+                </button>
+              </div>
+
+              {!fixUnmatched.asOverride && (
+                <div>
+                  <label className="block font-medium text-[var(--ink-secondary)] mb-1">
+                    Target tier
+                  </label>
+                  <select
+                    className="console-input w-full font-mono text-xs"
+                    value={fixUnmatched.tier}
+                    onChange={(e) =>
+                      setFixUnmatched({
+                        ...fixUnmatched,
+                        tier: e.target.value as ModelTier,
+                      })
+                    }
+                  >
+                    {TIERS.map((t) => (
+                      <option key={t} value={t}>
+                        {tierDisplayLabel(tool, t)} ({t})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div>
+                <label className="block font-medium text-[var(--ink-secondary)] mb-1">
+                  Provider
+                </label>
+                <select
+                  className="console-input w-full font-mono text-xs"
+                  value={fixUnmatched.providerId}
+                  onChange={(e) =>
+                    setFixUnmatched({
+                      ...fixUnmatched,
+                      providerId: e.target.value,
+                      upstreamModel: "",
+                    })
+                  }
+                >
+                  {providers.map((pid) => (
+                    <option key={pid} value={pid}>
+                      {pid}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block font-medium text-[var(--ink-secondary)] mb-1">
+                  Upstream model
+                </label>
+                <ModelCombobox
+                  providerId={fixUnmatched.providerId || undefined}
+                  value={fixUnmatched.upstreamModel}
+                  ariaLabel="Upstream model for unmatched fix"
+                  autoFocus
+                  onChange={(upstreamModel) =>
+                    setFixUnmatched({ ...fixUnmatched, upstreamModel })
+                  }
+                  onEnterSelect={commitUnmatchedFix}
+                />
+              </div>
+            </div>
+            <div className="px-5 py-3 border-t border-[var(--border)] bg-[var(--bg-subtle)]/40 flex justify-end gap-2">
+              <button
+                type="button"
+                className="btn-secondary text-xs py-1.5"
+                onClick={() => setFixUnmatched(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn-primary text-xs py-1.5"
+                disabled={
+                  fixingUnmatched ||
+                  !fixUnmatched.providerId ||
+                  !fixUnmatched.upstreamModel.trim()
+                }
+                onClick={commitUnmatchedFix}
+              >
+                {fixingUnmatched ? "Saving…" : "Apply fix"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Cell Edit Modal */}
       {editCell && (

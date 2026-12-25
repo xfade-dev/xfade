@@ -2,6 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { ModelCandidateDto } from "./types";
 import {
+  buildUnmatchedFixPlan,
   defaultExplainQuery,
   filterModelCandidates,
   formatCandidateMeta,
@@ -64,6 +65,48 @@ describe("modelMapHelpers", () => {
     expect(formatCandidateMeta({ id: "c", source: "configured", context_window: 512 })).toBe(
       "512 ctx · configured"
     );
+  });
+
+  it("buildUnmatchedFixPlan produces tier upsert or exact override fallback", () => {
+    const tierPlan = buildUnmatchedFixPlan({
+      tool: "claude",
+      clientModel: "claude-sonnet-5-5[1m]",
+      providerId: "relay-a",
+      upstreamModel: "claude-sonnet-4-5",
+      asOverride: false,
+      tier: "balanced",
+    });
+    expect(tierPlan.scope).toEqual({ kind: "partial_upsert" });
+    expect(tierPlan.cell_ops).toEqual([
+      {
+        op: "upsert",
+        tier: "balanced",
+        provider_id: "relay-a",
+        upstream_model: "claude-sonnet-4-5",
+        priority: null,
+        weight: null,
+      },
+    ]);
+    expect(tierPlan.override_ops).toEqual([]);
+
+    const ovrPlan = buildUnmatchedFixPlan({
+      tool: "claude",
+      clientModel: "weird-model-x",
+      providerId: "relay-a",
+      upstreamModel: "gpt-4.1",
+      asOverride: false,
+      tier: null,
+    });
+    expect(ovrPlan.cell_ops).toEqual([]);
+    expect(ovrPlan.override_ops).toEqual([
+      {
+        op: "upsert",
+        client_model: "weird-model-x",
+        provider_id: "relay-a",
+        upstream_model: "gpt-4.1",
+        priority: null,
+      },
+    ]);
   });
 });
 
