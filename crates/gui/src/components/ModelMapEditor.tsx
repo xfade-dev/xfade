@@ -418,7 +418,12 @@ export default function ModelMapEditor() {
   };
 
   const commitUnmatchedFix = async () => {
-    if (!fixUnmatched || !fixUnmatched.providerId || !fixUnmatched.upstreamModel.trim()) {
+    if (
+      !fixUnmatched ||
+      fixingUnmatched ||
+      !fixUnmatched.providerId ||
+      !fixUnmatched.upstreamModel.trim()
+    ) {
       return;
     }
     setFixingUnmatched(true);
@@ -849,14 +854,14 @@ export default function ModelMapEditor() {
         )}
       </div>
 
-      {/* Cell Edit Modal */}
+      {/* Unmatched Quick-Fix Modal */}
       {fixUnmatched && (
         <div
           className="fixed inset-0 z-40 bg-black/45 backdrop-blur-sm flex items-center justify-center p-4"
           onClick={() => setFixUnmatched(null)}
         >
           <div
-            className="console-panel shadow-2xl w-[460px] max-w-full overflow-hidden"
+            className="console-panel shadow-2xl w-[460px] max-w-full"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="px-5 py-3.5 border-b border-[var(--border)] flex items-center justify-between">
@@ -1002,7 +1007,7 @@ export default function ModelMapEditor() {
           onClick={() => setEditCell(null)}
         >
           <div
-            className="console-panel shadow-2xl w-[440px] max-w-full overflow-hidden"
+            className="console-panel shadow-2xl w-[440px] max-w-full"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="px-5 py-3.5 border-b border-[var(--border)] flex items-center justify-between">

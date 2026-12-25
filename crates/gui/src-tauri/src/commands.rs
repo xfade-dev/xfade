@@ -4,6 +4,7 @@ use crate::dto::{
     TemplatePreviewDto, TemplateSyncDto, ToolTabsDto, UpdateProviderInput,
 };
 use crate::state::AppState;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::Duration;
 use tauri::State;
@@ -1463,13 +1464,6 @@ mod tests {
             .upsert_provider_catalog_batch("p1", &["cat-m".to_string(), "only-cat".to_string()])
             .unwrap();
         core.db()
-            .conn()
-            .execute(
-                "UPDATE provider_catalog SET context_window = 200000 WHERE provider_id = 'p1' AND model_id = 'cat-m'",
-                [],
-            )
-            .unwrap();
-        core.db()
             .upsert_provider_catalog_batch("other", &["other-only".to_string()])
             .unwrap();
 
@@ -1505,11 +1499,46 @@ mod tests {
         assert_eq!(
             summary,
             vec![
-                ("cat-m", ModelCandidateSource::Catalog, Some(200_000)),
+                ("cat-m", ModelCandidateSource::Catalog, None),
                 ("only-cat", ModelCandidateSource::Catalog, None),
                 ("hist-m", ModelCandidateSource::History, None),
                 ("cfg-m", ModelCandidateSource::Configured, None),
             ]
         );
+
+        let other = build_model_candidates(&core, Some("other")).unwrap();
+        assert_eq!(other.len(), 1);
+        assert_eq!(other[0].id, "other-only");
+    }
+
+    #[test]
+    fn push_candidate_keeps_first_source_and_backfills_context_window() {
+        let mut out = Vec::new();
+        let mut index = std::collections::HashMap::new();
+        push_candidate(
+            &mut out,
+            &mut index,
+            "  shared-m  ",
+            ModelCandidateSource::Catalog,
+            None,
+        );
+        push_candidate(
+            &mut out,
+            &mut index,
+            "shared-m",
+            ModelCandidateSource::History,
+            Some(200_000),
+        );
+        push_candidate(
+            &mut out,
+            &mut index,
+            "   ",
+            ModelCandidateSource::Configured,
+            Some(128_000),
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].id, "shared-m");
+        assert_eq!(out[0].source, ModelCandidateSource::Catalog);
+        assert_eq!(out[0].context_window, Some(200_000));
     }
 }

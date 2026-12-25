@@ -91,11 +91,14 @@ export default function ExplainRouteBar({
   const [loading, setLoading] = useState(false);
   const reqGate = useRef(createRequestGate());
   const prevToolRef = useRef(tool);
+  const prevDefaultQueryRef = useRef(defaultQuery);
 
   const runExplain = useCallback(
     async (targetTool: string, rawModel: string, notifyOnError: boolean) => {
       const trimmed = rawModel.trim();
       if (!trimmed) {
+        reqGate.current.next();
+        setLoading(false);
         setResult(null);
         return;
       }
@@ -120,8 +123,16 @@ export default function ExplainRouteBar({
   );
 
   useEffect(() => {
-    if (prevToolRef.current !== tool) {
+    const gate = reqGate.current;
+    return () => {
+      gate.next();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (prevToolRef.current !== tool || prevDefaultQueryRef.current !== defaultQuery) {
       prevToolRef.current = tool;
+      prevDefaultQueryRef.current = defaultQuery;
       const nextDefault = defaultQuery ?? defaultExplainQuery(tool);
       setQuery(nextDefault);
       setResult(null);
@@ -129,7 +140,7 @@ export default function ExplainRouteBar({
       return;
     }
     void runExplain(tool, query, false);
-    // Intentionally re-runs on tool or refreshKey change (not every keystroke).
+    // Intentionally re-runs on tool, defaultQuery, or refreshKey change (not every keystroke).
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tool, refreshKey, defaultQuery]);
 

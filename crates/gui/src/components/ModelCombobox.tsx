@@ -1,4 +1,5 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type { ModelCandidateDto } from "../types";
 import { listModelCandidates } from "../api";
 import { filterModelCandidates, formatCandidateMeta } from "../modelMapHelpers";
@@ -34,8 +35,19 @@ export default function ModelCombobox({
   const [loading, setLoading] = useState(false);
   const [open, setOpen] = useState(false);
   const [highlight, setHighlight] = useState(0);
+  const [navigated, setNavigated] = useState(false);
+  const [rect, setRect] = useState<{ top: number; left: number; width: number } | null>(null);
   const fetchGate = useRef(createRequestGate());
   const wrapperRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLUListElement>(null);
+
+  const updateRect = useCallback(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    setRect({ top: r.bottom + 4, left: r.left, width: r.width });
+  }, []);
 
   useEffect(() => {
     if (externalCandidates !== undefined || disabled) return;
@@ -53,6 +65,13 @@ export default function ModelCombobox({
       });
   }, [providerId, externalCandidates, disabled]);
 
+  useEffect(() => {
+    const gate = fetchGate.current;
+    return () => {
+      gate.next();
+    };
+  }, []);
+
   const sourceList = externalCandidates ?? fetched;
   const filtered = useMemo(
     () => filterModelCandidates(sourceList, value).slice(0, 60),
@@ -61,27 +80,98 @@ export default function ModelCombobox({
 
   useEffect(() => {
     setHighlight(0);
+    setNavigated(false);
   }, [value, open]);
 
   useEffect(() => {
     if (!open) return;
+    updateRect();
     const onDocDown = (e: MouseEvent) => {
-      if (wrapperRef.current && !wrapperRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (
+        wrapperRef.current &&
+        !wrapperRef.current.contains(target) &&
+        (!listRef.current || !listRef.current.contains(target))
+      ) {
         setOpen(false);
       }
     };
+    const onReposition = () => updateRect();
     document.addEventListener("mousedown", onDocDown);
-    return () => document.removeEventListener("mousedown", onDocDown);
-  }, [open]);
+    window.addEventListener("resize", onReposition);
+    window.addEventListener("scroll", onReposition, true);
+    return () => {
+      document.removeEventListener("mousedown", onDocDown);
+      window.removeEventListener("resize", onReposition);
+      window.removeEventListener("scroll", onReposition, true);
+    };
+  }, [open, updateRect]);
 
   const selectValue = (id: string) => {
     onChange(id);
     setOpen(false);
+    setNavigated(false);
   };
+
+  const dropdown =
+    open && !disabled && rect ? (
+      <ul
+        ref={listRef}
+        id={listId}
+        role="listbox"
+        style={{
+          position: "fixed",
+          top: rect.top,
+          left: rect.left,
+          width: rect.width,
+        }}
+        className="z-[100] max-h-56 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] shadow-xl divide-y divide-[var(--border)]/50"
+      >
+        {loading && filtered.length === 0 ? (
+          <li className="px-3 py-2 text-xs text-[var(--ink-muted)]">
+            Loading candidates…
+          </li>
+        ) : filtered.length === 0 ? (
+          <li className="px-3 py-2 text-xs text-[var(--ink-muted)]">
+            No cached models — type custom ID or refresh catalog
+          </li>
+        ) : (
+          filtered.map((item, idx) => {
+            const active = idx === highlight;
+            return (
+              <li
+                key={item.id}
+                role="option"
+                aria-selected={active}
+                className={`px-3 py-1.5 cursor-pointer flex items-center justify-between gap-2 text-xs ${
+                  active
+                    ? "bg-[var(--accent)]/15 text-[var(--ink-primary)]"
+                    : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]"
+                }`}
+                onMouseEnter={() => {
+                  setHighlight(idx);
+                  setNavigated(true);
+                }}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  selectValue(item.id);
+                }}
+              >
+                <span className="font-mono truncate">{item.id}</span>
+                <span className="text-[10.5px] text-[var(--ink-muted)] shrink-0 font-mono">
+                  {formatCandidateMeta(item)}
+                </span>
+              </li>
+            );
+          })
+        )}
+      </ul>
+    ) : null;
 
   return (
     <div ref={wrapperRef} className="relative w-full">
       <input
+        ref={inputRef}
         type="text"
         role="combobox"
         aria-expanded={open}
@@ -94,40 +184,61 @@ export default function ModelCombobox({
         value={value}
         placeholder={placeholder}
         onFocus={() => {
-          if (!disabled) setOpen(true);
+          if (!disabled) {
+            updateRect();
+            setOpen(true);
+          }
+        }}
+        onBlur={(e) => {
+          const next = e.relatedTarget as Node | null;
+          if (
+            !wrapperRef.current?.contains(next) &&
+            !listRef.current?.contains(next)
+          ) {
+            setOpen(false);
+          }
         }}
         onChange={(e) => {
           onChange(e.target.value);
-          if (!open) setOpen(true);
+          if (!open) {
+            updateRect();
+            setOpen(true);
+          }
         }}
         onKeyDown={(e) => {
           if (e.key === "ArrowDown") {
             e.preventDefault();
             if (!open) {
+              updateRect();
               setOpen(true);
               return;
             }
             if (filtered.length > 0) {
+              setNavigated(true);
               setHighlight((h) => (h + 1) % filtered.length);
             }
           } else if (e.key === "ArrowUp") {
             e.preventDefault();
             if (!open) {
+              updateRect();
               setOpen(true);
               return;
             }
             if (filtered.length > 0) {
+              setNavigated(true);
               setHighlight((h) => (h + filtered.length - 1) % filtered.length);
             }
           } else if (e.key === "Enter") {
-            if (open && filtered[highlight]) {
+            if (open && navigated && filtered[highlight]) {
               e.preventDefault();
               selectValue(filtered[highlight].id);
-            } else if (onEnterSelect) {
-              onEnterSelect();
+            } else {
+              setOpen(false);
+              if (onEnterSelect) onEnterSelect();
             }
           } else if (e.key === "Escape") {
             if (open) {
+              e.preventDefault();
               e.stopPropagation();
               setOpen(false);
             }
@@ -135,49 +246,9 @@ export default function ModelCombobox({
         }}
       />
 
-      {open && !disabled && (
-        <ul
-          id={listId}
-          role="listbox"
-          className="absolute z-50 left-0 right-0 mt-1 max-h-56 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] shadow-xl divide-y divide-[var(--border)]/50"
-        >
-          {loading && filtered.length === 0 ? (
-            <li className="px-3 py-2 text-xs text-[var(--ink-muted)]">
-              Loading candidates…
-            </li>
-          ) : filtered.length === 0 ? (
-            <li className="px-3 py-2 text-xs text-[var(--ink-muted)]">
-              No cached models — type custom ID or refresh catalog
-            </li>
-          ) : (
-            filtered.map((item, idx) => {
-              const active = idx === highlight;
-              return (
-                <li
-                  key={item.id}
-                  role="option"
-                  aria-selected={active}
-                  className={`px-3 py-1.5 cursor-pointer flex items-center justify-between gap-2 text-xs ${
-                    active
-                      ? "bg-[var(--accent)]/15 text-[var(--ink-primary)]"
-                      : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]"
-                  }`}
-                  onMouseEnter={() => setHighlight(idx)}
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    selectValue(item.id);
-                  }}
-                >
-                  <span className="font-mono truncate">{item.id}</span>
-                  <span className="text-[10.5px] text-[var(--ink-muted)] shrink-0 font-mono">
-                    {formatCandidateMeta(item)}
-                  </span>
-                </li>
-              );
-            })
-          )}
-        </ul>
-      )}
+      {dropdown && typeof document !== "undefined"
+        ? createPortal(dropdown, document.body)
+        : null}
     </div>
   );
 }
