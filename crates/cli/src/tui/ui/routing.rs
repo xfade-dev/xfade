@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
+pub(super) fn draw_model_map(f: &mut Frame, app: &App, area: Rect, term_height: u16) {
     let Some(mm) = app.model_map.as_ref() else {
         return;
     };
@@ -29,7 +29,7 @@ pub(super) fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
     draw_model_map_tab_bar(f, mm, chunks[0]);
     let body = chunks[1];
 
-    draw_model_map_body(f, app, mm, body);
+    draw_model_map_body(f, app, mm, body, term_height);
 
     if mm.actions_menu.is_some() {
         draw_actions_menu_overlay(f, app, area);
@@ -121,6 +121,7 @@ fn draw_model_map_body(
     app: &App,
     mm: &crate::tui::app::ModelMapState,
     area: Rect,
+    term_height: u16,
 ) {
     let truncate_ellipsis =
         |text: &str, max_cols: usize| -> String { truncate_display(text, max_cols) };
@@ -561,80 +562,6 @@ fn draw_model_map_body(
         return;
     }
 
-    if let Some(ex) = mm.explain_overlay.as_ref() {
-        let mut lines = vec![
-            input_line(
-                "Explain model:",
-                ex.query.clone(),
-                true,
-                false,
-                false,
-                Some(app.text_cursor),
-            ),
-            Line::from(""),
-        ];
-        if let Some(res) = ex.result.as_ref() {
-            if let Some(resolved) = res.resolved.as_ref() {
-                lines.push(Line::from(vec![
-                    Span::styled("  Canonical: ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(
-                        &resolved.normalized.canonical,
-                        Style::default().fg(Color::Cyan),
-                    ),
-                    Span::styled(
-                        format!(
-                            "   Layer: {}   Mode: {:?}",
-                            resolved.matched_layer.label(),
-                            res.mode
-                        ),
-                        Style::default().fg(Color::Green),
-                    ),
-                ]));
-                lines.push(Line::from(""));
-            }
-            if res.entries.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    "  (no candidates matched; request passes through)",
-                    Style::default().fg(Color::Yellow),
-                )));
-            } else {
-                for (i, e) in res.entries.iter().enumerate() {
-                    lines.push(Line::from(format!(
-                        "  {}. {:<14} -> {}",
-                        i + 1,
-                        e.route_id,
-                        e.model_override.as_deref().unwrap_or("(passthrough)")
-                    )));
-                }
-            }
-            for ex_route in &res.excluded {
-                lines.push(Line::from(Span::styled(
-                    format!(
-                        "  [excluded] {}: {:?}",
-                        ex_route.provider_id, ex_route.reason
-                    ),
-                    Style::default().fg(Color::Yellow),
-                )));
-            }
-            if let Some(resolved) = res.resolved.as_ref() {
-                lines.push(Line::from(""));
-                for step in &resolved.trace {
-                    lines.push(Line::from(Span::styled(
-                        format!("  [{:?}] {}", step.stage, step.detail),
-                        Style::default().fg(Color::DarkGray),
-                    )));
-                }
-            }
-        }
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::Cyan))
-            .title(" Route Explain · Live Resolver ");
-        f.render_widget(Paragraph::new(lines).block(block), area);
-        return;
-    }
-
     if let Some(sg) = mm.suggest_overlay.as_ref() {
         let strat = sg
             .strategies
@@ -818,7 +745,16 @@ fn draw_model_map_body(
         return;
     }
 
-    draw_rules_tab(f, mm, area);
+    if term_height >= EXPLAIN_BAR_MIN_HEIGHT && area.height >= 6 {
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(3), Constraint::Length(3)])
+            .split(area);
+        draw_rules_tab(f, mm, split[0]);
+        draw_explain_bar(f, split[1], &mm.explain_bar, app.text_cursor);
+    } else {
+        draw_rules_tab(f, mm, area);
+    }
 }
 
 fn tier_display_label(tier: xfade_core::model_alias::Tier) -> &'static str {

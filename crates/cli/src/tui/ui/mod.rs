@@ -62,7 +62,7 @@ fn draw_content(f: &mut Frame, app: &App, stats: &[StatsRow], mode: GradientMode
     draw_fader(f, app, stats, chunks[0], mode);
 
     if app.is_model_mapping() {
-        draw_model_map(f, app, chunks[1]);
+        draw_model_map(f, app, chunks[1], area.height);
     } else if area.width >= DUAL_PANE_MIN_WIDTH && area.height >= DUAL_PANE_MIN_HEIGHT {
         let cols = Layout::default()
             .direction(Direction::Horizontal)
@@ -107,6 +107,10 @@ fn draw_content(f: &mut Frame, app: &App, stats: &[StatsRow], mode: GradientMode
 
     if app.tool_picker.is_some() {
         draw_tool_picker(f, app, area);
+    }
+
+    if app.explain_overlay.is_some() {
+        draw_explain_overlay(f, app, area);
     }
 
     if app.show_help {
@@ -178,6 +182,7 @@ fn tool_tabs(app: &App, width: u16) -> Line<'static> {
 }
 
 mod dashboard;
+mod explain_bar;
 mod fader;
 mod forms;
 mod model_list;
@@ -187,6 +192,7 @@ mod theme;
 mod tool_picker;
 
 use dashboard::*;
+use explain_bar::*;
 use fader::*;
 use forms::*;
 use model_list::*;
@@ -194,6 +200,10 @@ use picker::*;
 use routing::*;
 use theme::*;
 use tool_picker::*;
+
+pub(crate) fn explain_bar_min_height() -> u16 {
+    explain_bar::EXPLAIN_BAR_MIN_HEIGHT
+}
 
 fn keycap_item_spans(key: &str, desc: &str) -> Vec<Span<'static>> {
     let dim_style = Style::default().fg(Color::DarkGray);
@@ -354,9 +364,17 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         } else {
             &[("j/k", "move"), ("Enter", "restore"), ("Esc/q", "close")]
         }
+    } else if app.explain_overlay.is_some() {
+        &[("type", "model"), ("Backspace", "del"), ("Esc", "back")]
     } else if let Some(mm) = app.model_map.as_ref() {
         if mm.actions_menu.is_some() {
             &[("↑/↓", "move"), ("Enter", "run"), ("Esc/x", "close")]
+        } else if mm.explain_bar.focused {
+            &[
+                ("type", "model"),
+                ("Enter", "detail"),
+                ("Esc", "done"),
+            ]
         } else if mm.editing.is_some() {
             &[
                 ("Tab", "field"),
@@ -374,8 +392,6 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 ("a", "apply"),
                 ("Esc", "back"),
             ]
-        } else if mm.explain_overlay.is_some() {
-            &[("type", "model"), ("Backspace", "del"), ("Esc", "back")]
         } else if mm.suggest_overlay.is_some() {
             &[("Space", "strategy"), ("Enter", "commit"), ("Esc", "back")]
         } else {

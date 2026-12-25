@@ -1314,13 +1314,7 @@ fn model_map_explain_suggest_and_undo_overlays_work() {
 
     // Open Explain overlay and verify resolution
     app.model_map_open_explain(&core);
-    let ex = app
-        .model_map
-        .as_ref()
-        .unwrap()
-        .explain_overlay
-        .as_ref()
-        .unwrap();
+    let ex = app.explain_overlay.as_ref().unwrap();
     assert_eq!(
         ex.result
             .as_ref()
@@ -1986,35 +1980,12 @@ fn model_map_explain_and_profile_save_reset_and_respect_text_cursor() {
     app.model_map_explain_delete(&core);
     app.model_map_explain_char(&core, 'L');
     assert_eq!(
-        app.model_map
-            .as_ref()
-            .unwrap()
-            .explain_overlay
-            .as_ref()
-            .unwrap()
-            .query,
+        app.explain_overlay.as_ref().unwrap().query,
         "cLaude-sonnet-5-5[1m]"
     );
     app.model_map_explain_clear(&core);
-    assert_eq!(
-        app.model_map
-            .as_ref()
-            .unwrap()
-            .explain_overlay
-            .as_ref()
-            .unwrap()
-            .query,
-        ""
-    );
-    assert!(app
-        .model_map
-        .as_ref()
-        .unwrap()
-        .explain_overlay
-        .as_ref()
-        .unwrap()
-        .result
-        .is_none());
+    assert_eq!(app.explain_overlay.as_ref().unwrap().query, "");
+    assert!(app.explain_overlay.as_ref().unwrap().result.is_none());
     app.model_map_close_explain();
 
     // Starting profile save resets stale cursor to 0 and edits at cursor position.
@@ -2705,7 +2676,7 @@ fn model_map_keybindings_have_no_cross_mode_conflicts() {
         assert_eq!(eff, ModelMapKeyEffect::None);
         assert!(app.show_help, "? must open help on {tab:?}");
         assert!(
-            app.model_map.as_ref().unwrap().explain_overlay.is_none(),
+            app.explain_overlay.is_none(),
             "? must not open explain on {tab:?}"
         );
         app.show_help = false;
@@ -3032,4 +3003,157 @@ fn matrix_col_offset_tracks_cursor_with_six_providers() {
     app.model_map_rules_move_horiz(true);
     let mm = app.model_map.as_ref().unwrap();
     assert_eq!(mm.matrix_col_offset, 0);
+}
+
+#[test]
+fn explain_bar_default_query_per_tool_and_session_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+    let mut cx = Provider::new("cx1", ToolKind::Codex, Some("http://cx1".into()));
+    cx.extra = serde_json::json!({ "model": "gpt-5.3-codex" });
+    core.add_provider(cx, Some("sk-cx")).unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    assert_eq!(
+        app.model_map.as_ref().unwrap().explain_bar.query,
+        "claude-sonnet-5-5[1m]"
+    );
+
+    // Edit query, close, reopen -> session remembers it.
+    app.focus_explain_bar(&core, false);
+    app.edit_clear_field();
+    for ch in "haiku".chars() {
+        app.explain_bar_char(&core, ch);
+    }
+    app.cancel_edit(); // exit bar focus
+    app.cancel_edit(); // exit Model Map
+    app.start_model_map(&core);
+    assert_eq!(app.model_map.as_ref().unwrap().explain_bar.query, "haiku");
+
+    // Fresh Codex app without session memory defaults to configured model.
+    let mut codex_app = App::new(ToolKind::Codex, &core);
+    codex_app.start_model_map(&core);
+    assert_eq!(
+        codex_app.model_map.as_ref().unwrap().explain_bar.query,
+        "gpt-5.3-codex"
+    );
+}
+
+#[test]
+fn explain_bar_refreshes_immediately_after_matrix_and_override_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    app.model_map_commit_matrix_cell(
+        &core,
+        xfade_core::model_alias::Tier::Balanced,
+        "p1",
+        "sonnet-live-v2",
+    );
+    let has_v2 = app
+        .model_map
+        .as_ref()
+        .unwrap()
+        .explain_bar
+        .result
+        .as_ref()
+        .is_some_and(|r| {
+            r.entries
+                .iter()
+                .any(|e| e.model_override.as_deref() == Some("sonnet-live-v2"))
+        });
+    assert!(has_v2, "explain bar must refresh right after matrix edit");
+
+    app.model_map_clear_matrix_cell(&core, xfade_core::model_alias::Tier::Balanced, "p1");
+    let still_v2 = app
+        .model_map
+        .as_ref()
+        .unwrap()
+        .explain_bar
+        .result
+        .as_ref()
+        .is_some_and(|r| {
+            r.entries
+                .iter()
+                .any(|e| e.model_override.as_deref() == Some("sonnet-live-v2"))
+        });
+    assert!(!still_v2, "explain bar must refresh right after matrix clear");
+}
+
+#[test]
+fn explain_bar_focus_swallows_shortcuts_and_enter_expands_overlay() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.last_term_height = 24;
+    app.start_model_map(&core);
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+    let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Char('/')));
+    assert!(app.model_map.as_ref().unwrap().explain_bar.focused);
+
+    // Clear and type shortcut characters -> must enter query text.
+    let _ = crate::tui::handle_model_map_key(
+        &core,
+        &mut app,
+        KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+    );
+    for ch in ['q', 'x', '/', '?'] {
+        let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Char(ch)));
+    }
+    assert!(app.is_model_mapping(), "q must not close Model Map");
+    assert!(!app.show_help, "? must not open Help while bar focused");
+    assert!(
+        app.model_map.as_ref().unwrap().actions_menu.is_none(),
+        "x must not open Actions while bar focused"
+    );
+    assert_eq!(app.model_map.as_ref().unwrap().explain_bar.query, "qx/?");
+
+    // Enter expands into full explain overlay with the same query.
+    let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Enter));
+    assert!(!app.model_map.as_ref().unwrap().explain_bar.focused);
+    assert_eq!(
+        app.explain_overlay.as_ref().map(|e| e.query.as_str()),
+        Some("qx/?")
+    );
+    let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Esc));
+    assert!(app.explain_overlay.is_none());
+
+    // Focus -> Esc unfocuses while preserving query.
+    let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Char('/')));
+    assert!(app.model_map.as_ref().unwrap().explain_bar.focused);
+    let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Esc));
+    assert!(!app.model_map.as_ref().unwrap().explain_bar.focused);
+    assert_eq!(app.model_map.as_ref().unwrap().explain_bar.query, "qx/?");
+}
+
+#[test]
+fn explain_bar_short_terminal_opens_full_overlay_directly() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.last_term_height = 20;
+    app.start_model_map(&core);
+
+    let _ = crate::tui::handle_model_map_key(
+        &core,
+        &mut app,
+        KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
+    );
+    assert!(
+        app.explain_overlay.is_some(),
+        "short terminal must open full explain overlay directly on /"
+    );
+    assert!(!app.model_map.as_ref().unwrap().explain_bar.focused);
 }

@@ -83,7 +83,13 @@ impl App {
                 ConfigField::Secrets | ConfigField::Api | ConfigField::RequireClientToken => None,
             };
         }
+        if let Some(exp) = self.explain_overlay.as_mut() {
+            return Some((&mut exp.query, false));
+        }
         if let Some(mm) = self.model_map.as_mut() {
+            if mm.explain_bar.focused {
+                return Some((&mut mm.explain_bar.query, false));
+            }
             if let Some(ed) = mm.editing.as_mut() {
                 return match ed.field {
                     ModelMapField::Alias => Some((&mut ed.alias, false)),
@@ -95,9 +101,6 @@ impl App {
                 if let Some(name) = pp.saving_name.as_mut() {
                     return Some((name, false));
                 }
-            }
-            if let Some(exp) = mm.explain_overlay.as_mut() {
-                return Some((&mut exp.query, false));
             }
         }
         if let Some(r) = self.routes_edit.as_mut() {
@@ -486,7 +489,15 @@ impl App {
     }
 
     pub fn cancel_edit(&mut self) {
+        if self.explain_overlay.is_some() {
+            self.explain_overlay = None;
+            return;
+        }
         if let Some(mm) = self.model_map.as_mut() {
+            if mm.explain_bar.focused {
+                mm.explain_bar.focused = false;
+                return;
+            }
             if mm.editing.is_some() {
                 mm.editing = None;
                 return;
@@ -617,6 +628,7 @@ impl App {
                     mm.models_merge = models_merge;
                 }
                 self.model_map_refresh_matrix(core);
+                self.refresh_explain_bar(core);
                 self.message = Some(format!("Saved override: {alias} -> {provider}={upstream}"));
             }
             Err(e) => {

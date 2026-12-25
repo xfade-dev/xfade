@@ -1916,3 +1916,36 @@ fn rules_matrix_degrades_below_88_cols_and_windows_over_4_providers() {
         "5th provider ({hidden_pid}) should be outside initial 4-col window:\n{text110}"
     );
 }
+
+#[test]
+fn rules_explain_bar_visible_at_24_rows_and_hidden_at_20_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("glm", ToolKind::ClaudeCode, Some("http://gw:3000".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+
+    let mut term24 = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    term24.draw(|f| draw(f, &app, &[])).unwrap();
+    let text24 = buffer_text(&term24);
+    assert!(
+        text24.contains("Explain:") && text24.contains("→"),
+        "expected inline Explain bar at 24 rows:\n{text24}"
+    );
+
+    let mut term20 = Terminal::new(TestBackend::new(100, 20)).unwrap();
+    term20.draw(|f| draw(f, &app, &[])).unwrap();
+    let text20 = buffer_text(&term20);
+    assert!(
+        !text20.contains("Explain:"),
+        "inline Explain bar must collapse below 22 rows:\n{text20}"
+    );
+    assert!(
+        text20.contains("/ explain"),
+        "collapsed terminal must still advertise / explain in footer:\n{text20}"
+    );
+}

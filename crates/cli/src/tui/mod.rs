@@ -175,6 +175,9 @@ fn event_loop(
     shutdown: &AtomicBool,
 ) -> Result<()> {
     let mut app = App::new(tool, core);
+    if let Ok((_, h)) = crossterm::terminal::size() {
+        app.last_term_height = h;
+    }
     let mut stats = load_stats(core, &app.tool);
 
     // Latency probes run in worker threads; results arrive over this channel.
@@ -335,7 +338,8 @@ fn event_loop(
         }
         let key = match event::read().map_err(|e| CoreError::Proxy(format!("read event: {e}")))? {
             Event::Key(key) => key,
-            Event::Resize(_, _) => {
+            Event::Resize(_, h) => {
+                app.last_term_height = h;
                 dirty = true;
                 continue;
             }
@@ -347,6 +351,13 @@ fn event_loop(
                 } else {
                     app.edit_paste(&text);
                     app.model_map_refresh_explain(core);
+                    if app
+                        .model_map
+                        .as_ref()
+                        .is_some_and(|mm| mm.explain_bar.focused)
+                    {
+                        app.refresh_explain_bar(core);
+                    }
                 }
                 app.user_interacted = true;
                 dirty = true;
@@ -737,7 +748,8 @@ pub(crate) fn handle_model_map_key(
     };
     let in_actions = mm.actions_menu.is_some();
     let is_editing = mm.editing.is_some();
-    let in_explain = mm.explain_overlay.is_some();
+    let in_explain = app.explain_overlay.is_some();
+    let in_explain_bar = mm.explain_bar.focused;
     let in_suggest = mm.suggest_overlay.is_some();
     let in_unmatched = mm.unmatched_overlay.is_some();
     let tab = mm.tab;
@@ -807,6 +819,37 @@ pub(crate) fn handle_model_map_key(
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
                 app.model_map_explain_char(core, c)
+            }
+            _ => {}
+        }
+        return ModelMapKeyEffect::None;
+    }
+
+    if in_explain_bar {
+        match key.code {
+            KeyCode::Esc => app.cancel_edit(),
+            KeyCode::Enter => app.expand_explain_bar_to_overlay(core),
+            KeyCode::Left => app.edit_cursor_left(),
+            KeyCode::Right => app.edit_cursor_right(),
+            KeyCode::Home => app.edit_cursor_home(),
+            KeyCode::End => app.edit_cursor_end(),
+            KeyCode::Delete => app.explain_bar_delete(core),
+            KeyCode::Backspace => app.explain_bar_backspace(core),
+            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.edit_cursor_home()
+            }
+            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.edit_cursor_end()
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.explain_bar_clear(core)
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                app.explain_bar_char(core, c)
             }
             _ => {}
         }
@@ -918,6 +961,9 @@ pub(crate) fn handle_model_map_key(
             KeyCode::Char('a') => app.model_map_start_add(),
             KeyCode::Char('e') | KeyCode::Enter => app.model_map_rules_enter(core),
             KeyCode::Char('d') => app.model_map_rules_delete(core),
+            KeyCode::Char('/') => {
+                app.focus_explain_bar(core, app.last_term_height < ui::explain_bar_min_height())
+            }
             KeyCode::Char('f') => app.model_map_open_unmatched_fix(core),
             KeyCode::Char('u') => app.model_map_undo(core),
             _ => {}

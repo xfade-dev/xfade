@@ -100,6 +100,10 @@ impl App {
             .get_routing_matrix(self.tool.as_str(), runtime.as_ref())
             .ok();
         let matrix_providers = compute_matrix_providers(matrix.as_ref(), &self.providers);
+        let default_query = self.default_explain_query();
+        let explain_result = core
+            .explain_route(self.tool.as_str(), &default_query, runtime.as_ref())
+            .ok();
         self.model_map = Some(ModelMapState {
             tab: ModelMapTab::Rules,
             actions_menu: None,
@@ -119,11 +123,135 @@ impl App {
             template_picker: None,
             profile_picker: None,
             matrix,
-            explain_overlay: None,
+            explain_bar: ExplainBarState {
+                query: default_query,
+                focused: false,
+                result: explain_result,
+            },
             suggest_overlay: None,
             unmatched_overlay: None,
         });
+        self.explain_overlay = None;
         self.message = None;
+    }
+
+    pub fn default_explain_query(&self) -> String {
+        if let Some(q) = self
+            .last_explain_query
+            .as_deref()
+            .filter(|q| !q.trim().is_empty())
+        {
+            return q.to_string();
+        }
+        let configured = self
+            .active_provider()
+            .or_else(|| self.selected_provider())
+            .and_then(|p| p.extra.get("model"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match self.tool {
+            ToolKind::ClaudeCode => "claude-sonnet-5-5[1m]".to_string(),
+            ToolKind::Codex => configured.unwrap_or("gpt-5.2-codex").to_string(),
+            _ => configured.unwrap_or("claude-sonnet-5-5[1m]").to_string(),
+        }
+    }
+
+    pub fn refresh_explain_bar(&mut self, core: &Core) {
+        let tool_str = self.tool.as_str().to_string();
+        let snap = self.runtime_snapshot.as_ref();
+        if let Some(mm) = self.model_map.as_mut() {
+            let q = mm.explain_bar.query.trim().to_string();
+            mm.explain_bar.result = if q.is_empty() {
+                None
+            } else {
+                core.explain_route(&tool_str, &q, snap).ok()
+            };
+        }
+    }
+
+    pub fn focus_explain_bar(&mut self, core: &Core, short_terminal: bool) {
+        if short_terminal {
+            let query = self
+                .model_map
+                .as_ref()
+                .map(|mm| mm.explain_bar.query.clone())
+                .unwrap_or_else(|| self.default_explain_query());
+            self.open_explain_overlay_with_query(core, query);
+            return;
+        }
+        if let Some(mm) = self.model_map.as_mut() {
+            mm.explain_bar.focused = true;
+        }
+        self.reset_cursor_to_end();
+    }
+
+    pub fn expand_explain_bar_to_overlay(&mut self, core: &Core) {
+        let query = if let Some(mm) = self.model_map.as_mut() {
+            mm.explain_bar.focused = false;
+            mm.explain_bar.query.clone()
+        } else {
+            self.default_explain_query()
+        };
+        if !query.trim().is_empty() {
+            self.last_explain_query = Some(query.clone());
+        }
+        self.open_explain_overlay_with_query(core, query);
+    }
+
+    pub fn open_explain_overlay_with_query(&mut self, core: &Core, query: String) {
+        let snap = core.runtime_snapshot(std::time::Duration::from_millis(150));
+        let result = if query.trim().is_empty() {
+            None
+        } else {
+            core.explain_route(self.tool.as_str(), &query, snap.as_ref())
+                .ok()
+        };
+        if !query.trim().is_empty() {
+            self.last_explain_query = Some(query.clone());
+        }
+        if let Some(mm) = self.model_map.as_mut() {
+            mm.suggest_overlay = None;
+            mm.unmatched_overlay = None;
+            mm.explain_bar.focused = false;
+        }
+        self.explain_overlay = Some(ExplainOverlayState { query, result });
+        self.reset_cursor_to_end();
+    }
+
+    pub fn explain_bar_char(&mut self, core: &Core, c: char) {
+        self.edit_char(c);
+        self.sync_last_explain_query();
+        self.refresh_explain_bar(core);
+    }
+
+    pub fn explain_bar_backspace(&mut self, core: &Core) {
+        self.edit_backspace();
+        self.sync_last_explain_query();
+        self.refresh_explain_bar(core);
+    }
+
+    pub fn explain_bar_delete(&mut self, core: &Core) {
+        self.edit_delete_forward();
+        self.sync_last_explain_query();
+        self.refresh_explain_bar(core);
+    }
+
+    pub fn explain_bar_clear(&mut self, core: &Core) {
+        self.edit_clear_field();
+        self.sync_last_explain_query();
+        self.refresh_explain_bar(core);
+    }
+
+    fn sync_last_explain_query(&mut self) {
+        if let Some(mm) = self.model_map.as_ref() {
+            if mm.explain_bar.focused {
+                let q = mm.explain_bar.query.trim();
+                if !q.is_empty() {
+                    self.last_explain_query = Some(q.to_string());
+                }
+            }
+        }
     }
 
     pub fn model_map_rules_move_vert(&mut self, forward: bool) {
@@ -290,6 +418,7 @@ impl App {
                             }
                         }
                         self.model_map_refresh_matrix(core);
+                        self.refresh_explain_bar(core);
                         self.message = Some(format!(
                             "Removed legacy override {alias} ({provider_id}) — Tier Matrix unchanged"
                         ));
@@ -342,6 +471,7 @@ impl App {
         match core.commit_route_plan(&plan, &ApplyOptions::default()) {
             Ok(receipt) => {
                 self.model_map_refresh_matrix(core);
+                self.refresh_explain_bar(core);
                 self.message = Some(format!(
                     "Set {} / {} -> {} [undo: {}]",
                     tier.as_str(),
@@ -397,6 +527,7 @@ impl App {
         match core.commit_route_plan(&plan, &ApplyOptions::default()) {
             Ok(receipt) => {
                 self.model_map_refresh_matrix(core);
+                self.refresh_explain_bar(core);
                 self.message = Some(format!(
                     "Cleared {} / {} [undo: {}]",
                     tier.as_str(),
@@ -437,9 +568,10 @@ impl App {
         mm.tab = tab;
         mm.actions_menu = None;
         mm.editing = None;
-        mm.explain_overlay = None;
         mm.suggest_overlay = None;
         mm.unmatched_overlay = None;
+        mm.explain_bar.focused = false;
+        self.explain_overlay = None;
         match tab {
             ModelMapTab::Rules => {
                 mm.template_picker = None;
@@ -840,10 +972,10 @@ impl App {
             provider_idx,
         );
         mm.profile_picker = None;
-        mm.explain_overlay = None;
         mm.suggest_overlay = None;
         mm.unmatched_overlay = None;
         mm.tab = ModelMapTab::Templates;
+        self.explain_overlay = None;
         mm.template_picker = Some(TemplatePickerState {
             templates,
             template_idx: 0,
@@ -1269,6 +1401,7 @@ impl App {
                     mm.template_picker = None;
                 }
                 self.model_map_refresh_matrix(core);
+                self.refresh_explain_bar(core);
                 let skipped_note = if skipped_manual > 0 {
                     format!(", {skipped_manual} manual kept")
                 } else {
@@ -1295,10 +1428,10 @@ impl App {
         let selected = profiles.iter().position(|p| p.is_active).unwrap_or(0);
         if let Some(mm) = self.model_map.as_mut() {
             mm.template_picker = None;
-            mm.explain_overlay = None;
             mm.suggest_overlay = None;
             mm.unmatched_overlay = None;
             mm.tab = ModelMapTab::Profiles;
+            self.explain_overlay = None;
             mm.profile_picker = Some(ProfilePickerState {
                 profiles,
                 selected,
@@ -1365,6 +1498,8 @@ impl App {
                     mm.selected_row = 0;
                     mm.profile_picker = None;
                 }
+                self.model_map_refresh_matrix(core);
+                self.refresh_explain_bar(core);
                 self.message = Some(format!(
                     "Switched to profile '{name}' ({count} rule(s), {})",
                     if merge { "merge" } else { "replace" }
@@ -1516,43 +1651,30 @@ impl App {
     }
 
     pub fn model_map_open_explain(&mut self, core: &Core) {
-        let default_query = "claude-sonnet-5-5[1m]".to_string();
-        let runtime = core.runtime_snapshot(std::time::Duration::from_millis(150));
-        let result = core
-            .explain_route(self.tool.as_str(), &default_query, runtime.as_ref())
-            .ok();
-        if let Some(mm) = self.model_map.as_mut() {
-            mm.template_picker = None;
-            mm.profile_picker = None;
-            mm.suggest_overlay = None;
-            mm.unmatched_overlay = None;
-            mm.explain_overlay = Some(ExplainOverlayState {
-                query: default_query,
-                result,
-            });
-        }
-        self.reset_cursor_to_end();
+        let query = self.default_explain_query();
+        self.open_explain_overlay_with_query(core, query);
     }
 
     pub fn model_map_close_explain(&mut self) {
-        if let Some(mm) = self.model_map.as_mut() {
-            mm.explain_overlay = None;
-        }
+        self.explain_overlay = None;
     }
 
     pub fn model_map_refresh_explain(&mut self, core: &Core) {
         let tool_str = self.tool.as_str().to_string();
         let snap = self.runtime_snapshot.as_ref();
-        if let Some(ex) = self
-            .model_map
-            .as_mut()
-            .and_then(|mm| mm.explain_overlay.as_mut())
-        {
+        if let Some(ex) = self.explain_overlay.as_mut() {
             ex.result = if ex.query.trim().is_empty() {
                 None
             } else {
                 core.explain_route(&tool_str, &ex.query, snap).ok()
             };
+            if let Some(mm) = self.model_map.as_mut() {
+                mm.explain_bar.query = ex.query.clone();
+                mm.explain_bar.result = ex.result.clone();
+            }
+            if !ex.query.trim().is_empty() {
+                self.last_explain_query = Some(ex.query.clone());
+            }
         }
     }
 
@@ -1592,7 +1714,6 @@ impl App {
         if let Some(mm) = self.model_map.as_mut() {
             mm.template_picker = None;
             mm.profile_picker = None;
-            mm.explain_overlay = None;
             mm.unmatched_overlay = None;
             mm.suggest_overlay = Some(SuggestOverlayState {
                 strategy_idx: 0,
@@ -1644,6 +1765,7 @@ impl App {
                     mm.suggest_overlay = None;
                 }
                 self.model_map_refresh_matrix(core);
+                self.refresh_explain_bar(core);
                 self.message = Some(format!(
                     "Committed {} suggested cell(s) [undo: {}]",
                     receipt.applied_cells, receipt.undo_snapshot_id
@@ -1725,8 +1847,8 @@ impl App {
             .collect();
         mm.template_picker = None;
         mm.profile_picker = None;
-        mm.explain_overlay = None;
         mm.suggest_overlay = None;
+        self.explain_overlay = None;
         mm.unmatched_overlay = Some(UnmatchedFixOverlayState {
             items,
             selected: 0,
@@ -1920,6 +2042,7 @@ impl App {
                     }
                 }
                 self.model_map_refresh_matrix(core);
+                self.refresh_explain_bar(core);
                 self.message = Some(format!(
                     "Mapped {} -> {}/{} [undo: {}]",
                     item.client_model,
@@ -1938,6 +2061,7 @@ impl App {
         match core.undo_route_change(self.tool.as_str(), None) {
             Ok(receipt) => {
                 self.model_map_refresh_matrix(core);
+                self.refresh_explain_bar(core);
                 self.message = Some(format!(
                     "Undone route change ({} cell(s) restored)",
                     receipt.applied_cells

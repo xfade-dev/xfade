@@ -232,6 +232,13 @@ pub struct ProfilePickerState {
 }
 
 #[derive(Debug, Clone)]
+pub struct ExplainBarState {
+    pub query: String,
+    pub focused: bool,
+    pub result: Option<xfade_core::router::execution::ExplainResult>,
+}
+
+#[derive(Debug, Clone)]
 pub struct ExplainOverlayState {
     pub query: String,
     pub result: Option<xfade_core::router::execution::ExplainResult>,
@@ -329,7 +336,7 @@ pub struct ModelMapState {
     pub template_picker: Option<TemplatePickerState>,
     pub profile_picker: Option<ProfilePickerState>,
     pub matrix: Option<xfade_core::router::plan::RoutingMatrixView>,
-    pub explain_overlay: Option<ExplainOverlayState>,
+    pub explain_bar: ExplainBarState,
     pub suggest_overlay: Option<SuggestOverlayState>,
     pub unmatched_overlay: Option<UnmatchedFixOverlayState>,
 }
@@ -402,6 +409,12 @@ pub struct App {
     pub backups_picker: Option<BackupPickerState>,
     /// Whether the `?` keyboard shortcuts overlay is open.
     pub show_help: bool,
+    /// Shared full-detail Explain overlay (opened from Model Map or Routes).
+    pub explain_overlay: Option<ExplainOverlayState>,
+    /// Last model query entered in the Explain bar/overlay during this session.
+    pub last_explain_query: Option<String>,
+    /// Last observed terminal height (used to collapse the inline Explain bar below 22 rows).
+    pub last_term_height: u16,
     /// Vertical scroll offset for the help overlay.
     pub help_scroll: u16,
     /// Character index cursor inside the currently focused text field.
@@ -466,6 +479,9 @@ impl App {
             direct_confirm: None,
             backups_picker: None,
             show_help: false,
+            explain_overlay: None,
+            last_explain_query: None,
+            last_term_height: 24,
             help_scroll: 0,
             text_cursor: 0,
             probes: HashMap::new(),
@@ -745,12 +761,12 @@ impl App {
         if self.config_edit.is_some() {
             return ActiveScreen::Config;
         }
+        if self.explain_overlay.is_some() {
+            return ActiveScreen::Explain;
+        }
         if let Some(mm) = self.model_map.as_ref() {
             if mm.actions_menu.is_some() {
                 return ActiveScreen::ActionsMenu;
-            }
-            if mm.explain_overlay.is_some() {
-                return ActiveScreen::Explain;
             }
             if mm.suggest_overlay.is_some() {
                 return ActiveScreen::Suggest;

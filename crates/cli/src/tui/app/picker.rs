@@ -472,6 +472,7 @@ impl App {
                             mm.editing = None;
                         }
                         self.model_map_refresh_matrix(core);
+                        self.refresh_explain_bar(core);
                         self.message =
                             Some(format!("Saved override: {alias} -> {provider_id}={value}"));
                     }
