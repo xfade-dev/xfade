@@ -2,17 +2,78 @@
 """Verify release version, Tauri crate/npm alignment, and changelog/release-note sync.
 
 Shared by `just preflight` / `just sync-check` and `.github/workflows/ci.yml`.
-Uses only the Python 3.11+ standard library.
+Uses only the Python 3.8+ standard library (falls back from `tomllib` on Python <3.11).
 """
 
 from __future__ import annotations
 
 import json
 import pathlib
+import re
 import sys
-import tomllib
+
+try:
+    import tomllib  # type: ignore[import-not-found]
+except ModuleNotFoundError:  # Python < 3.11 (e.g. ubuntu-22.04 system python3)
+    tomllib = None
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+
+
+def parse_workspace_version(text: str) -> str:
+    if tomllib is not None:
+        return tomllib.loads(text)["workspace"]["package"]["version"]
+    in_section = False
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if line.startswith("[") and line.endswith("]"):
+            in_section = line == "[workspace.package]"
+            continue
+        if in_section:
+            m = re.match(r'^version\s*=\s*"([^"]+)"$', line)
+            if m:
+                return m.group(1)
+    raise ValueError("Could not find [workspace.package] version in Cargo.toml")
+
+
+def parse_cargo_lock_packages(text: str) -> dict[str, list[str]]:
+    packages: dict[str, list[str]] = {}
+    if tomllib is not None:
+        for pkg in tomllib.loads(text).get("package", []):
+            packages.setdefault(pkg["name"], []).append(pkg["version"])
+        return packages
+    cur_name: str | None = None
+    cur_ver: str | None = None
+    in_pkg = False
+
+    def flush() -> None:
+        if cur_name and cur_ver:
+            packages.setdefault(cur_name, []).append(cur_ver)
+
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line == "[[package]]":
+            flush()
+            in_pkg = True
+            cur_name = None
+            cur_ver = None
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            flush()
+            in_pkg = False
+            cur_name = None
+            cur_ver = None
+            continue
+        if in_pkg:
+            m = re.match(r'^name\s*=\s*"([^"]+)"$', line)
+            if m:
+                cur_name = m.group(1)
+                continue
+            m = re.match(r'^version\s*=\s*"([^"]+)"$', line)
+            if m:
+                cur_ver = m.group(1)
+    flush()
+    return packages
 
 
 def major_minor(version: str) -> str:
@@ -25,8 +86,7 @@ def major_minor(version: str) -> str:
 def main() -> int:
     errors: list[str] = []
 
-    cargo_toml = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
-    version: str = cargo_toml["workspace"]["package"]["version"]
+    version = parse_workspace_version((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
 
     tauri_conf = json.loads(
         (ROOT / "crates/gui/src-tauri/tauri.conf.json").read_text(encoding="utf-8")
@@ -37,10 +97,9 @@ def main() -> int:
             f"Version mismatch: Cargo.toml={version} vs tauri.conf.json={gui_version}"
         )
 
-    cargo_lock = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))
-    lock_packages: dict[str, list[str]] = {}
-    for pkg in cargo_lock.get("package", []):
-        lock_packages.setdefault(pkg["name"], []).append(pkg["version"])
+    lock_packages = parse_cargo_lock_packages(
+        (ROOT / "Cargo.lock").read_text(encoding="utf-8")
+    )
 
     for crate in ("xfade", "xfade-core", "xfade-desktop"):
         versions = lock_packages.get(crate, [])
