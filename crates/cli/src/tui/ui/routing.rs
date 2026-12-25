@@ -130,381 +130,7 @@ fn draw_model_map_body(
     let usable_w = area.width.saturating_sub(3) as usize;
 
     if let Some(tp) = mm.template_picker.as_ref() {
-        let tpl = tp.templates.get(tp.template_idx);
-        let tpl_name = tpl.map(|t| t.name.as_str()).unwrap_or("-");
-        let tpl_desc = tpl.map(|t| t.description.as_str()).unwrap_or("");
-        let is_recommended = tpl.and_then(|t| t.client_tool) == Some(app.tool);
-        let prov = mm
-            .provider_choices
-            .get(tp.provider_idx)
-            .map(String::as_str)
-            .unwrap_or("*");
-        let mode_str = if tp.merge {
-            "Merge (keep existing)"
-        } else {
-            "Replace (scoped)"
-        };
-
-        let is_probing_prov = if prov == "*" {
-            !app.model_probing.is_empty()
-        } else {
-            app.model_probing.contains(prov)
-        };
-        let probed_count = if prov == "*" {
-            app.model_probes
-                .values()
-                .filter_map(|p| match p {
-                    crate::tui::app::ModelProbeResult::Models(m) => Some(m.len()),
-                    _ => None,
-                })
-                .sum::<usize>()
-        } else {
-            match app.model_probes.get(prov) {
-                Some(crate::tui::app::ModelProbeResult::Models(m)) => m.len(),
-                _ => 0,
-            }
-        };
-        let history_count = if prov == "*" {
-            mm.history_models.values().map(Vec::len).sum()
-        } else {
-            mm.history_models.get(prov).map(Vec::len).unwrap_or(0)
-        };
-
-        let prov_meta = if prov == "*" {
-            if is_probing_prov {
-                "Auto-Mix (probing…)".to_string()
-            } else if probed_count > 0 {
-                format!("Auto-Mix ({probed_count} models)")
-            } else {
-                "Auto-Mix".to_string()
-            }
-        } else if is_probing_prov {
-            "(probing…)".to_string()
-        } else if probed_count > 0 {
-            format!("({probed_count} models)")
-        } else if history_count > 0 {
-            format!("({history_count} from 2xx history)")
-        } else {
-            "(not probed)".to_string()
-        };
-
-        let narrow_hdr = usable_w < 64;
-        let tpl_prefix = if narrow_hdr {
-            "  Tpl: "
-        } else {
-            "  Template: "
-        };
-        let count_str = format!(" ({}/{})", tp.template_idx + 1, tp.templates.len());
-        let rec_str = if is_recommended {
-            if narrow_hdr {
-                " [recommended]"
-            } else {
-                "  [recommended]"
-            }
-        } else {
-            ""
-        };
-        let tpl_name_budget = usable_w.saturating_sub(
-            display_width(tpl_prefix) + display_width(&count_str) + display_width(rec_str),
-        );
-        let tpl_name_disp = truncate_ellipsis(tpl_name, tpl_name_budget.max(6));
-        let mut title_spans = vec![
-            Span::styled(tpl_prefix, Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                tpl_name_disp,
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(count_str, Style::default().fg(Color::DarkGray)),
-        ];
-        if is_recommended {
-            title_spans.push(Span::styled(rec_str, Style::default().fg(Color::Green)));
-        }
-
-        let mode_disp = if narrow_hdr {
-            if tp.merge {
-                "Merge"
-            } else {
-                "Replace"
-            }
-        } else {
-            mode_str
-        };
-        let prov_prefix = if narrow_hdr {
-            "  Prov: "
-        } else {
-            "  Provider: "
-        };
-        let mode_sep = if narrow_hdr { "  Mode: " } else { "   Mode: " };
-        let mut mode_spans = vec![
-            Span::styled(prov_prefix, Style::default().fg(Color::DarkGray)),
-            Span::styled(prov, Style::default().fg(Color::Cyan)),
-            Span::styled(
-                format!(" {prov_meta}"),
-                Style::default().fg(Color::DarkGray),
-            ),
-            Span::styled(mode_sep, Style::default().fg(Color::DarkGray)),
-            Span::styled(mode_disp, Style::default().fg(Color::Green)),
-        ];
-        if tp.force_manual {
-            mode_spans.push(Span::styled(" +Force", Style::default().fg(Color::Yellow)));
-        }
-
-        let focus_hint = if tp.selected_row.is_some() {
-            "  [Row Edit] ←/→ model  v/[] provider  x clear  p probe  Tab header"
-        } else {
-            "  Tip: [p] probe & replace from catalog  [Tab] customize  [Enter] apply"
-        };
-
-        let compact = inner_h < 15;
-        let mut lines = vec![Line::from(title_spans), Line::from(mode_spans)];
-        if compact {
-            let line3 = if tp.selected_row.is_some() {
-                focus_hint.to_string()
-            } else {
-                format!(
-                    "  {}",
-                    truncate_ellipsis(tpl_desc, usable_w.saturating_sub(2))
-                )
-            };
-            lines.push(Line::from(Span::styled(
-                line3,
-                Style::default().fg(Color::DarkGray),
-            )));
-        } else {
-            lines.push(Line::from(Span::styled(
-                format!("  {tpl_desc}"),
-                Style::default().fg(Color::DarkGray),
-            )));
-            lines.push(Line::from(Span::styled(
-                focus_hint,
-                Style::default().fg(Color::DarkGray),
-            )));
-            lines.push(Line::from(""));
-        }
-
-        // Build Dry-run Diff footer upfront so we can size the scrollable row window cleanly.
-        let mut diff_lines: Vec<Line<'static>> = Vec::new();
-        if let Some(plan_prev) = tp.plan_preview.as_ref() {
-            use xfade_core::router::plan::{CellDiffAction, IssueSeverity};
-            let mut added = 0usize;
-            let mut updated = 0usize;
-            let mut removed = 0usize;
-            let mut kept_manual = 0usize;
-            for d in &plan_prev.cell_diffs {
-                match d.action {
-                    CellDiffAction::Add { .. } => added += 1,
-                    CellDiffAction::Update { .. } => updated += 1,
-                    CellDiffAction::Remove { .. } => removed += 1,
-                    CellDiffAction::KeptManual { .. } => kept_manual += 1,
-                    CellDiffAction::Unchanged { .. } => {}
-                }
-            }
-            if !compact {
-                diff_lines.push(Line::from(""));
-            }
-            let mut diff_spans = vec![
-                Span::styled("  Diff (v2): ", Style::default().fg(Color::DarkGray)),
-                Span::styled(format!("+{added} add  "), Style::default().fg(Color::Green)),
-                Span::styled(
-                    format!("~{updated} upd  "),
-                    Style::default().fg(Color::Cyan),
-                ),
-                Span::styled(format!("-{removed} del"), Style::default().fg(Color::Red)),
-            ];
-            if plan_prev.override_diffs_count > 0 {
-                diff_spans.push(Span::styled(
-                    format!("  +{} ovr", plan_prev.override_diffs_count),
-                    Style::default().fg(Color::DarkGray),
-                ));
-            }
-            if kept_manual > 0 {
-                diff_spans.push(Span::styled(
-                    format!("  [{kept_manual} manual kept — press f to force]"),
-                    Style::default().fg(Color::Yellow),
-                ));
-            }
-            diff_lines.push(Line::from(diff_spans));
-
-            if !compact {
-                if let Some(imp) = plan_prev.impact.as_ref() {
-                    if imp.replayed_requests > 0 {
-                        diff_lines.push(Line::from(Span::styled(
-                            format!(
-                                "  Impact ({}d): {} reqs | unmatched {} -> {} | est ${:.2} -> ${:.2}",
-                                imp.window_days,
-                                imp.replayed_requests,
-                                imp.unmatched_before,
-                                imp.unmatched_after,
-                                imp.estimated_cost_usd_before,
-                                imp.estimated_cost_usd_after
-                            ),
-                            Style::default().fg(Color::DarkGray),
-                        )));
-                    }
-                }
-            }
-            let max_issues = if compact { 1 } else { 2 };
-            for iss in plan_prev.issues.iter().take(max_issues) {
-                let color = match iss.severity {
-                    IssueSeverity::Error => Color::Red,
-                    IssueSeverity::Warning => Color::Yellow,
-                };
-                diff_lines.push(Line::from(Span::styled(
-                    format!("  ! [{}] {}", iss.code, iss.message),
-                    Style::default().fg(color),
-                )));
-            }
-        }
-
-        let avail_rows = inner_h
-            .saturating_sub(lines.len() + diff_lines.len())
-            .max(1);
-        let total_rows = tp.preview.len();
-        let (win_start, win_end) = if total_rows <= avail_rows {
-            (0, total_rows)
-        } else {
-            let focus = tp.selected_row.unwrap_or(0).min(total_rows - 1);
-            let half = avail_rows / 2;
-            let mut start = focus.saturating_sub(half);
-            if start + avail_rows > total_rows {
-                start = total_rows - avail_rows;
-            }
-            (start, start + avail_rows)
-        };
-
-        let format_rule_label =
-            |r: &xfade_core::model_map_templates::ResolvedTemplateRule| -> String {
-                if narrow_hdr {
-                    return r.client_alias.clone();
-                }
-                match r.role_hint.as_deref() {
-                    Some(hint) if !hint.is_empty() => {
-                        if r.client_alias.eq_ignore_ascii_case(r.tier.as_str()) {
-                            format!("{} ({})", r.tier.as_str(), hint)
-                        } else {
-                            format!("{} [{}]", r.client_alias, r.tier.as_str())
-                        }
-                    }
-                    _ => r.client_alias.clone(),
-                }
-            };
-        let max_alias = tp
-            .preview
-            .iter()
-            .map(|r| display_width(&format_rule_label(r)))
-            .max()
-            .unwrap_or(12);
-        let badge_w = 12usize;
-        let fixed_overhead = 2 + 5 + 1 + badge_w;
-        let alias_cap = (usable_w * 2 / 5)
-            .clamp(10, 32)
-            .min(usable_w.saturating_sub(fixed_overhead + 8).max(8));
-        let alias_w = max_alias.clamp(10, alias_cap).min(alias_cap);
-        let upstream_w = usable_w
-            .saturating_sub(2 + alias_w + 5 + 1 + badge_w)
-            .max(8);
-
-        for idx in win_start..win_end {
-            let r = &tp.preview[idx];
-            let row_probed = app.model_probes.get(&r.provider_id).is_some_and(
-                |p| matches!(p, crate::tui::app::ModelProbeResult::Models(m) if !m.is_empty()),
-            );
-            let row_history = mm
-                .history_models
-                .get(&r.provider_id)
-                .is_some_and(|m| !m.is_empty());
-            let row_probing = app.model_probing.contains(&r.provider_id);
-
-            let (src_label, src_color) = match r.match_source {
-                xfade_core::model_map_templates::MatchSource::ProbeExact => {
-                    if !row_probed && row_history {
-                        ("history", Color::Cyan)
-                    } else {
-                        ("probe", Color::Green)
-                    }
-                }
-                xfade_core::model_map_templates::MatchSource::ProbeTier => {
-                    if !row_probed && row_history {
-                        ("history", Color::Cyan)
-                    } else {
-                        ("tier", Color::Cyan)
-                    }
-                }
-                xfade_core::model_map_templates::MatchSource::Fallback => {
-                    if row_probing {
-                        ("probing…", Color::Yellow)
-                    } else {
-                        ("preset", Color::Magenta)
-                    }
-                }
-                xfade_core::model_map_templates::MatchSource::Unmatched => {
-                    if row_probing {
-                        ("probing…", Color::Yellow)
-                    } else if r.provider_id != "*" && !row_probed && !row_history {
-                        ("not probed", Color::Yellow)
-                    } else {
-                        ("unmatched", Color::Red)
-                    }
-                }
-            };
-
-            let upstream_raw = if r.upstream_model.is_empty() {
-                if row_probing {
-                    "(probing /v1/models…)".to_string()
-                } else if r.provider_id != "*" && !row_probed && !row_history {
-                    "(not probed — press p)".to_string()
-                } else {
-                    "(unmatched — Tab+←/→ pick)".to_string()
-                }
-            } else if prov == "*" || r.provider_id != prov {
-                format!("{}/{}", r.provider_id, r.upstream_model)
-            } else {
-                r.upstream_model.clone()
-            };
-
-            let alias_label = format_rule_label(r);
-            let alias_disp = truncate_ellipsis(&alias_label, alias_w);
-            let upstream_disp = truncate_ellipsis(&upstream_raw, upstream_w);
-            let is_selected = tp.selected_row == Some(idx);
-            let prefix = if is_selected { "▸ " } else { "  " };
-            let row_style = if is_selected {
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD | Modifier::REVERSED)
-            } else {
-                Style::default()
-            };
-
-            let alias_padded = pad_right_display(&alias_disp, alias_w);
-            let upstream_padded = pad_right_display(&upstream_disp, upstream_w);
-            lines.push(Line::from(vec![
-                Span::styled(
-                    format!("{prefix}{alias_padded} ->  {upstream_padded} "),
-                    row_style,
-                ),
-                Span::styled(format!("[{src_label}]"), Style::default().fg(src_color)),
-            ]));
-        }
-
-        lines.extend(diff_lines);
-
-        let title = if total_rows > avail_rows {
-            format!(
-                " Model Map · Apply Template ({}-{}/{total_rows}) ",
-                win_start + 1,
-                win_end
-            )
-        } else {
-            " Model Map · Apply Template ".to_string()
-        };
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::Cyan))
-            .title(title);
-        f.render_widget(Paragraph::new(lines).block(block), area);
+        draw_templates_tab(f, app, mm, tp, area);
         return;
     }
 
@@ -785,6 +411,258 @@ fn matrix_cell_text(
         xfade_core::model_alias::RouteSource::Ai => "A",
     };
     (cell.upstream_model.clone(), Some(src))
+}
+
+fn draw_templates_tab(
+    f: &mut Frame,
+    app: &App,
+    mm: &crate::tui::app::ModelMapState,
+    tp: &crate::tui::app::TemplatePickerState,
+    area: Rect,
+) {
+    use crate::tui::app::TemplateFocus;
+    let split_horiz = area.width >= 76;
+    let (list_area, detail_area) = if split_horiz {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(30), Constraint::Min(1)])
+            .split(area);
+        (cols[0], cols[1])
+    } else {
+        let top_h = if area.height < 12 { 3 } else { 4 };
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(top_h), Constraint::Min(1)])
+            .split(area);
+        (rows[0], rows[1])
+    };
+
+    // Left (or top) template list
+    let list_block = Block::default()
+        .borders(if split_horiz {
+            Borders::RIGHT
+        } else {
+            Borders::BOTTOM
+        })
+        .border_style(Style::default().fg(if tp.focus == TemplateFocus::List {
+            Color::Cyan
+        } else {
+            Color::DarkGray
+        }));
+    let list_inner = list_block.inner(list_area);
+    f.render_widget(list_block, list_area);
+
+    let list_h = list_inner.height.max(1) as usize;
+    let list_w = list_inner.width as usize;
+    let total_tpl = tp.templates.len();
+    let (t_start, t_end) = if total_tpl <= list_h {
+        (0, total_tpl)
+    } else {
+        let mut s = tp.template_idx.saturating_sub(list_h / 2);
+        if s + list_h > total_tpl {
+            s = total_tpl - list_h;
+        }
+        (s, s + list_h)
+    };
+    let mut list_lines = Vec::new();
+    for (idx, tpl) in tp.templates.iter().enumerate().take(t_end).skip(t_start) {
+        let is_sel = idx == tp.template_idx;
+        let is_rec = tpl.client_tool == Some(app.tool);
+        let star = if is_rec { " ★" } else { "" };
+        let prefix = if is_sel { "▸ " } else { "  " };
+        let lbl = truncate_display(&format!("{prefix}{}{star}", tpl.name), list_w);
+        let style = if is_sel && tp.focus == TemplateFocus::List {
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+        } else if is_sel {
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else if is_rec {
+            Style::default().fg(Color::Green)
+        } else {
+            Style::default()
+        };
+        list_lines.push(Line::from(Span::styled(lbl, style)));
+    }
+    f.render_widget(Paragraph::new(list_lines), list_inner);
+
+    // Right (or bottom) detail pane
+    let detail_w = detail_area.width.saturating_sub(1) as usize;
+    let detail_h = detail_area.height as usize;
+    let prov = mm
+        .provider_choices
+        .get(tp.provider_idx)
+        .map(String::as_str)
+        .unwrap_or("*");
+    let mode_lbl = if tp.merge { "Merge" } else { "Replace" };
+    let force_lbl = if tp.force_manual { "ON" } else { "OFF" };
+    let tpl = tp.templates.get(tp.template_idx);
+    let tpl_desc = tpl.map(|t| t.description.as_str()).unwrap_or("");
+    let is_rec = tpl.and_then(|t| t.client_tool) == Some(app.tool);
+
+    let compact = detail_h < 10;
+    let ctrl_txt = format!(
+        "  Provider: {prov}  Mode: {mode_lbl}  Force: {force_lbl} [F]  [p probe]"
+    );
+    let mut hdr_lines = vec![Line::from(Span::styled(
+        truncate_display(&ctrl_txt, detail_w),
+        Style::default().fg(Color::Cyan),
+    ))];
+    if !compact {
+        hdr_lines.push(Line::from(Span::styled(
+            truncate_display(
+                &format!(
+                    "  {}{}",
+                    if is_rec { "★ recommended · " } else { "" },
+                    tpl_desc
+                ),
+                detail_w,
+            ),
+            Style::default().fg(Color::DarkGray),
+        )));
+        hdr_lines.push(Line::from(Span::styled(
+            truncate_display(
+                if tp.focus == TemplateFocus::Rows {
+                    "  [Row Edit] ↑/↓ row · Enter pick model · ←/→ prov · d clear · Esc/e back"
+                } else {
+                    "  [List] ↑/↓ tpl · ←/→ prov · e edit rows · Space mode · Enter apply"
+                },
+                detail_w,
+            ),
+            Style::default().fg(Color::DarkGray),
+        )));
+        hdr_lines.push(Line::from(""));
+    }
+
+    let mut diff_lines: Vec<Line<'static>> = Vec::new();
+    if let Some(plan_prev) = tp.plan_preview.as_ref() {
+        use xfade_core::router::plan::{CellDiffAction, IssueSeverity};
+        let (mut added, mut updated, mut removed, mut kept_manual) = (0usize, 0usize, 0usize, 0usize);
+        for d in &plan_prev.cell_diffs {
+            match d.action {
+                CellDiffAction::Add { .. } => added += 1,
+                CellDiffAction::Update { .. } => updated += 1,
+                CellDiffAction::Remove { .. } => removed += 1,
+                CellDiffAction::KeptManual { .. } => kept_manual += 1,
+                CellDiffAction::Unchanged { .. } => {}
+            }
+        }
+        let mut diff_spans = vec![
+            Span::styled("  Diff (v2): ", Style::default().fg(Color::DarkGray)),
+            Span::styled(format!("+{added} add  "), Style::default().fg(Color::Green)),
+            Span::styled(
+                format!("~{updated} upd  "),
+                Style::default().fg(Color::Cyan),
+            ),
+            Span::styled(format!("-{removed} del"), Style::default().fg(Color::Red)),
+        ];
+        if kept_manual > 0 {
+            diff_spans.push(Span::styled(
+                format!("  [{kept_manual} manual kept — Shift+F force]"),
+                Style::default().fg(Color::Yellow),
+            ));
+        }
+        diff_lines.push(Line::from(diff_spans));
+        if let Some(imp) = plan_prev.impact.as_ref() {
+            if imp.replayed_requests > 0 {
+                diff_lines.push(Line::from(Span::styled(
+                    truncate_display(
+                        &format!(
+                            "  Impact ({}d): {} reqs | unmatched {} -> {} | est ${:.2} -> ${:.2}",
+                            imp.window_days,
+                            imp.replayed_requests,
+                            imp.unmatched_before,
+                            imp.unmatched_after,
+                            imp.estimated_cost_usd_before,
+                            imp.estimated_cost_usd_after
+                        ),
+                        detail_w,
+                    ),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+        }
+        for iss in plan_prev.issues.iter().take(1) {
+            let color = match iss.severity {
+                IssueSeverity::Error => Color::Red,
+                IssueSeverity::Warning => Color::Yellow,
+            };
+            diff_lines.push(Line::from(Span::styled(
+                truncate_display(&format!("  ! [{}] {}", iss.code, iss.message), detail_w),
+                Style::default().fg(color),
+            )));
+        }
+    } else {
+        diff_lines.push(Line::from(Span::styled(
+            truncate_display(
+                "  Diff (v2): no resolved rules yet (press p to probe or e to pick)",
+                detail_w,
+            ),
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+
+    let avail_rows = detail_h
+        .saturating_sub(hdr_lines.len() + diff_lines.len())
+        .max(1);
+    let total_rows = tp.preview.len();
+    let (win_start, win_end) = if total_rows <= avail_rows {
+        (0, total_rows)
+    } else {
+        let focus = tp.selected_row.unwrap_or(0).min(total_rows - 1);
+        let mut s = focus.saturating_sub(avail_rows / 2);
+        if s + avail_rows > total_rows {
+            s = total_rows - avail_rows;
+        }
+        (s, s + avail_rows)
+    };
+
+    let alias_w = (detail_w / 3).clamp(10, 22);
+    let badge_w = 12usize;
+    let upstream_w = detail_w.saturating_sub(2 + alias_w + 6 + badge_w).max(6);
+
+    for idx in win_start..win_end {
+        let r = &tp.preview[idx];
+        let row_probing = app.model_probing.contains(&r.provider_id);
+        let (src_lbl, src_color) = match r.match_source {
+            xfade_core::model_map_templates::MatchSource::ProbeExact => ("probe", Color::Green),
+            xfade_core::model_map_templates::MatchSource::ProbeTier => ("tier", Color::Cyan),
+            xfade_core::model_map_templates::MatchSource::Fallback => ("preset", Color::Magenta),
+            xfade_core::model_map_templates::MatchSource::Unmatched => {
+                if row_probing {
+                    ("probing…", Color::Yellow)
+                } else {
+                    ("unmatched", Color::Red)
+                }
+            }
+        };
+        let upstream_raw = if r.upstream_model.is_empty() {
+            "(empty — Enter pick)".to_string()
+        } else if prov == "*" || r.provider_id != prov {
+            format!("{}/{}", r.provider_id, r.upstream_model)
+        } else {
+            r.upstream_model.clone()
+        };
+        let is_sel = tp.focus == TemplateFocus::Rows && tp.selected_row == Some(idx);
+        let prefix = if is_sel { "▸ " } else { "  " };
+        let style = if is_sel {
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+        } else {
+            Style::default()
+        };
+        let alias_p = pad_right_display(&truncate_display(&r.client_alias, alias_w), alias_w);
+        let up_p = pad_right_display(&truncate_display(&upstream_raw, upstream_w), upstream_w);
+        hdr_lines.push(Line::from(vec![
+            Span::styled(format!("{prefix}{alias_p}  ->  {up_p} "), style),
+            Span::styled(format!("[{src_lbl}]"), Style::default().fg(src_color)),
+        ]));
+    }
+    hdr_lines.extend(diff_lines);
+    f.render_widget(Paragraph::new(hdr_lines), detail_area);
 }
 
 fn draw_rules_tab(f: &mut Frame, mm: &crate::tui::app::ModelMapState, area: Rect) {

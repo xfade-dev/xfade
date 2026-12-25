@@ -1234,7 +1234,10 @@ fn model_map_template_long_alias_recommended_and_diff_fit_in_90x24() {
     let mut terminal = Terminal::new(backend).unwrap();
     terminal.draw(|f| draw(f, &app, &[])).unwrap();
     let text = buffer_text(&terminal);
-    assert!(text.contains("[recommended]"), "missing badge:\n{text}");
+    assert!(
+        text.contains("★ recommended") || text.contains("★"),
+        "missing badge:\n{text}"
+    );
     assert!(text.contains("Diff (v2):"), "missing diff summary:\n{text}");
     assert!(
         text.contains("[probe]") || text.contains("[tier]"),
@@ -1947,5 +1950,44 @@ fn rules_explain_bar_visible_at_24_rows_and_hidden_at_20_rows() {
     assert!(
         text20.contains("/ explain"),
         "collapsed terminal must still advertise / explain in footer:\n{text20}"
+    );
+}
+
+#[test]
+fn templates_tab_renders_master_detail_split_and_narrow_stack() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("glm", ToolKind::ClaudeCode, Some("http://gw:3000".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    core.db()
+        .upsert_provider_catalog_batch("glm", &["glm-4.6".into()])
+        .unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    app.model_map_switch_tab(&core, crate::tui::app::ModelMapTab::Templates);
+
+    let mut term110 = Terminal::new(TestBackend::new(110, 28)).unwrap();
+    term110.draw(|f| draw(f, &app, &[])).unwrap();
+    let text110 = buffer_text(&term110);
+    assert!(text110.contains("★"), "missing recommended star:\n{text110}");
+    assert!(
+        text110.contains("Provider:") && text110.contains("Mode:") && text110.contains("Force:"),
+        "missing right-pane explicit controls:\n{text110}"
+    );
+    assert!(
+        text110.contains("Diff (v2):"),
+        "missing diff bar:\n{text110}"
+    );
+
+    let mut term72 = Terminal::new(TestBackend::new(72, 22)).unwrap();
+    term72.draw(|f| draw(f, &app, &[])).unwrap();
+    let text72 = buffer_text(&term72);
+    assert!(
+        text72.contains("Diff (v2):"),
+        "narrow stacked template view must preserve Diff (v2):\n{text72}"
     );
 }

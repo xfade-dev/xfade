@@ -3157,3 +3157,157 @@ fn explain_bar_short_terminal_opens_full_overlay_directly() {
     );
     assert!(!app.model_map.as_ref().unwrap().explain_bar.focused);
 }
+
+#[test]
+fn templates_tab_initializes_and_applies_back_to_rules() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+    core.db()
+        .upsert_provider_catalog_batch(
+            "p1",
+            &[
+                "claude-opus-4-6".into(),
+                "claude-sonnet-4-5".into(),
+                "claude-haiku-4-5".into(),
+            ],
+        )
+        .unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    app.model_map_switch_tab(&core, ModelMapTab::Templates);
+
+    let tp = app
+        .model_map
+        .as_ref()
+        .unwrap()
+        .template_picker
+        .as_ref()
+        .expect("template_picker must initialize on tab entry");
+    assert_eq!(tp.focus, TemplateFocus::List);
+    assert!(tp.plan_preview.is_some());
+
+    let _ = crate::tui::handle_model_map_key(
+        &core,
+        &mut app,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    );
+    assert_eq!(app.model_map.as_ref().unwrap().tab, ModelMapTab::Rules);
+    assert!(app.model_map.as_ref().unwrap().template_picker.is_none());
+    assert!(app.model_map.as_ref().unwrap().explain_bar.result.is_some());
+}
+
+#[test]
+fn templates_row_edit_uses_model_picker_and_d_clears() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+    core.db()
+        .upsert_provider_catalog_batch("p1", &["glm-4.6".into(), "glm-4.7".into()])
+        .unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    app.model_map_switch_tab(&core, ModelMapTab::Templates);
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+    // `e` enters right-pane row focus.
+    let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Char('e')));
+    assert_eq!(
+        app.model_map
+            .as_ref()
+            .unwrap()
+            .template_picker
+            .as_ref()
+            .unwrap()
+            .focus,
+        TemplateFocus::Rows
+    );
+
+    // `Enter` opens ModelPicker scoped to that row's provider.
+    let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Enter));
+    assert!(app.is_model_picking());
+    app.model_picker_step(true); // glm-4.7
+    app.model_picker_commit(&core);
+    let tp = app
+        .model_map
+        .as_ref()
+        .unwrap()
+        .template_picker
+        .as_ref()
+        .unwrap();
+    assert_eq!(tp.preview[0].upstream_model, "glm-4.7");
+    assert!(tp.has_manual_edits);
+
+    // `d` clears the selected row.
+    let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Char('d')));
+    assert!(app
+        .model_map
+        .as_ref()
+        .unwrap()
+        .template_picker
+        .as_ref()
+        .unwrap()
+        .preview[0]
+        .upstream_model
+        .is_empty());
+
+    // `Esc` returns to List focus (does not exit Model Map).
+    let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Esc));
+    assert!(app.is_model_mapping());
+    assert_eq!(
+        app.model_map
+            .as_ref()
+            .unwrap()
+            .template_picker
+            .as_ref()
+            .unwrap()
+            .focus,
+        TemplateFocus::List
+    );
+}
+
+#[test]
+fn templates_force_toggle_uses_shift_f_not_lowercase_f() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    app.model_map_switch_tab(&core, ModelMapTab::Templates);
+
+    let _ = crate::tui::handle_model_map_key(
+        &core,
+        &mut app,
+        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+    );
+    assert!(
+        !app.model_map
+            .as_ref()
+            .unwrap()
+            .template_picker
+            .as_ref()
+            .unwrap()
+            .force_manual
+    );
+
+    let _ = crate::tui::handle_model_map_key(
+        &core,
+        &mut app,
+        KeyEvent::new(KeyCode::Char('F'), KeyModifiers::SHIFT),
+    );
+    assert!(
+        app.model_map
+            .as_ref()
+            .unwrap()
+            .template_picker
+            .as_ref()
+            .unwrap()
+            .force_manual
+    );
+}

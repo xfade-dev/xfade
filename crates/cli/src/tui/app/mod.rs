@@ -210,6 +210,12 @@ pub struct ModelMapEdit {
     pub available_models: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TemplateFocus {
+    List,
+    Rows,
+}
+
 #[derive(Debug, Clone)]
 pub struct TemplatePickerState {
     pub templates: Vec<xfade_core::model_map_templates::ModelMapTemplate>,
@@ -217,6 +223,7 @@ pub struct TemplatePickerState {
     pub provider_idx: usize,
     pub merge: bool,
     pub preview: Vec<xfade_core::model_map_templates::ResolvedTemplateRule>,
+    pub focus: TemplateFocus,
     pub selected_row: Option<usize>,
     pub has_manual_edits: bool,
     pub force_manual: bool,

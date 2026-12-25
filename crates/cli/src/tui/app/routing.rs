@@ -982,6 +982,7 @@ impl App {
             provider_idx,
             merge: false,
             preview,
+            focus: TemplateFocus::List,
             selected_row: None,
             has_manual_edits: false,
             force_manual: false,
@@ -1099,15 +1100,55 @@ impl App {
         }
     }
 
+    pub fn model_map_template_enter_row_focus(&mut self) {
+        if let Some(tp) = self
+            .model_map
+            .as_mut()
+            .and_then(|mm| mm.template_picker.as_mut())
+        {
+            if !tp.preview.is_empty() {
+                tp.focus = TemplateFocus::Rows;
+                if tp.selected_row.is_none() {
+                    tp.selected_row = Some(0);
+                }
+            }
+        }
+    }
+
+    pub fn model_map_template_open_row_picker(&mut self, core: &Core) -> bool {
+        let Some((row_idx, row)) = self
+            .model_map
+            .as_ref()
+            .and_then(|mm| mm.template_picker.as_ref())
+            .and_then(|tp| {
+                let idx = tp.selected_row?;
+                tp.preview.get(idx).cloned().map(|r| (idx, r))
+            })
+        else {
+            return false;
+        };
+        let scope = (row.provider_id != "*").then(|| row.provider_id.clone());
+        let title = format!("Pick model · {} ({})", row.client_alias, row.provider_id);
+        self.open_model_picker_for(
+            core,
+            ModelPickerTarget::TemplateRow { row_idx },
+            scope.as_deref(),
+            title,
+        );
+        true
+    }
+
     pub fn model_map_template_toggle_focus(&mut self) {
         if let Some(tp) = self
             .model_map
             .as_mut()
             .and_then(|mm| mm.template_picker.as_mut())
         {
-            if tp.selected_row.is_some() || tp.preview.is_empty() {
+            if tp.focus == TemplateFocus::Rows || tp.preview.is_empty() {
+                tp.focus = TemplateFocus::List;
                 tp.selected_row = None;
             } else {
+                tp.focus = TemplateFocus::Rows;
                 tp.selected_row = Some(0);
             }
         }
@@ -1119,6 +1160,7 @@ impl App {
             .as_mut()
             .and_then(|mm| mm.template_picker.as_mut())
         {
+            tp.focus = TemplateFocus::List;
             tp.selected_row = None;
         }
     }
@@ -1399,6 +1441,7 @@ impl App {
                     mm.models_merge = models_merge;
                     mm.selected_row = 0;
                     mm.template_picker = None;
+                    mm.tab = ModelMapTab::Rules;
                 }
                 self.model_map_refresh_matrix(core);
                 self.refresh_explain_bar(core);

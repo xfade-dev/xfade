@@ -968,34 +968,71 @@ pub(crate) fn handle_model_map_key(
             KeyCode::Char('u') => app.model_map_undo(core),
             _ => {}
         },
-        ModelMapTab::Templates => match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => app.cancel_edit(),
-            KeyCode::Char('j') | KeyCode::Down => {
-                app.model_map_template_step_tpl(true);
-                app.model_map_template_refresh_plan(core);
+        ModelMapTab::Templates => {
+            let row_focused = app
+                .model_map
+                .as_ref()
+                .and_then(|mm| mm.template_picker.as_ref())
+                .is_some_and(|tp| tp.focus == app::TemplateFocus::Rows);
+            if row_focused {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('e') => app.model_map_template_exit_row_focus(),
+                    KeyCode::Char('q') => app.cancel_edit(),
+                    KeyCode::Char('j') | KeyCode::Down => app.model_map_template_row_step(true),
+                    KeyCode::Char('k') | KeyCode::Up => app.model_map_template_row_step(false),
+                    KeyCode::Left => {
+                        app.model_map_template_row_cycle_provider(Some(core), false);
+                    }
+                    KeyCode::Right => {
+                        app.model_map_template_row_cycle_provider(Some(core), true);
+                    }
+                    KeyCode::Char('d') => {
+                        app.model_map_template_row_clear(Some(core));
+                    }
+                    KeyCode::Char(' ') => {
+                        app.model_map_template_toggle_mode();
+                        app.model_map_template_refresh_plan(core);
+                    }
+                    KeyCode::Char('F') => {
+                        app.model_map_template_toggle_force(Some(core));
+                    }
+                    KeyCode::Enter => {
+                        app.model_map_template_open_row_picker(core);
+                    }
+                    _ => {}
+                }
+            } else {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => app.cancel_edit(),
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        app.model_map_template_step_tpl(true);
+                        app.model_map_template_refresh_plan(core);
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        app.model_map_template_step_tpl(false);
+                        app.model_map_template_refresh_plan(core);
+                    }
+                    KeyCode::Left => {
+                        app.model_map_template_cycle_provider(false);
+                        app.model_map_template_refresh_plan(core);
+                    }
+                    KeyCode::Right => {
+                        app.model_map_template_cycle_provider(true);
+                        app.model_map_template_refresh_plan(core);
+                    }
+                    KeyCode::Char('e') => app.model_map_template_enter_row_focus(),
+                    KeyCode::Char(' ') => {
+                        app.model_map_template_toggle_mode();
+                        app.model_map_template_refresh_plan(core);
+                    }
+                    KeyCode::Char('F') => {
+                        app.model_map_template_toggle_force(Some(core));
+                    }
+                    KeyCode::Enter => app.model_map_template_apply(core),
+                    _ => {}
+                }
             }
-            KeyCode::Char('k') | KeyCode::Up => {
-                app.model_map_template_step_tpl(false);
-                app.model_map_template_refresh_plan(core);
-            }
-            KeyCode::Left => {
-                app.model_map_template_cycle_provider(false);
-                app.model_map_template_refresh_plan(core);
-            }
-            KeyCode::Right => {
-                app.model_map_template_cycle_provider(true);
-                app.model_map_template_refresh_plan(core);
-            }
-            KeyCode::Char(' ') => {
-                app.model_map_template_toggle_mode();
-                app.model_map_template_refresh_plan(core);
-            }
-            KeyCode::Char('F') => {
-                app.model_map_template_toggle_force(Some(core));
-            }
-            KeyCode::Enter => app.model_map_template_apply(core),
-            _ => {}
-        },
+        }
         ModelMapTab::Profiles => match key.code {
             KeyCode::Esc | KeyCode::Char('q') => app.cancel_edit(),
             KeyCode::Char('j') | KeyCode::Down => app.model_map_profile_step(true),
