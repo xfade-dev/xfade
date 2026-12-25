@@ -1819,3 +1819,55 @@ fn footer_stays_one_line_at_80_and_never_splits_t_tools_at_60() {
         "critical hints dropped at 30x13:\n{text30}"
     );
 }
+
+#[test]
+fn model_map_renders_full_width_and_hides_provider_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("glm", ToolKind::ClaudeCode, Some("http://gw:3000".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(
+        !text.contains("Providers (claude)"),
+        "Model Map must hide left Providers list:\n{text}"
+    );
+    assert!(text.contains("Rules"), "missing Rules tab:\n{text}");
+    assert!(text.contains("Templates"), "missing Templates tab:\n{text}");
+    assert!(text.contains("Profiles"), "missing Profiles tab:\n{text}");
+    assert!(
+        text.contains("models-merge:"),
+        "missing models-merge status:\n{text}"
+    );
+}
+
+#[test]
+fn model_map_footer_copy_fits_in_80_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("glm", ToolKind::ClaudeCode, Some("http://gw:3000".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+
+    for tab in crate::tui::app::ModelMapTab::ALL {
+        app.model_map_switch_tab(&core, tab);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| draw(f, &app, &[])).unwrap();
+        let text = buffer_text(&terminal);
+        assert!(
+            text.contains("Tab view") && text.contains("x actions") && text.contains("Esc back"),
+            "tab {tab:?} footer missing required hints at 80 cols:\n{text}"
+        );
+    }
+}

@@ -5,6 +5,118 @@ pub(super) fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
         return;
     };
 
+    let outer = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(format!(" Model Map · {} ", app.tool.as_str()));
+    let inner = outer.inner(area);
+    f.render_widget(outer, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(1)])
+        .split(inner);
+
+    draw_model_map_tab_bar(f, mm, chunks[0]);
+    let body = chunks[1];
+
+    draw_model_map_body(f, app, mm, body);
+
+    if mm.actions_menu.is_some() {
+        draw_actions_menu_overlay(f, app, area);
+    }
+}
+
+fn draw_model_map_tab_bar(f: &mut Frame, mm: &crate::tui::app::ModelMapState, area: Rect) {
+    let mut left_spans = vec![Span::raw(" ")];
+    for (idx, tab) in crate::tui::app::ModelMapTab::ALL.iter().enumerate() {
+        if idx > 0 {
+            left_spans.push(Span::raw("  "));
+        }
+        let style = if mm.tab == *tab {
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+        left_spans.push(Span::styled(format!(" {} ", tab.label()), style));
+    }
+    let merge_txt = if mm.models_merge {
+        "models-merge: ON"
+    } else {
+        "models-merge: OFF"
+    };
+    let merge_style = if mm.models_merge {
+        Style::default()
+            .fg(Color::Green)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let left_w: usize = left_spans.iter().map(|s| display_width(&s.content)).sum();
+    let right_w = display_width(merge_txt) + 1;
+    let gap = (area.width as usize).saturating_sub(left_w + right_w);
+    if gap > 0 {
+        left_spans.push(Span::raw(" ".repeat(gap)));
+    } else {
+        left_spans.push(Span::raw(" "));
+    }
+    left_spans.push(Span::styled(merge_txt, merge_style));
+    f.render_widget(Paragraph::new(Line::from(left_spans)), area);
+}
+
+fn draw_actions_menu_overlay(f: &mut Frame, app: &App, area: Rect) {
+    let Some(menu) = app.model_map.as_ref().and_then(|mm| mm.actions_menu.as_ref()) else {
+        return;
+    };
+    let items = app.model_map_actions_items();
+    let w = area.width.saturating_sub(6).min(52);
+    let h = (items.len() as u16 + 4).min(area.height.saturating_sub(2)).max(6);
+    let x = area.x + area.width.saturating_sub(w) / 2;
+    let y = area.y + area.height.saturating_sub(h) / 2;
+    let popup = Rect::new(x, y, w, h);
+    let inner_w = w.saturating_sub(4) as usize;
+
+    let mut lines = Vec::new();
+    for (idx, (_, label)) in items.iter().enumerate() {
+        let sel = idx == menu.selected;
+        let prefix = if sel { "▸ " } else { "  " };
+        let style = if sel {
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+        } else {
+            Style::default()
+        };
+        let txt = truncate_display(&format!("{prefix}{label}"), inner_w.max(4));
+        lines.push(Line::from(Span::styled(txt, style)));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "  ↑/↓ move · Enter run · Esc/x close",
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    f.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(" Actions (x) ");
+    f.render_widget(Paragraph::new(lines).block(block), popup);
+}
+
+fn draw_model_map_body(
+    f: &mut Frame,
+    app: &App,
+    mm: &crate::tui::app::ModelMapState,
+    area: Rect,
+) {
     let truncate_ellipsis =
         |text: &str, max_cols: usize| -> String { truncate_display(text, max_cols) };
 

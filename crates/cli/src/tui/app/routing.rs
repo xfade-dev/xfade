@@ -64,6 +64,8 @@ impl App {
             .get_routing_matrix(self.tool.as_str(), runtime.as_ref())
             .ok();
         self.model_map = Some(ModelMapState {
+            tab: ModelMapTab::Rules,
+            actions_menu: None,
             models_merge,
             selected_row: 0,
             rows,
@@ -79,6 +81,181 @@ impl App {
             unmatched_overlay: None,
         });
         self.message = None;
+    }
+
+    pub fn model_map_switch_tab(&mut self, core: &Core, tab: ModelMapTab) {
+        let Some(mm) = self.model_map.as_mut() else {
+            return;
+        };
+        mm.tab = tab;
+        mm.actions_menu = None;
+        mm.editing = None;
+        mm.explain_overlay = None;
+        mm.suggest_overlay = None;
+        mm.unmatched_overlay = None;
+        match tab {
+            ModelMapTab::Rules => {
+                mm.template_picker = None;
+                mm.profile_picker = None;
+            }
+            ModelMapTab::Templates => {
+                mm.profile_picker = None;
+                if mm.template_picker.is_none() {
+                    self.model_map_open_template();
+                    self.model_map_template_refresh_plan(core);
+                }
+            }
+            ModelMapTab::Profiles => {
+                mm.template_picker = None;
+                self.model_map_open_profile(core);
+            }
+        }
+    }
+
+    pub fn model_map_next_tab(&mut self, core: &Core) {
+        let Some(cur) = self.model_map.as_ref().map(|mm| mm.tab) else {
+            return;
+        };
+        let idx = ModelMapTab::ALL
+            .iter()
+            .position(|t| *t == cur)
+            .unwrap_or(0);
+        let next = ModelMapTab::ALL[(idx + 1) % ModelMapTab::ALL.len()];
+        self.model_map_switch_tab(core, next);
+    }
+
+    pub fn model_map_prev_tab(&mut self, core: &Core) {
+        let Some(cur) = self.model_map.as_ref().map(|mm| mm.tab) else {
+            return;
+        };
+        let idx = ModelMapTab::ALL
+            .iter()
+            .position(|t| *t == cur)
+            .unwrap_or(0);
+        let prev = ModelMapTab::ALL[(idx + ModelMapTab::ALL.len() - 1) % ModelMapTab::ALL.len()];
+        self.model_map_switch_tab(core, prev);
+    }
+
+    pub fn model_map_open_actions(&mut self) {
+        if let Some(mm) = self.model_map.as_mut() {
+            mm.actions_menu = Some(ActionsMenuState { selected: 0 });
+        }
+    }
+
+    pub fn model_map_close_actions(&mut self) {
+        if let Some(mm) = self.model_map.as_mut() {
+            mm.actions_menu = None;
+        }
+    }
+
+    pub fn model_map_actions_step(&mut self, forward: bool) {
+        let len = self.model_map_actions_items().len();
+        if len == 0 {
+            return;
+        }
+        if let Some(menu) = self
+            .model_map
+            .as_mut()
+            .and_then(|mm| mm.actions_menu.as_mut())
+        {
+            menu.selected = if forward {
+                (menu.selected + 1) % len
+            } else {
+                (menu.selected + len - 1) % len
+            };
+        }
+    }
+
+    pub fn model_map_actions_items(&self) -> Vec<(ModelMapAction, String)> {
+        let (unmatched, merge_on) = self
+            .model_map
+            .as_ref()
+            .map(|mm| {
+                let n = mm
+                    .matrix
+                    .as_ref()
+                    .map(|m| m.recent_unmatched.len())
+                    .unwrap_or(0);
+                (n, mm.models_merge)
+            })
+            .unwrap_or((0, false));
+        let merge_lbl = if merge_on { "ON" } else { "OFF" };
+        vec![
+            (
+                ModelMapAction::FixUnmatched,
+                format!("Fix unmatched models ({unmatched})"),
+            ),
+            (
+                ModelMapAction::Explain,
+                "Explain route resolution…".to_string(),
+            ),
+            (
+                ModelMapAction::Suggest,
+                "Auto-suggest routing plan".to_string(),
+            ),
+            (
+                ModelMapAction::RefreshCatalog,
+                "Refresh provider catalog".to_string(),
+            ),
+            (
+                ModelMapAction::SyncTemplates,
+                "Sync templates online".to_string(),
+            ),
+            (
+                ModelMapAction::ToggleMerge,
+                format!("Toggle models-merge: {merge_lbl}"),
+            ),
+            (ModelMapAction::Undo, "Undo last change".to_string()),
+        ]
+    }
+
+    pub fn model_map_actions_run(&mut self, core: &Core) -> ModelMapKeyEffect {
+        let selected = self
+            .model_map
+            .as_mut()
+            .and_then(|mm| mm.actions_menu.take())
+            .map(|m| m.selected)
+            .unwrap_or(0);
+        let Some((action, _)) = self.model_map_actions_items().into_iter().nth(selected) else {
+            return ModelMapKeyEffect::None;
+        };
+        match action {
+            ModelMapAction::FixUnmatched => {
+                self.model_map_switch_tab(core, ModelMapTab::Rules);
+                self.model_map_open_unmatched_fix(core);
+                ModelMapKeyEffect::None
+            }
+            ModelMapAction::Explain => {
+                self.model_map_open_explain(core);
+                ModelMapKeyEffect::None
+            }
+            ModelMapAction::Suggest => {
+                self.model_map_open_suggest(core);
+                ModelMapKeyEffect::None
+            }
+            ModelMapAction::RefreshCatalog => {
+                if self.begin_catalog_refresh() {
+                    ModelMapKeyEffect::RefreshCatalog
+                } else {
+                    ModelMapKeyEffect::None
+                }
+            }
+            ModelMapAction::SyncTemplates => {
+                if self.begin_template_sync() {
+                    ModelMapKeyEffect::SyncTemplates
+                } else {
+                    ModelMapKeyEffect::None
+                }
+            }
+            ModelMapAction::ToggleMerge => {
+                self.model_map_toggle_merge(core);
+                ModelMapKeyEffect::None
+            }
+            ModelMapAction::Undo => {
+                self.model_map_undo(core);
+                ModelMapKeyEffect::None
+            }
+        }
     }
 
     pub fn model_map_next(&mut self) {
@@ -319,6 +496,7 @@ impl App {
         mm.explain_overlay = None;
         mm.suggest_overlay = None;
         mm.unmatched_overlay = None;
+        mm.tab = ModelMapTab::Templates;
         mm.template_picker = Some(TemplatePickerState {
             templates,
             template_idx: 0,
@@ -335,6 +513,7 @@ impl App {
     pub fn model_map_close_template(&mut self) {
         if let Some(mm) = self.model_map.as_mut() {
             mm.template_picker = None;
+            mm.tab = ModelMapTab::Rules;
         }
     }
 
@@ -772,6 +951,7 @@ impl App {
             mm.explain_overlay = None;
             mm.suggest_overlay = None;
             mm.unmatched_overlay = None;
+            mm.tab = ModelMapTab::Profiles;
             mm.profile_picker = Some(ProfilePickerState {
                 profiles,
                 selected,
@@ -784,6 +964,7 @@ impl App {
     pub fn model_map_close_profile(&mut self) {
         if let Some(mm) = self.model_map.as_mut() {
             mm.profile_picker = None;
+            mm.tab = ModelMapTab::Rules;
         }
     }
 

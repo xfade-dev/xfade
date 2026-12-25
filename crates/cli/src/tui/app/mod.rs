@@ -262,8 +262,54 @@ pub struct UnmatchedFixOverlayState {
     pub as_override: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelMapTab {
+    Rules,
+    Templates,
+    Profiles,
+}
+
+impl ModelMapTab {
+    pub const ALL: [ModelMapTab; 3] = [Self::Rules, Self::Templates, Self::Profiles];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rules => "Rules",
+            Self::Templates => "Templates",
+            Self::Profiles => "Profiles",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelMapAction {
+    FixUnmatched,
+    Explain,
+    Suggest,
+    RefreshCatalog,
+    SyncTemplates,
+    ToggleMerge,
+    Undo,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActionsMenuState {
+    pub selected: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelMapKeyEffect {
+    None,
+    ProbeAll,
+    ProbeTemplate,
+    RefreshCatalog,
+    SyncTemplates,
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelMapState {
+    pub tab: ModelMapTab,
+    pub actions_menu: Option<ActionsMenuState>,
     pub models_merge: bool,
     pub selected_row: usize,
     pub rows: Vec<(String, String, String)>,
@@ -308,6 +354,7 @@ pub enum ActiveScreen {
     Explain,
     Suggest,
     UnmatchedFix,
+    ActionsMenu,
     Routes,
     Backups,
     ConfirmDelete,
@@ -690,11 +737,8 @@ impl App {
             return ActiveScreen::Config;
         }
         if let Some(mm) = self.model_map.as_ref() {
-            if mm.template_picker.is_some() {
-                return ActiveScreen::TemplatePicker;
-            }
-            if mm.profile_picker.is_some() {
-                return ActiveScreen::ProfilePicker;
+            if mm.actions_menu.is_some() {
+                return ActiveScreen::ActionsMenu;
             }
             if mm.explain_overlay.is_some() {
                 return ActiveScreen::Explain;
@@ -704,6 +748,12 @@ impl App {
             }
             if mm.unmatched_overlay.is_some() {
                 return ActiveScreen::UnmatchedFix;
+            }
+            if mm.tab == ModelMapTab::Templates || mm.template_picker.is_some() {
+                return ActiveScreen::TemplatePicker;
+            }
+            if mm.tab == ModelMapTab::Profiles || mm.profile_picker.is_some() {
+                return ActiveScreen::ProfilePicker;
             }
             return ActiveScreen::ModelMap;
         }

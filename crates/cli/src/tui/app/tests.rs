@@ -2624,3 +2624,128 @@ fn tool_picker_unticking_configured_tool_stays_hidden_and_auto_restores() {
         .unwrap()
         .contains("Auto tool tabs restored (4 tools shown)"));
 }
+
+#[test]
+fn model_map_tab_cycling_and_actions_menu() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    assert_eq!(app.model_map.as_ref().unwrap().tab, ModelMapTab::Rules);
+
+    app.model_map_next_tab(&core);
+    assert_eq!(app.model_map.as_ref().unwrap().tab, ModelMapTab::Templates);
+    app.model_map_next_tab(&core);
+    assert_eq!(app.model_map.as_ref().unwrap().tab, ModelMapTab::Profiles);
+    app.model_map_next_tab(&core);
+    assert_eq!(app.model_map.as_ref().unwrap().tab, ModelMapTab::Rules);
+
+    app.model_map_prev_tab(&core);
+    assert_eq!(app.model_map.as_ref().unwrap().tab, ModelMapTab::Profiles);
+
+    app.model_map_open_actions();
+    let items = app.model_map_actions_items();
+    assert_eq!(items.len(), 7);
+    assert_eq!(items[0].0, ModelMapAction::FixUnmatched);
+    assert!(items[5].1.contains("models-merge: OFF"));
+    app.model_map_actions_step(true);
+    assert_eq!(
+        app.model_map
+            .as_ref()
+            .unwrap()
+            .actions_menu
+            .as_ref()
+            .unwrap()
+            .selected,
+        1
+    );
+    app.model_map_close_actions();
+    assert!(app.model_map.as_ref().unwrap().actions_menu.is_none());
+}
+
+#[test]
+fn model_map_keybindings_have_no_cross_mode_conflicts() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+    core.db()
+        .insert_request_log(&xfade_core::store::db::RequestLog {
+            ts: "2099-01-01T00:00:00Z".to_string(),
+            endpoint: "/v1/messages".into(),
+            model: Some("unmatched-test".into()),
+            provider_id: "p1".into(),
+            tool: "claude".into(),
+            status: 400,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            cached_prompt_tokens: 0,
+            cache_write_tokens: 0,
+            duration_ms: 10,
+            error: Some("unmatched".into()),
+            session_id: None,
+            cost_usd_micros: 0,
+            route_match_status: Some("unmatched".into()),
+            matched_tier: None,
+            match_layer: None,
+        })
+        .unwrap();
+
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+    for tab in ModelMapTab::ALL {
+        let mut app = App::new(ToolKind::ClaudeCode, &core);
+        app.start_model_map(&core);
+        app.model_map_switch_tab(&core, tab);
+
+        // `?` always opens help, never explain.
+        let eff = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Char('?')));
+        assert_eq!(eff, ModelMapKeyEffect::None);
+        assert!(app.show_help, "? must open help on {tab:?}");
+        assert!(
+            app.model_map.as_ref().unwrap().explain_overlay.is_none(),
+            "? must not open explain on {tab:?}"
+        );
+        app.show_help = false;
+
+        // `p` always probes models, never opens profiles.
+        let eff = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Char('p')));
+        let expected_probe = if tab == ModelMapTab::Templates {
+            ModelMapKeyEffect::ProbeTemplate
+        } else {
+            ModelMapKeyEffect::ProbeAll
+        };
+        assert_eq!(eff, expected_probe, "p must probe on {tab:?}");
+
+        // `g` never opens suggest.
+        let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Char('g')));
+        assert!(app.model_map.as_ref().unwrap().suggest_overlay.is_none());
+
+        // `f` opens unmatched fix ONLY on Rules.
+        let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Char('f')));
+        assert_eq!(
+            app.model_map.as_ref().unwrap().unmatched_overlay.is_some(),
+            tab == ModelMapTab::Rules,
+            "f must only open unmatched on Rules, got tab={tab:?}"
+        );
+        app.model_map_close_unmatched_fix();
+
+        // `x` always opens actions menu.
+        let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Char('x')));
+        assert!(
+            app.model_map.as_ref().unwrap().actions_menu.is_some(),
+            "x must open actions menu on {tab:?}"
+        );
+        app.model_map_close_actions();
+
+        // `Tab` always cycles top-level tabs.
+        let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Tab));
+        assert_ne!(
+            app.model_map.as_ref().unwrap().tab,
+            tab,
+            "Tab must cycle away from {tab:?}"
+        );
+    }
+}
