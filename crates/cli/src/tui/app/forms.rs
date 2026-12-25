@@ -574,12 +574,30 @@ impl App {
         let alias = ed.alias.trim().to_string();
         let provider = ed.provider_id.trim().to_string();
         let upstream = ed.upstream_model.trim().to_string();
-        if alias.is_empty() || provider.is_empty() || upstream.is_empty() {
-            self.message =
-                Some("Error: alias, provider, and upstream model are all required".into());
+        if alias.is_empty() || provider.is_empty() {
+            self.message = Some("Error: alias and provider are required".into());
             if let Some(mm) = self.model_map.as_mut() {
                 mm.editing = Some(ed);
             }
+            return;
+        }
+        // Pressing Enter on Alias with empty upstream auto-opens ModelPicker so
+        // every model-selection entry point uses the same fuzzy picker.
+        if upstream.is_empty() {
+            if let Some(mm) = self.model_map.as_mut() {
+                mm.editing = Some(ed);
+            }
+            let scope = (provider != "*").then(|| provider.clone());
+            let title = format!("Pick upstream · {alias} -> {provider}");
+            self.open_model_picker_for(
+                core,
+                ModelPickerTarget::OverrideUpstream {
+                    alias,
+                    provider_id: provider,
+                },
+                scope.as_deref(),
+                title,
+            );
             return;
         }
         match core
@@ -589,14 +607,17 @@ impl App {
             Ok(()) => {
                 let (rows, models_merge) = Self::load_model_map_rows(core);
                 if let Some(mm) = self.model_map.as_mut() {
-                    mm.selected_row = rows
+                    let idx = rows
                         .iter()
                         .position(|(a, p, _)| a == &alias && p == &provider)
                         .unwrap_or(0);
+                    mm.selected_row = idx;
+                    mm.rules_cursor = RulesCursor::Override(idx);
                     mm.rows = rows;
                     mm.models_merge = models_merge;
                 }
-                self.message = Some(format!("Saved mapping: {alias} -> {provider}={upstream}"));
+                self.model_map_refresh_matrix(core);
+                self.message = Some(format!("Saved override: {alias} -> {provider}={upstream}"));
             }
             Err(e) => {
                 self.message = Some(format!("Error: {e}"));

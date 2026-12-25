@@ -368,10 +368,10 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         } else if mm.unmatched_overlay.is_some() {
             &[
                 ("j/k", "row"),
-                ("←/→", "model"),
+                ("Enter", "pick"),
                 ("Tab", "prov"),
                 ("Space", "tier/ov"),
-                ("Enter", "apply"),
+                ("a", "apply"),
                 ("Esc", "back"),
             ]
         } else if mm.explain_overlay.is_some() {

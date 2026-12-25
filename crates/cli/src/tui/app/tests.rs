@@ -2099,7 +2099,7 @@ fn picker_opens_only_on_model_fields_and_commits_into_them() {
     assert_eq!(picker.candidates.len(), 2);
 
     app.model_picker_step(true);
-    app.model_picker_commit();
+    app.model_picker_commit(&core);
     assert!(app.model_picker.is_none());
     assert_eq!(app.edit.as_ref().unwrap().model, "glm-4-plus");
 }
@@ -2122,7 +2122,7 @@ fn picker_offers_custom_row_when_query_matches_nothing() {
     let rows = app.model_picker.as_ref().unwrap().rows();
     assert_eq!(rows, vec![PickerRow::Custom("custom-model".into())]);
 
-    app.model_picker_commit();
+    app.model_picker_commit(&core);
     assert_eq!(app.edit.as_ref().unwrap().model, "custom-model");
 }
 
@@ -2175,7 +2175,7 @@ fn picker_commits_into_model_map_upstream_and_route_model() {
     app.edit_next_field(); // Provider
     app.edit_next_field(); // Upstream
     assert!(app.open_model_picker(&core));
-    app.model_picker_commit();
+    app.model_picker_commit(&core);
     assert_eq!(
         app.model_map
             .as_ref()
@@ -2191,7 +2191,7 @@ fn picker_commits_into_model_map_upstream_and_route_model() {
     app.start_routes(&core);
     app.routes_start_edit_model();
     assert!(app.open_model_picker(&core));
-    app.model_picker_commit();
+    app.model_picker_commit(&core);
     assert_eq!(app.routes_edit.as_ref().unwrap().entries[0].model, "glm-4");
 }
 
@@ -2748,4 +2748,288 @@ fn model_map_keybindings_have_no_cross_mode_conflicts() {
             "Tab must cycle away from {tab:?}"
         );
     }
+}
+
+#[test]
+fn rules_cursor_moves_continuously_between_matrix_and_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+    add(&core, ToolKind::ClaudeCode, "p2", Some("http://p2"));
+    core.db()
+        .set_model_mapping("sonnet", "p1", "m1")
+        .unwrap();
+    core.db()
+        .set_model_mapping("haiku", "p2", "m2")
+        .unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+
+    assert_eq!(
+        app.model_map.as_ref().unwrap().rules_cursor,
+        RulesCursor::Matrix {
+            tier_idx: 0,
+            provider_idx: 0
+        }
+    );
+    app.model_map_rules_move_horiz(true);
+    assert_eq!(
+        app.model_map.as_ref().unwrap().rules_cursor,
+        RulesCursor::Matrix {
+            tier_idx: 0,
+            provider_idx: 1
+        }
+    );
+    app.model_map_rules_move_horiz(true);
+    assert_eq!(
+        app.model_map.as_ref().unwrap().rules_cursor,
+        RulesCursor::Matrix {
+            tier_idx: 0,
+            provider_idx: 0
+        }
+    );
+
+    // Step through 4 tiers -> 2 overrides -> wrap back to flagship.
+    for expected in [
+        RulesCursor::Matrix {
+            tier_idx: 1,
+            provider_idx: 0,
+        },
+        RulesCursor::Matrix {
+            tier_idx: 2,
+            provider_idx: 0,
+        },
+        RulesCursor::Matrix {
+            tier_idx: 3,
+            provider_idx: 0,
+        },
+        RulesCursor::Override(0),
+        RulesCursor::Override(1),
+        RulesCursor::Matrix {
+            tier_idx: 0,
+            provider_idx: 0,
+        },
+    ] {
+        app.model_map_rules_move_vert(true);
+        assert_eq!(app.model_map.as_ref().unwrap().rules_cursor, expected);
+    }
+}
+
+#[test]
+fn rules_navigation_safe_with_zero_providers() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+
+    app.model_map_rules_move_vert(true);
+    app.model_map_rules_move_vert(false);
+    app.model_map_rules_move_horiz(true);
+    app.model_map_rules_move_horiz(false);
+    app.model_map_rules_enter(&core);
+    app.model_map_rules_delete(&core);
+    assert!(!app.is_model_picking());
+}
+
+#[test]
+fn matrix_cell_picker_commit_and_clear_use_v2_route_plan_with_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+    core.db()
+        .upsert_provider_catalog_batch("p1", &["glm-4.6".into()])
+        .unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    app.model_map_rules_enter(&core);
+    assert!(app.is_model_picking());
+    app.model_picker_commit(&core);
+
+    let tier_rows = core
+        .db()
+        .list_tier_routes(Some(ToolKind::ClaudeCode.as_str()))
+        .unwrap();
+    assert_eq!(tier_rows.len(), 1);
+    assert_eq!(tier_rows[0].tier, xfade_core::model_alias::Tier::Flagship);
+    assert_eq!(tier_rows[0].provider_id, "p1");
+    assert_eq!(tier_rows[0].upstream_model, "glm-4.6");
+    assert_eq!(
+        tier_rows[0].source,
+        xfade_core::model_alias::RouteSource::Manual
+    );
+    assert!(core.db().get_model_mappings().unwrap().is_empty());
+
+    // Delete cell via `d` -> clears v2 tier route with undo snapshot.
+    app.model_map_rules_delete(&core);
+    assert!(core
+        .db()
+        .list_tier_routes(Some(ToolKind::ClaudeCode.as_str()))
+        .unwrap()
+        .is_empty());
+    assert!(app.message.as_deref().unwrap_or("").contains("undo:"));
+
+    // Undo restores the cleared cell.
+    app.model_map_undo(&core);
+    assert_eq!(
+        core.db()
+            .list_tier_routes(Some(ToolKind::ClaudeCode.as_str()))
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn override_delete_does_not_remove_tier_matrix_cell() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+    core.db()
+        .set_model_mapping("sonnet", "p1", "legacy-m")
+        .unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    app.model_map_commit_matrix_cell(
+        &core,
+        xfade_core::model_alias::Tier::Flagship,
+        "p1",
+        "v2-m",
+    );
+    // Jump cursor to Override(0)
+    app.model_map.as_mut().unwrap().rules_cursor = RulesCursor::Override(0);
+    app.model_map_rules_delete(&core);
+
+    assert!(core.db().get_model_mappings().unwrap().is_empty());
+    assert!(app
+        .message
+        .as_deref()
+        .unwrap_or("")
+        .contains("Tier Matrix unchanged"));
+    assert_eq!(
+        core.db()
+            .list_tier_routes(Some(ToolKind::ClaudeCode.as_str()))
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn add_override_enter_auto_opens_model_picker_and_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+    core.db()
+        .upsert_provider_catalog_batch("p1", &["glm-4.6".into()])
+        .unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    app.model_map_start_add();
+    for ch in "opus-custom".chars() {
+        app.edit_char(ch);
+    }
+    app.submit_input(&core);
+    assert!(
+        app.is_model_picking(),
+        "Enter on alias must auto-open ModelPicker"
+    );
+    app.model_picker_commit(&core);
+
+    assert!(app.model_map.as_ref().unwrap().editing.is_none());
+    let mappings = core.db().get_model_mappings().unwrap();
+    assert_eq!(
+        mappings
+            .get("opus-custom")
+            .and_then(|m| m.get("p1"))
+            .map(String::as_str),
+        Some("glm-4.6")
+    );
+}
+
+#[test]
+fn unmatched_fix_enter_opens_model_picker_and_updates_item() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+    core.db()
+        .upsert_provider_catalog_batch("p1", &["glm-4.6".into(), "glm-4.7".into()])
+        .unwrap();
+    core.db()
+        .insert_request_log(&xfade_core::store::db::RequestLog {
+            ts: "2099-01-01T00:00:00Z".to_string(),
+            endpoint: "/v1/messages".into(),
+            model: Some("weird-x".into()),
+            provider_id: "p1".into(),
+            tool: "claude".into(),
+            status: 400,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            cached_prompt_tokens: 0,
+            cache_write_tokens: 0,
+            duration_ms: 20,
+            error: Some("unmatched".into()),
+            session_id: None,
+            cost_usd_micros: 0,
+            route_match_status: Some("unmatched".into()),
+            matched_tier: None,
+            match_layer: None,
+        })
+        .unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    app.model_map_open_unmatched_fix(&core);
+    assert!(app.model_map_open_unmatched_picker(&core));
+    app.model_picker_step(true);
+    app.model_picker_commit(&core);
+    assert_eq!(
+        app.model_map
+            .as_ref()
+            .unwrap()
+            .unmatched_overlay
+            .as_ref()
+            .unwrap()
+            .items[0]
+            .upstream_model,
+        "glm-4.7"
+    );
+}
+
+#[test]
+fn matrix_col_offset_tracks_cursor_with_six_providers() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    for i in 1..=6 {
+        add(
+            &core,
+            ToolKind::ClaudeCode,
+            &format!("p{i}"),
+            Some(&format!("http://p{i}")),
+        );
+    }
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+
+    for _ in 0..5 {
+        app.model_map_rules_move_horiz(true);
+    }
+    let mm = app.model_map.as_ref().unwrap();
+    let RulesCursor::Matrix { provider_idx, .. } = mm.rules_cursor else {
+        panic!("expected Matrix cursor");
+    };
+    assert_eq!(provider_idx, 5);
+    assert!(
+        provider_idx >= mm.matrix_col_offset && provider_idx < mm.matrix_col_offset + 4,
+        "provider_idx={provider_idx} outside window starting at {}",
+        mm.matrix_col_offset
+    );
+
+    // Wrapping back to 0 must reset offset so column 0 is visible.
+    app.model_map_rules_move_horiz(true);
+    let mm = app.model_map.as_ref().unwrap();
+    assert_eq!(mm.matrix_col_offset, 0);
 }

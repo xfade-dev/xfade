@@ -306,10 +306,19 @@ pub enum ModelMapKeyEffect {
     SyncTemplates,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RulesCursor {
+    Matrix { tier_idx: usize, provider_idx: usize },
+    Override(usize),
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelMapState {
     pub tab: ModelMapTab,
     pub actions_menu: Option<ActionsMenuState>,
+    pub rules_cursor: RulesCursor,
+    pub matrix_col_offset: usize,
+    pub matrix_providers: Vec<String>,
     pub models_merge: bool,
     pub selected_row: usize,
     pub rows: Vec<(String, String, String)>,
@@ -822,7 +831,7 @@ mod routing;
 mod tool_picker;
 
 pub use model_list::ModelListState;
-pub use picker::{ModelPickerState, PickerRow};
+pub use picker::{ModelPickerState, ModelPickerTarget, PickerRow};
 pub use tool_picker::ToolPickerState;
 
 #[cfg(test)]

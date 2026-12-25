@@ -492,7 +492,7 @@ fn event_loop(
         if app.is_model_picking() {
             match key.code {
                 KeyCode::Esc => app.model_picker_close(),
-                KeyCode::Enter => app.model_picker_commit(),
+                KeyCode::Enter => app.model_picker_commit(core),
                 KeyCode::Up => app.model_picker_step(false),
                 KeyCode::Down => app.model_picker_step(true),
                 KeyCode::PageUp => app.model_picker_page(false),
@@ -833,7 +833,10 @@ pub(crate) fn handle_model_map_key(
             KeyCode::Tab => app.model_map_unmatched_cycle_provider(true),
             KeyCode::BackTab => app.model_map_unmatched_cycle_provider(false),
             KeyCode::Char(' ') => app.model_map_unmatched_toggle_mode(),
-            KeyCode::Enter => app.model_map_unmatched_commit(core),
+            KeyCode::Enter => {
+                app.model_map_open_unmatched_picker(core);
+            }
+            KeyCode::Char('a') | KeyCode::Char('c') => app.model_map_unmatched_commit(core),
             _ => {}
         }
         return ModelMapKeyEffect::None;
@@ -908,11 +911,13 @@ pub(crate) fn handle_model_map_key(
     match tab {
         ModelMapTab::Rules => match key.code {
             KeyCode::Esc | KeyCode::Char('q') => app.cancel_edit(),
-            KeyCode::Char('j') | KeyCode::Down => app.model_map_next(),
-            KeyCode::Char('k') | KeyCode::Up => app.model_map_prev(),
+            KeyCode::Char('j') | KeyCode::Down => app.model_map_rules_move_vert(true),
+            KeyCode::Char('k') | KeyCode::Up => app.model_map_rules_move_vert(false),
+            KeyCode::Char('h') | KeyCode::Left => app.model_map_rules_move_horiz(false),
+            KeyCode::Char('l') | KeyCode::Right => app.model_map_rules_move_horiz(true),
             KeyCode::Char('a') => app.model_map_start_add(),
-            KeyCode::Char('e') | KeyCode::Enter => app.model_map_start_edit(),
-            KeyCode::Char('d') => app.model_map_delete(core),
+            KeyCode::Char('e') | KeyCode::Enter => app.model_map_rules_enter(core),
+            KeyCode::Char('d') => app.model_map_rules_delete(core),
             KeyCode::Char('f') => app.model_map_open_unmatched_fix(core),
             KeyCode::Char('u') => app.model_map_undo(core),
             _ => {}

@@ -1115,9 +1115,9 @@ fn model_map_view_renders_rules_and_merge_toggle() {
     let mut terminal = Terminal::new(backend).unwrap();
     terminal.draw(|f| draw(f, &app, &[])).unwrap();
     let text = buffer_text(&terminal);
-    assert!(text.contains("Model Map (1 rule)"));
-    assert!(text.contains("ON (aggregated /v1/models)"));
-    assert!(text.contains("sonnet  ->  glm=glm-4"));
+    assert!(text.contains("Model Map · claude (1 rule)"), "got:\n{text}");
+    assert!(text.contains("models-merge: ON"), "got:\n{text}");
+    assert!(text.contains("sonnet  ->  glm=glm-4"), "got:\n{text}");
 
     app.model_map_open_template();
     terminal.draw(|f| draw(f, &app, &[])).unwrap();
@@ -1870,4 +1870,49 @@ fn model_map_footer_copy_fits_in_80_columns() {
             "tab {tab:?} footer missing required hints at 80 cols:\n{text}"
         );
     }
+}
+
+#[test]
+fn rules_matrix_degrades_below_88_cols_and_windows_over_4_providers() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    for id in [
+        "中文-provider-with-a-very-long-id",
+        "prov-2",
+        "prov-3",
+        "prov-4",
+        "prov-5",
+    ] {
+        core.add_provider(
+            Provider::new(id, ToolKind::ClaudeCode, Some("http://gw:3000".into())),
+            Some("sk-test"),
+        )
+        .unwrap();
+    }
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+
+    // Narrow (< 88 cols): compact grouped-by-tier list with cursor marker.
+    let mut term80 = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    term80.draw(|f| draw(f, &app, &[])).unwrap();
+    let text80 = buffer_text(&term80);
+    assert!(text80.contains("▸"), "compact view missing cursor:\n{text80}");
+    assert!(
+        text80.contains("flagship") || text80.contains("opus"),
+        "compact view missing tier labels:\n{text80}"
+    );
+
+    // Wide (>= 88 cols) with > 4 providers: shows scroll indicator and hides the 5th column.
+    let hidden_pid = app.model_map.as_ref().unwrap().matrix_providers[4].clone();
+    let mut term110 = Terminal::new(TestBackend::new(110, 26)).unwrap();
+    term110.draw(|f| draw(f, &app, &[])).unwrap();
+    let text110 = buffer_text(&term110);
+    assert!(
+        text110.contains("›"),
+        "expected right scroll indicator for >4 providers:\n{text110}"
+    );
+    assert!(
+        !text110.contains(&hidden_pid),
+        "5th provider ({hidden_pid}) should be outside initial 4-col window:\n{text110}"
+    );
 }

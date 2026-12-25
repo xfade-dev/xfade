@@ -1,5 +1,41 @@
 use super::*;
 
+pub(super) const MATRIX_MAX_VISIBLE_COLS: usize = 4;
+
+fn compute_matrix_providers(
+    matrix: Option<&xfade_core::router::plan::RoutingMatrixView>,
+    providers: &[Provider],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(m) = matrix {
+        for p in &m.provider_order {
+            if p != "*" && !out.contains(p) {
+                out.push(p.clone());
+            }
+        }
+    }
+    for p in providers {
+        if p.id != "*" && !out.contains(&p.id) {
+            out.push(p.id.clone());
+        }
+    }
+    out
+}
+
+fn clamp_matrix_offset(provider_idx: usize, offset: usize, total: usize) -> usize {
+    if total <= MATRIX_MAX_VISIBLE_COLS {
+        return 0;
+    }
+    let max_offset = total - MATRIX_MAX_VISIBLE_COLS;
+    let mut next = offset.min(max_offset);
+    if provider_idx < next {
+        next = provider_idx;
+    } else if provider_idx >= next + MATRIX_MAX_VISIBLE_COLS {
+        next = provider_idx + 1 - MATRIX_MAX_VISIBLE_COLS;
+    }
+    next.min(max_offset)
+}
+
 impl App {
     pub(super) fn load_model_map_rows(core: &Core) -> (Vec<(String, String, String)>, bool) {
         let mappings = core.db().get_model_mappings().unwrap_or_default();
@@ -63,9 +99,16 @@ impl App {
         let matrix = core
             .get_routing_matrix(self.tool.as_str(), runtime.as_ref())
             .ok();
+        let matrix_providers = compute_matrix_providers(matrix.as_ref(), &self.providers);
         self.model_map = Some(ModelMapState {
             tab: ModelMapTab::Rules,
             actions_menu: None,
+            rules_cursor: RulesCursor::Matrix {
+                tier_idx: 0,
+                provider_idx: 0,
+            },
+            matrix_col_offset: 0,
+            matrix_providers,
             models_merge,
             selected_row: 0,
             rows,
@@ -81,6 +124,310 @@ impl App {
             unmatched_overlay: None,
         });
         self.message = None;
+    }
+
+    pub fn model_map_rules_move_vert(&mut self, forward: bool) {
+        let Some(mm) = self.model_map.as_mut() else {
+            return;
+        };
+        let tier_count = xfade_core::model_alias::Tier::ALL.len();
+        let ovr_count = mm.rows.len();
+        let total = tier_count + ovr_count;
+        if total == 0 {
+            return;
+        }
+        let cur_row = match mm.rules_cursor {
+            RulesCursor::Matrix { tier_idx, .. } => tier_idx.min(tier_count - 1),
+            RulesCursor::Override(i) => tier_count + i.min(ovr_count.saturating_sub(1)),
+        };
+        let next_row = if forward {
+            (cur_row + 1) % total
+        } else {
+            (cur_row + total - 1) % total
+        };
+        if next_row < tier_count {
+            let max_p = mm.matrix_providers.len().saturating_sub(1);
+            let prov_idx = match mm.rules_cursor {
+                RulesCursor::Matrix { provider_idx, .. } => provider_idx.min(max_p),
+                RulesCursor::Override(_) => mm.matrix_col_offset.min(max_p),
+            };
+            mm.matrix_col_offset =
+                clamp_matrix_offset(prov_idx, mm.matrix_col_offset, mm.matrix_providers.len());
+            mm.rules_cursor = RulesCursor::Matrix {
+                tier_idx: next_row,
+                provider_idx: prov_idx,
+            };
+        } else {
+            let idx = next_row - tier_count;
+            mm.selected_row = idx;
+            mm.rules_cursor = RulesCursor::Override(idx);
+        }
+    }
+
+    pub fn model_map_rules_move_horiz(&mut self, forward: bool) {
+        let Some(mm) = self.model_map.as_mut() else {
+            return;
+        };
+        let n = mm.matrix_providers.len();
+        if n == 0 {
+            return;
+        }
+        if let RulesCursor::Matrix {
+            tier_idx,
+            provider_idx,
+        } = mm.rules_cursor
+        {
+            let next_p = if forward {
+                (provider_idx + 1) % n
+            } else {
+                (provider_idx + n - 1) % n
+            };
+            mm.rules_cursor = RulesCursor::Matrix {
+                tier_idx,
+                provider_idx: next_p,
+            };
+            mm.matrix_col_offset = clamp_matrix_offset(next_p, mm.matrix_col_offset, n);
+        }
+    }
+
+    pub fn model_map_rules_enter(&mut self, core: &Core) {
+        let target = match self.model_map.as_ref().map(|mm| {
+            (
+                mm.rules_cursor,
+                mm.matrix_providers.clone(),
+                mm.rows.clone(),
+            )
+        }) {
+            Some((
+                RulesCursor::Matrix {
+                    tier_idx,
+                    provider_idx,
+                },
+                provs,
+                _,
+            )) => {
+                let Some(tier) = xfade_core::model_alias::Tier::ALL.get(tier_idx).copied() else {
+                    return;
+                };
+                let Some(pid) = provs.get(provider_idx).cloned() else {
+                    self.message = Some("No providers configured; press Esc and add one".into());
+                    return;
+                };
+                let title = format!("Pick model · {} / {pid}", tier.as_str());
+                let scope = pid.clone();
+                (
+                    ModelPickerTarget::MatrixCell {
+                        tier,
+                        provider_id: pid,
+                    },
+                    Some(scope),
+                    title,
+                )
+            }
+            Some((RulesCursor::Override(idx), _, rows)) => {
+                let Some((alias, pid, _)) = rows.get(idx).cloned() else {
+                    return;
+                };
+                let scope = (pid != "*").then(|| pid.clone());
+                let title = format!("Pick upstream · {alias} -> {pid}");
+                (
+                    ModelPickerTarget::OverrideUpstream {
+                        alias,
+                        provider_id: pid,
+                    },
+                    scope,
+                    title,
+                )
+            }
+            None => return,
+        };
+        self.open_model_picker_for(core, target.0, target.1.as_deref(), target.2);
+    }
+
+    pub fn model_map_rules_delete(&mut self, core: &Core) {
+        let Some((cursor, provs, rows)) = self.model_map.as_ref().map(|mm| {
+            (
+                mm.rules_cursor,
+                mm.matrix_providers.clone(),
+                mm.rows.clone(),
+            )
+        }) else {
+            return;
+        };
+        match cursor {
+            RulesCursor::Matrix {
+                tier_idx,
+                provider_idx,
+            } => {
+                let Some(tier) = xfade_core::model_alias::Tier::ALL.get(tier_idx).copied() else {
+                    return;
+                };
+                let Some(pid) = provs.get(provider_idx) else {
+                    return;
+                };
+                self.model_map_clear_matrix_cell(core, tier, pid);
+            }
+            RulesCursor::Override(idx) => {
+                let Some((alias, provider_id, _)) = rows.get(idx).cloned() else {
+                    return;
+                };
+                match core.db().remove_model_mapping(&alias, Some(&provider_id)) {
+                    Ok(true) => {
+                        let (rows, models_merge) = Self::load_model_map_rows(core);
+                        if let Some(mm) = self.model_map.as_mut() {
+                            mm.rows = rows;
+                            mm.models_merge = models_merge;
+                            if mm.rows.is_empty() {
+                                mm.selected_row = 0;
+                                mm.rules_cursor = RulesCursor::Matrix {
+                                    tier_idx: xfade_core::model_alias::Tier::ALL.len() - 1,
+                                    provider_idx: 0,
+                                };
+                            } else {
+                                let clamped = idx.min(mm.rows.len() - 1);
+                                mm.selected_row = clamped;
+                                mm.rules_cursor = RulesCursor::Override(clamped);
+                            }
+                        }
+                        self.model_map_refresh_matrix(core);
+                        self.message = Some(format!(
+                            "Removed legacy override {alias} ({provider_id}) — Tier Matrix unchanged"
+                        ));
+                    }
+                    Ok(false) => {
+                        self.message = Some("Override not found".into());
+                    }
+                    Err(e) => {
+                        self.message = Some(format!("Error: {e}"));
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn model_map_commit_matrix_cell(
+        &mut self,
+        core: &Core,
+        tier: xfade_core::model_alias::Tier,
+        provider_id: &str,
+        upstream_model: &str,
+    ) {
+        use xfade_core::router::plan::{
+            ApplyOptions, ApplyScope, PlanOrigin, PlanRationale, RouteCellOp, RoutePlan,
+        };
+        let trimmed = upstream_model.trim();
+        if trimmed.is_empty() || provider_id == "*" {
+            self.message = Some("Select a concrete provider and upstream model".into());
+            return;
+        }
+        let plan = RoutePlan {
+            plan_version: 1,
+            tool: self.tool.as_str().to_string(),
+            scope: ApplyScope::PartialUpsert,
+            origin: PlanOrigin::Manual,
+            cell_ops: vec![RouteCellOp::Upsert {
+                tier,
+                provider_id: provider_id.to_string(),
+                upstream_model: trimmed.to_string(),
+                priority: None,
+                weight: None,
+            }],
+            override_ops: Vec::new(),
+            rationale: vec![PlanRationale {
+                target: format!("{}/{}", tier.as_str(), provider_id),
+                reason: "direct matrix edit".into(),
+                confidence: 1.0,
+            }],
+        };
+        match core.commit_route_plan(&plan, &ApplyOptions::default()) {
+            Ok(receipt) => {
+                self.model_map_refresh_matrix(core);
+                self.message = Some(format!(
+                    "Set {} / {} -> {} [undo: {}]",
+                    tier.as_str(),
+                    provider_id,
+                    trimmed,
+                    receipt.undo_snapshot_id
+                ));
+            }
+            Err(e) => {
+                self.message = Some(format!("Matrix update failed: {e}"));
+            }
+        }
+    }
+
+    pub fn model_map_clear_matrix_cell(
+        &mut self,
+        core: &Core,
+        tier: xfade_core::model_alias::Tier,
+        provider_id: &str,
+    ) {
+        use xfade_core::router::plan::{
+            ApplyOptions, ApplyScope, PlanOrigin, PlanRationale, RouteCellOp, RoutePlan,
+        };
+        let has_cell = self
+            .model_map
+            .as_ref()
+            .and_then(|mm| mm.matrix.as_ref())
+            .is_some_and(|m| {
+                m.cells
+                    .iter()
+                    .any(|c| c.tier == tier && c.provider_id == provider_id)
+            });
+        if !has_cell {
+            self.message = Some(format!("Cell {} / {} is already empty", tier.as_str(), provider_id));
+            return;
+        }
+        let plan = RoutePlan {
+            plan_version: 1,
+            tool: self.tool.as_str().to_string(),
+            scope: ApplyScope::PartialUpsert,
+            origin: PlanOrigin::Manual,
+            cell_ops: vec![RouteCellOp::Remove {
+                tier,
+                provider_id: provider_id.to_string(),
+            }],
+            override_ops: Vec::new(),
+            rationale: vec![PlanRationale {
+                target: format!("{}/{}", tier.as_str(), provider_id),
+                reason: "direct matrix clear".into(),
+                confidence: 1.0,
+            }],
+        };
+        match core.commit_route_plan(&plan, &ApplyOptions::default()) {
+            Ok(receipt) => {
+                self.model_map_refresh_matrix(core);
+                self.message = Some(format!(
+                    "Cleared {} / {} [undo: {}]",
+                    tier.as_str(),
+                    provider_id,
+                    receipt.undo_snapshot_id
+                ));
+            }
+            Err(e) => {
+                self.message = Some(format!("Matrix clear failed: {e}"));
+            }
+        }
+    }
+
+    pub fn model_map_open_unmatched_picker(&mut self, core: &Core) -> bool {
+        let Some((idx, item)) = self
+            .model_map
+            .as_ref()
+            .and_then(|mm| mm.unmatched_overlay.as_ref())
+            .and_then(|uf| uf.items.get(uf.selected).cloned().map(|it| (uf.selected, it)))
+        else {
+            return false;
+        };
+        let scope = (item.provider_id != "*").then(|| item.provider_id.clone());
+        let title = format!("Pick model · {} -> {}", item.client_model, item.provider_id);
+        self.open_model_picker_for(
+            core,
+            ModelPickerTarget::UnmatchedFix { item_idx: idx },
+            scope.as_deref(),
+            title,
+        );
+        true
     }
 
     pub fn model_map_switch_tab(&mut self, core: &Core, tab: ModelMapTab) {
@@ -1139,8 +1486,30 @@ impl App {
         let matrix = core
             .get_routing_matrix(self.tool.as_str(), runtime.as_ref())
             .ok();
+        let matrix_providers = compute_matrix_providers(matrix.as_ref(), &self.providers);
         if let Some(mm) = self.model_map.as_mut() {
             mm.matrix = matrix;
+            mm.matrix_providers = matrix_providers;
+            let max_p = mm.matrix_providers.len().saturating_sub(1);
+            if let RulesCursor::Matrix {
+                tier_idx,
+                provider_idx,
+            } = mm.rules_cursor
+            {
+                let clamped_p = provider_idx.min(max_p);
+                mm.rules_cursor = RulesCursor::Matrix {
+                    tier_idx,
+                    provider_idx: clamped_p,
+                };
+                mm.matrix_col_offset =
+                    clamp_matrix_offset(clamped_p, mm.matrix_col_offset, mm.matrix_providers.len());
+            } else {
+                mm.matrix_col_offset = clamp_matrix_offset(
+                    mm.matrix_col_offset,
+                    mm.matrix_col_offset,
+                    mm.matrix_providers.len(),
+                );
+            }
             mm.catalog_fetched_at = catalog_fetched_at;
             mm.history_models = history_models;
         }

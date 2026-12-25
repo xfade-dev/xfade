@@ -5,11 +5,16 @@ pub(super) fn draw_model_map(f: &mut Frame, app: &App, area: Rect) {
         return;
     };
 
+    let rule_count = mm.rows.len();
+    let rule_label = if rule_count == 1 { "rule" } else { "rules" };
     let outer = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::Cyan))
-        .title(format!(" Model Map · {} ", app.tool.as_str()));
+        .title(format!(
+            " Model Map · {} ({rule_count} {rule_label}) ",
+            app.tool.as_str()
+        ));
     let inner = outer.inner(area);
     f.render_widget(outer, area);
     if inner.height == 0 || inner.width == 0 {
@@ -813,122 +818,218 @@ fn draw_model_map_body(
         return;
     }
 
-    let merge_badge = if mm.models_merge {
-        Span::styled(
-            "ON (aggregated /v1/models)",
-            Style::default()
-                .fg(Color::Green)
-                .add_modifier(Modifier::BOLD),
-        )
-    } else {
-        Span::styled(
-            "OFF (first-success passthrough)",
-            Style::default().fg(Color::DarkGray),
-        )
+    draw_rules_tab(f, mm, area);
+}
+
+fn tier_display_label(tier: xfade_core::model_alias::Tier) -> &'static str {
+    match tier {
+        xfade_core::model_alias::Tier::Flagship => "opus/flagship",
+        xfade_core::model_alias::Tier::Balanced => "sonnet/balanced",
+        xfade_core::model_alias::Tier::Fast => "haiku/fast",
+        xfade_core::model_alias::Tier::Aux => "aux",
+    }
+}
+
+fn matrix_cell_text(
+    view: Option<&xfade_core::router::plan::RoutingMatrixView>,
+    tier: xfade_core::model_alias::Tier,
+    provider_id: &str,
+) -> (String, Option<&'static str>) {
+    let Some(cell) = view.and_then(|v| {
+        v.cells
+            .iter()
+            .find(|c| c.tier == tier && c.provider_id == provider_id)
+    }) else {
+        return ("(empty)".to_string(), None);
     };
-    let mut lines = vec![Line::from(vec![
-        Span::styled("  models-merge: ", Style::default().fg(Color::DarkGray)),
-        merge_badge,
-    ])];
+    let src = match cell.source {
+        xfade_core::model_alias::RouteSource::Manual => "M",
+        xfade_core::model_alias::RouteSource::Preset => "P",
+        xfade_core::model_alias::RouteSource::Probe => "R",
+        xfade_core::model_alias::RouteSource::Ai => "A",
+    };
+    (cell.upstream_model.clone(), Some(src))
+}
+
+fn draw_rules_tab(f: &mut Frame, mm: &crate::tui::app::ModelMapState, area: Rect) {
+    use crate::tui::app::RulesCursor;
+    let width = area.width as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
     if let Some(view) = mm.matrix.as_ref() {
         let unmatched_cnt: u64 = view.recent_unmatched.iter().map(|u| u.count).sum();
-        let unmatched_str = if unmatched_cnt > 0 {
-            format!(
-                "{unmatched_cnt} ({} models — [f] fix)",
-                view.recent_unmatched.len()
-            )
+        if unmatched_cnt > 0 {
+            let banner = truncate_display(
+                &format!(
+                    " ⚠ 7d unmatched: {unmatched_cnt} ({} models — [f] fix) · overrides: {} (redundant: {})",
+                    view.recent_unmatched.len(),
+                    view.override_count,
+                    view.redundant_overrides.len()
+                ),
+                width,
+            );
+            lines.push(Line::from(Span::styled(
+                banner,
+                Style::default().fg(Color::Yellow),
+            )));
         } else {
-            "0".to_string()
-        };
-        let cat_label = if view.catalog_fetched_at.is_some() {
-            "cached"
-        } else if !mm.history_models.is_empty() {
-            "2xx history (press c)"
-        } else {
-            "none (press c)"
-        };
-        lines.push(Line::from(Span::styled(
-            format!(
-                "  7d unmatched: {} | catalog: {} | overrides: {} (redundant: {})",
-                unmatched_str,
-                cat_label,
-                view.override_count,
-                view.redundant_overrides.len()
-            ),
-            if unmatched_cnt > 0 {
-                Style::default().fg(Color::Yellow)
+            let cat_label = if view.catalog_fetched_at.is_some() {
+                "cached"
+            } else if !mm.history_models.is_empty() {
+                "2xx history"
             } else {
-                Style::default().fg(Color::DarkGray)
-            },
-        )));
-        lines.push(Line::from(""));
-
-        if !view.cells.is_empty() {
-            let provs: Vec<String> = view.provider_order.iter().take(3).cloned().collect();
-            if area.width >= 110 && !provs.is_empty() && view.provider_order.len() <= 3 {
-                let mut header = format!("  {:<10}", "TIER");
-                for p in &provs {
-                    header.push_str(&format!(" {:<28}", p));
-                }
-                lines.push(Line::from(Span::styled(
-                    header,
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                )));
-                for tier in xfade_core::model_alias::Tier::ALL {
-                    let mut row_str = format!("  {:<10}", tier.as_str());
-                    for p in &provs {
-                        let cell_txt = view
-                            .cells
-                            .iter()
-                            .find(|c| c.tier == tier && &c.provider_id == p)
-                            .map(|c| {
-                                let src = match c.source {
-                                    xfade_core::model_alias::RouteSource::Manual => "M",
-                                    xfade_core::model_alias::RouteSource::Preset => "P",
-                                    xfade_core::model_alias::RouteSource::Probe => "R",
-                                    xfade_core::model_alias::RouteSource::Ai => "A",
-                                };
-                                format!("{} [{}]", c.upstream_model, src)
-                            })
-                            .unwrap_or_else(|| "—".into());
-                        row_str.push_str(&format!(" {:<28}", cell_txt));
-                    }
-                    lines.push(Line::from(row_str));
-                }
-            } else {
-                for tier in xfade_core::model_alias::Tier::ALL {
-                    let matching: Vec<_> = view.cells.iter().filter(|c| c.tier == tier).collect();
-                    if let Some(first) = matching.first() {
-                        let extra = if matching.len() > 1 {
-                            format!(" (+{} fallbacks)", matching.len() - 1)
-                        } else {
-                            String::new()
-                        };
-                        lines.push(Line::from(format!(
-                            "  {:<9} -> {}/{}{}",
-                            tier.as_str(),
-                            first.provider_id,
-                            first.upstream_model,
-                            extra
-                        )));
-                    }
-                }
-            }
-            lines.push(Line::from(""));
+                "none"
+            };
+            lines.push(Line::from(Span::styled(
+                truncate_display(
+                    &format!(
+                        "  7d unmatched: 0 · catalog: {cat_label} · overrides: {} (redundant: {})",
+                        view.override_count,
+                        view.redundant_overrides.len()
+                    ),
+                    width,
+                ),
+                Style::default().fg(Color::DarkGray),
+            )));
         }
-    } else {
         lines.push(Line::from(""));
     }
+
+    let provs = &mm.matrix_providers;
+    if provs.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  (no concrete providers configured; press Esc and add one)",
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else if area.width >= 88 {
+        const MAX_COLS: usize = 4;
+        let offset = mm
+            .matrix_col_offset
+            .min(provs.len().saturating_sub(MAX_COLS));
+        let end = (offset + MAX_COLS).min(provs.len());
+        let visible = &provs[offset..end];
+        let has_left = offset > 0;
+        let has_right = end < provs.len();
+
+        let tier_col_w = 17usize;
+        let avail_for_cols = width.saturating_sub(2 + tier_col_w + 4);
+        let col_w = (avail_for_cols / visible.len().max(1)).clamp(14, 34);
+
+        let mut hdr_spans = vec![Span::styled(
+            format!("  {}", pad_right_display("TIER", tier_col_w)),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )];
+        hdr_spans.push(Span::styled(
+            if has_left { "‹ " } else { "  " },
+            Style::default().fg(Color::Yellow),
+        ));
+        for p in visible {
+            let lbl = pad_right_display(&truncate_display(p, col_w.saturating_sub(1)), col_w);
+            hdr_spans.push(Span::styled(
+                lbl,
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        if has_right {
+            hdr_spans.push(Span::styled("›", Style::default().fg(Color::Yellow)));
+        }
+        lines.push(Line::from(hdr_spans));
+
+        for (t_idx, tier) in xfade_core::model_alias::Tier::ALL.iter().enumerate() {
+            let mut row_spans = vec![Span::styled(
+                format!("  {}", pad_right_display(tier_display_label(*tier), tier_col_w)),
+                Style::default().add_modifier(Modifier::BOLD),
+            )];
+            row_spans.push(Span::raw("  "));
+            for (v_idx, pid) in visible.iter().enumerate() {
+                let abs_p_idx = offset + v_idx;
+                let selected = mm.rules_cursor
+                    == RulesCursor::Matrix {
+                        tier_idx: t_idx,
+                        provider_idx: abs_p_idx,
+                    };
+                let (model, src) = matrix_cell_text(mm.matrix.as_ref(), *tier, pid);
+                let tag = src.map(|s| format!(" [{s}]")).unwrap_or_default();
+                let budget = col_w.saturating_sub(display_width(&tag) + 1).max(4);
+                let cell_raw = format!("{}{}", truncate_display(&model, budget), tag);
+                let cell_padded = pad_right_display(&cell_raw, col_w);
+                let style = if selected {
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                } else if src.is_none() {
+                    Style::default().fg(Color::DarkGray)
+                } else {
+                    Style::default()
+                };
+                row_spans.push(Span::styled(cell_padded, style));
+            }
+            lines.push(Line::from(row_spans));
+        }
+    } else {
+        // Narrow (< 88 cols): compact grouped-by-tier navigable list.
+        let sel_prov_idx = match mm.rules_cursor {
+            RulesCursor::Matrix { provider_idx, .. } => provider_idx.min(provs.len() - 1),
+            RulesCursor::Override(_) => mm.matrix_col_offset.min(provs.len() - 1),
+        };
+        let active_pid = &provs[sel_prov_idx];
+        lines.push(Line::from(Span::styled(
+            truncate_display(
+                &format!(
+                    "  TIER MATRIX  (prov {}/{}: {}  ←/→ switch)",
+                    sel_prov_idx + 1,
+                    provs.len(),
+                    active_pid
+                ),
+                width,
+            ),
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for (t_idx, tier) in xfade_core::model_alias::Tier::ALL.iter().enumerate() {
+            let selected = mm.rules_cursor
+                == RulesCursor::Matrix {
+                    tier_idx: t_idx,
+                    provider_idx: sel_prov_idx,
+                };
+            let (model, src) = matrix_cell_text(mm.matrix.as_ref(), *tier, active_pid);
+            let tag = src.map(|s| format!(" [{s}]")).unwrap_or_default();
+            let prefix = if selected { "▸ " } else { "  " };
+            let txt = truncate_display(
+                &format!("{prefix}{:<15} → {model}{tag}", tier.as_str()),
+                width,
+            );
+            let style = if selected {
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+            } else if src.is_none() {
+                Style::default().fg(Color::DarkGray)
+            } else {
+                Style::default()
+            };
+            lines.push(Line::from(Span::styled(txt, style)));
+        }
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "  OVERRIDES (legacy exact / * — [a] add, [Enter] pick, [d] delete)",
+        Style::default().fg(Color::DarkGray),
+    )));
     if mm.rows.is_empty() {
         lines.push(Line::from(Span::styled(
-            "  (no model mappings configured; press [a] to add)",
+            "  (no overrides configured; press [a] to add)",
             Style::default().fg(Color::DarkGray),
         )));
     } else {
         for (idx, (alias, prov, upstream)) in mm.rows.iter().enumerate() {
-            let selected = idx == mm.selected_row;
+            let selected = mm.rules_cursor == RulesCursor::Override(idx);
             let style = if selected {
                 Style::default()
                     .fg(Color::Cyan)
@@ -937,20 +1038,13 @@ fn draw_model_map_body(
                 Style::default()
             };
             let prefix = if selected { "▸ " } else { "  " };
-            lines.push(Line::from(Span::styled(
-                format!("{prefix}{alias}  ->  {prov}={upstream}"),
-                style,
-            )));
+            let row_txt =
+                truncate_display(&format!("{prefix}{alias}  ->  {prov}={upstream}"), width);
+            lines.push(Line::from(Span::styled(row_txt, style)));
         }
     }
-    let rule_count = mm.rows.len();
-    let rule_label = if rule_count == 1 { "rule" } else { "rules" };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Color::Cyan))
-        .title(format!(" Model Map ({rule_count} {rule_label}) "));
-    f.render_widget(Paragraph::new(lines).block(block), area);
+
+    f.render_widget(Paragraph::new(lines), area);
 }
 
 pub(super) fn draw_routes(f: &mut Frame, app: &App, area: Rect) {
