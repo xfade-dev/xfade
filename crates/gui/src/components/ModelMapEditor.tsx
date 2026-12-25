@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type {
-  ExplainResult,
   MatrixCellView,
   ModelMapProfileDto,
   ModelMapTemplateDto,
@@ -16,7 +15,6 @@ import {
   buildPresetPlan,
   commitRoutePlan,
   deleteModelMapProfile,
-  explainRoute,
   getModelMap,
   getRoutingMatrix,
   listModelMapProfiles,
@@ -33,6 +31,8 @@ import {
 } from "../api";
 import { createRequestGate, formatCellDiffAction } from "../requestGuard";
 import { useConfirm } from "./ConfirmDialog";
+import ExplainRouteBar from "./ExplainRouteBar";
+import ModelCombobox from "./ModelCombobox";
 import { useToast } from "./Toast";
 import {
   ChevronDownIcon,
@@ -129,8 +129,8 @@ export default function ModelMapEditor() {
   const [forceManual, setForceManual] = useState(false);
   const [committing, setCommitting] = useState(false);
 
-  const [explainQuery, setExplainQuery] = useState("claude-sonnet-5-5[1m]");
-  const [explainResult, setExplainResult] = useState<ExplainResult | null>(null);
+  const [explainVersion, setExplainVersion] = useState(0);
+  const bumpExplain = useCallback(() => setExplainVersion((v) => v + 1), []);
 
   const loadGate = useRef(createRequestGate());
   const previewGate = useRef(createRequestGate());
@@ -165,6 +165,7 @@ export default function ModelMapEditor() {
     try {
       const report = await refreshProviderCatalog();
       await load();
+      bumpExplain();
       const failed = report.providers.filter((p) => p.error);
       if (failed.length > 0) {
         showToast(
@@ -181,20 +182,11 @@ export default function ModelMapEditor() {
     }
   };
 
-  const handleExplain = async () => {
-    if (!explainQuery.trim()) return;
-    try {
-      const res = await explainRoute(tool, explainQuery);
-      setExplainResult(res);
-    } catch (e) {
-      showToast(String(e), "error");
-    }
-  };
-
   const handleUndo = async () => {
     try {
       const res = await undoRouteChange(tool);
       await load();
+      bumpExplain();
       showToast(`Restored ${res.applied_cells} cell(s) from undo snapshot`, "success");
     } catch (e) {
       showToast(String(e), "error");
@@ -276,6 +268,7 @@ export default function ModelMapEditor() {
       const receipt = await commitRoutePlan(activePlan, forceManual);
       setPlanDrawerOpen(false);
       await load();
+      bumpExplain();
       showToast(
         `Applied ${receipt.applied_cells} cell(s) (skipped ${receipt.skipped_manual_cells} manual)`,
         "success"
@@ -312,6 +305,7 @@ export default function ModelMapEditor() {
       await commitRoutePlan(plan, true);
       setEditCell(null);
       await load();
+      bumpExplain();
       showToast("Cell updated (manual lock)", "success");
     } catch (e) {
       showToast(String(e), "error");
@@ -339,6 +333,7 @@ export default function ModelMapEditor() {
       await commitRoutePlan(plan, true);
       setEditCell(null);
       await load();
+      bumpExplain();
       showToast("Cell cleared", "success");
     } catch (e) {
       showToast(String(e), "error");
@@ -366,6 +361,7 @@ export default function ModelMapEditor() {
     try {
       const count = await switchModelMapProfile(name, profileReplace);
       await load();
+      bumpExplain();
       showToast(`Applied profile "${name}" (${count} mapping(s))`, "success");
     } catch (e) {
       showToast(String(e), "error");
@@ -546,71 +542,7 @@ export default function ModelMapEditor() {
       </div>
 
       {/* Live Explain Bar */}
-      <div className="console-panel p-4 space-y-2.5">
-        <div className="flex items-center gap-2">
-          <span className="text-xs font-medium text-[var(--ink-secondary)] shrink-0">
-            Explain route
-          </span>
-          <input
-            className="console-input flex-1 text-xs font-mono"
-            value={explainQuery}
-            onChange={(e) => setExplainQuery(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") void handleExplain();
-            }}
-            placeholder="e.g. claude-sonnet-5-5[1m]"
-          />
-          <button
-            type="button"
-            className="btn-secondary py-1.5 px-3 text-xs"
-            onClick={handleExplain}
-          >
-            Test
-          </button>
-        </div>
-        {explainResult && (
-          <div className="console-well p-3 text-xs space-y-1.5">
-            <div className="flex flex-wrap items-center gap-2 text-[var(--ink-secondary)]">
-              <Badge tone="accent">{explainResult.mode}</Badge>
-              {explainResult.resolved && (
-                <>
-                  <span>
-                    Canonical:{" "}
-                    <code className="font-mono text-[var(--ink-primary)]">
-                      {explainResult.resolved.normalized.canonical}
-                    </code>
-                  </span>
-                  <span>
-                    Layer:{" "}
-                    <strong className="text-[var(--ink-primary)]">
-                      {explainResult.resolved.matched_layer.kind}
-                    </strong>
-                  </span>
-                </>
-              )}
-            </div>
-            {explainResult.entries.length > 0 ? (
-              <div className="font-mono text-[var(--ink-primary)]">
-                {explainResult.entries
-                  .map((e, i) => `${i + 1}. ${e.route_id}/${e.model_override ?? "passthrough"}`)
-                  .join("  >  ")}
-              </div>
-            ) : (
-              <div className="text-amber-700 dark:text-amber-300">
-                No candidates matched (passthrough)
-              </div>
-            )}
-            {explainResult.excluded.length > 0 && (
-              <div className="text-amber-700 dark:text-amber-300 font-mono">
-                Excluded:{" "}
-                {explainResult.excluded
-                  .map((ex) => `${ex.provider_id} (${ex.reason})`)
-                  .join(", ")}
-              </div>
-            )}
-          </div>
-        )}
-      </div>
+      <ExplainRouteBar tool={tool} refreshKey={explainVersion} />
 
       {/* Advanced Collapsible Drawer */}
       <div className="console-panel overflow-hidden">
@@ -712,7 +644,8 @@ export default function ModelMapEditor() {
                               },
                               true
                             );
-                            load();
+                            await load();
+                            bumpExplain();
                           } catch (err) {
                             showToast(String(err), "error");
                           }
@@ -817,7 +750,8 @@ export default function ModelMapEditor() {
                         onClick={async () => {
                           try {
                             await removeModelMapping(m.alias, m.provider_id);
-                            load();
+                            await load();
+                            bumpExplain();
                           } catch (err) {
                             showToast(String(err), "error");
                           }
@@ -867,12 +801,15 @@ export default function ModelMapEditor() {
                 <label className="block text-xs font-medium text-[var(--ink-secondary)] mb-1">
                   Upstream model
                 </label>
-                <input
-                  className="console-input w-full font-mono"
+                <ModelCombobox
+                  providerId={editCell.providerId}
                   value={editCell.upstreamModel}
-                  onChange={(e) =>
-                    setEditCell({ ...editCell, upstreamModel: e.target.value })
+                  ariaLabel="Upstream model"
+                  autoFocus
+                  onChange={(upstreamModel) =>
+                    setEditCell({ ...editCell, upstreamModel })
                   }
+                  onEnterSelect={saveCell}
                 />
               </div>
               <div>
