@@ -1122,8 +1122,8 @@ fn model_map_view_renders_rules_and_merge_toggle() {
     app.model_map_open_template();
     terminal.draw(|f| draw(f, &app, &[])).unwrap();
     let tpl_text = buffer_text(&terminal);
-    assert!(tpl_text.contains("Model Map · Apply Template"));
-    assert!(tpl_text.contains("Claude Code Best Practice"));
+    assert!(tpl_text.contains("Provider:"), "got:\n{tpl_text}");
+    assert!(tpl_text.contains("Claude Code Best Practice"), "got:\n{tpl_text}");
 }
 
 #[test]
@@ -1990,4 +1990,51 @@ fn templates_tab_renders_master_detail_split_and_narrow_stack() {
         text72.contains("Diff (v2):"),
         "narrow stacked template view must preserve Diff (v2):\n{text72}"
     );
+}
+
+#[test]
+fn profiles_tab_and_actions_overlay_render_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("glm", ToolKind::ClaudeCode, Some("http://gw:3000".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    core.db()
+        .save_model_map_profile("prod", "Production rules", None)
+        .unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    app.model_map_switch_tab(&core, crate::tui::app::ModelMapTab::Profiles);
+
+    let mut term_p = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    term_p.draw(|f| draw(f, &app, &[])).unwrap();
+    let text_p = buffer_text(&term_p);
+    assert!(text_p.contains("prod"), "missing profile row:\n{text_p}");
+    assert!(
+        text_p.contains("Switch mode:"),
+        "missing profile mode header:\n{text_p}"
+    );
+
+    app.model_map_open_actions();
+    let mut term_a = Terminal::new(TestBackend::new(100, 26)).unwrap();
+    term_a.draw(|f| draw(f, &app, &[])).unwrap();
+    let text_a = buffer_text(&term_a);
+    for expected in [
+        "Actions (x)",
+        "Fix unmatched models",
+        "Explain route resolution",
+        "Auto-suggest routing plan",
+        "Refresh provider catalog",
+        "Sync templates online",
+        "Toggle models-merge",
+        "Undo last change",
+    ] {
+        assert!(
+            text_a.contains(expected),
+            "missing action '{expected}' in:\n{text_a}"
+        );
+    }
 }

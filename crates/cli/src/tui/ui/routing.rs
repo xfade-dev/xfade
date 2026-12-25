@@ -180,10 +180,7 @@ fn draw_model_map_body(
             }
         }
         let block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::Cyan))
-            .title(" Model Map · Profiles ");
+            .borders(Borders::NONE);
         f.render_widget(Paragraph::new(lines).block(block), area);
         return;
     }
@@ -668,6 +665,7 @@ fn draw_templates_tab(
 fn draw_rules_tab(f: &mut Frame, mm: &crate::tui::app::ModelMapState, area: Rect) {
     use crate::tui::app::RulesCursor;
     let width = area.width as usize;
+    let tight = area.height < 13;
     let mut lines: Vec<Line<'static>> = Vec::new();
 
     if let Some(view) = mm.matrix.as_ref() {
@@ -706,7 +704,9 @@ fn draw_rules_tab(f: &mut Frame, mm: &crate::tui::app::ModelMapState, area: Rect
                 Style::default().fg(Color::DarkGray),
             )));
         }
-        lines.push(Line::from(""));
+        if !tight {
+            lines.push(Line::from(""));
+        }
     }
 
     let provs = &mm.matrix_providers;
@@ -831,7 +831,9 @@ fn draw_rules_tab(f: &mut Frame, mm: &crate::tui::app::ModelMapState, area: Rect
         }
     }
 
-    lines.push(Line::from(""));
+    if !tight {
+        lines.push(Line::from(""));
+    }
     lines.push(Line::from(Span::styled(
         "  OVERRIDES (legacy exact / * — [a] add, [Enter] pick, [d] delete)",
         Style::default().fg(Color::DarkGray),

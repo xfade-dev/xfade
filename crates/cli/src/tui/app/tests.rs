@@ -3311,3 +3311,127 @@ fn templates_force_toggle_uses_shift_f_not_lowercase_f() {
             .force_manual
     );
 }
+
+#[test]
+fn profiles_tab_save_switch_delete_and_refreshes_explain() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+    core.db()
+        .set_model_mapping("sonnet", "p1", "sonnet-dev-m")
+        .unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    app.model_map_switch_tab(&core, ModelMapTab::Profiles);
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+    // Save current mapping as profile "dev"
+    let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Char('s')));
+    for ch in "dev".chars() {
+        let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Char(ch)));
+    }
+    let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Enter));
+    assert_eq!(core.db().list_model_map_profiles().unwrap().len(), 1);
+
+    // Remove mapping, toggle mode, switch profile -> restores mapping and refreshes explain bar.
+    core.db().remove_model_mapping("sonnet", Some("p1")).unwrap();
+    let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Char(' ')));
+    assert!(
+        app.model_map
+            .as_ref()
+            .unwrap()
+            .profile_picker
+            .as_ref()
+            .unwrap()
+            .merge
+    );
+    let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Enter));
+    assert!(core.db().get_model_mappings().unwrap().contains_key("sonnet"));
+    assert!(app.model_map.as_ref().unwrap().explain_bar.result.is_some());
+
+    // Delete profile with `d`
+    app.model_map_switch_tab(&core, ModelMapTab::Profiles);
+    let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Char('d')));
+    assert!(core.db().list_model_map_profiles().unwrap().is_empty());
+}
+
+#[test]
+fn actions_menu_dispatches_all_seven_actions() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+    core.db()
+        .upsert_provider_catalog_batch("p1", &["claude-sonnet-4-5".into()])
+        .unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+
+    let items = app.model_map_actions_items();
+    let kinds: Vec<_> = items.iter().map(|(k, _)| *k).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            ModelMapAction::FixUnmatched,
+            ModelMapAction::Explain,
+            ModelMapAction::Suggest,
+            ModelMapAction::RefreshCatalog,
+            ModelMapAction::SyncTemplates,
+            ModelMapAction::ToggleMerge,
+            ModelMapAction::Undo,
+        ]
+    );
+
+    // 1: Explain
+    app.model_map_open_actions();
+    app.model_map.as_mut().unwrap().actions_menu.as_mut().unwrap().selected = 1;
+    assert_eq!(app.model_map_actions_run(&core), ModelMapKeyEffect::None);
+    assert!(app.explain_overlay.is_some());
+    app.model_map_close_explain();
+
+    // 2: Suggest
+    app.model_map_open_actions();
+    app.model_map.as_mut().unwrap().actions_menu.as_mut().unwrap().selected = 2;
+    assert_eq!(app.model_map_actions_run(&core), ModelMapKeyEffect::None);
+    assert!(app.model_map.as_ref().unwrap().suggest_overlay.is_some());
+    app.model_map_close_suggest();
+
+    // 3: RefreshCatalog
+    app.model_map_open_actions();
+    app.model_map.as_mut().unwrap().actions_menu.as_mut().unwrap().selected = 3;
+    assert_eq!(
+        app.model_map_actions_run(&core),
+        ModelMapKeyEffect::RefreshCatalog
+    );
+    app.catalog_refreshing = false;
+
+    // 4: SyncTemplates
+    app.model_map_open_actions();
+    app.model_map.as_mut().unwrap().actions_menu.as_mut().unwrap().selected = 4;
+    assert_eq!(
+        app.model_map_actions_run(&core),
+        ModelMapKeyEffect::SyncTemplates
+    );
+    app.template_syncing = false;
+
+    // 5: ToggleMerge
+    assert!(!app.model_map.as_ref().unwrap().models_merge);
+    app.model_map_open_actions();
+    app.model_map.as_mut().unwrap().actions_menu.as_mut().unwrap().selected = 5;
+    assert_eq!(app.model_map_actions_run(&core), ModelMapKeyEffect::None);
+    assert!(app.model_map.as_ref().unwrap().models_merge);
+
+    // 6: Undo (no snapshot -> error message handled cleanly)
+    app.model_map_open_actions();
+    app.model_map.as_mut().unwrap().actions_menu.as_mut().unwrap().selected = 6;
+    assert_eq!(app.model_map_actions_run(&core), ModelMapKeyEffect::None);
+    assert!(app.message.is_some());
+
+    // 0: FixUnmatched (0 unmatched -> clean notice)
+    app.model_map_open_actions();
+    app.model_map.as_mut().unwrap().actions_menu.as_mut().unwrap().selected = 0;
+    assert_eq!(app.model_map_actions_run(&core), ModelMapKeyEffect::None);
+    assert!(app.message.as_deref().unwrap_or("").contains("No unmatched"));
+}
