@@ -129,6 +129,99 @@ impl Core {
             .set_tool_routes(canon, routes, model_override, target_protocol)
     }
 
+    /// Inspect tool-specific `tier_routes` and `model_overrides` relative to the tool's
+    /// effective `tool_routes` after switching active provider to `active_id`.
+    pub fn matrix_switch_notice(
+        &self,
+        tool: ToolKind,
+        active_id: &str,
+    ) -> Result<MatrixSwitchNotice> {
+        let canon = tool.as_str();
+        let active = active_id.trim();
+        let state = crate::router::state::RoutingState::load(&self.db)?;
+        let Some((routes, _, _)) = state.effective_routes_for_tool(Some(tool)) else {
+            return Ok(MatrixSwitchNotice::default());
+        };
+        let route_set: std::collections::HashSet<&str> =
+            routes.iter().map(String::as_str).collect();
+        let alt = crate::router::resolver::alternate_tool_alias(canon);
+        let matches_tool = |t: &str| t == canon || alt.is_some_and(|a| t == a);
+
+        let mut tier_cells: std::collections::BTreeMap<
+            crate::model_alias::Tier,
+            (bool, std::collections::BTreeSet<String>),
+        > = std::collections::BTreeMap::new();
+        for ((t, tier), rows) in &state.tier_routes {
+            if matches_tool(t) {
+                let entry = tier_cells.entry(*tier).or_default();
+                for r in rows {
+                    if r.provider_id == "*" {
+                        entry.0 = true;
+                    } else {
+                        entry.1.insert(r.provider_id.clone());
+                    }
+                }
+            }
+        }
+
+        let mut override_cells: std::collections::BTreeMap<
+            String,
+            (bool, std::collections::BTreeSet<String>),
+        > = std::collections::BTreeMap::new();
+        for ((t, model), rows) in &state.overrides {
+            if matches_tool(t) {
+                let entry = override_cells.entry(model.clone()).or_default();
+                for r in rows {
+                    if r.provider_id == "*" {
+                        entry.0 = true;
+                    } else {
+                        entry.1.insert(r.provider_id.clone());
+                    }
+                }
+            }
+        }
+
+        let mut notice = MatrixSwitchNotice::default();
+        let mut ignored: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+        for (tier, (has_wildcard, pids)) in tier_cells {
+            let mut in_route_others = Vec::new();
+            let mut has_active = has_wildcard;
+            for pid in pids {
+                if !route_set.contains(pid.as_str()) {
+                    ignored.insert(pid);
+                } else if pid == active {
+                    has_active = true;
+                } else {
+                    in_route_others.push(pid);
+                }
+            }
+            if !has_active && !in_route_others.is_empty() {
+                notice.shadowed_tiers.push((tier, in_route_others));
+            }
+        }
+
+        for (model, (has_wildcard, pids)) in override_cells {
+            let mut in_route_others = Vec::new();
+            let mut has_active = has_wildcard;
+            for pid in pids {
+                if !route_set.contains(pid.as_str()) {
+                    ignored.insert(pid);
+                } else if pid == active {
+                    has_active = true;
+                } else {
+                    in_route_others.push(pid);
+                }
+            }
+            if !has_active && !in_route_others.is_empty() {
+                notice.shadowed_overrides.push((model, in_route_others));
+            }
+        }
+
+        notice.ignored_outside_providers = ignored.into_iter().collect();
+        Ok(notice)
+    }
+
     /// Compare Legacy vs v2 MatrixAuthoritative execution plans for distinct `(tool, model)`
     /// pairs seen in `request_logs` over the last `days`.
     pub fn route_exec_diff(

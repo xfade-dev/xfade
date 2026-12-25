@@ -194,7 +194,8 @@ export type ExcludeReason =
   | "not_in_matrix"
   | "not_registered"
   | "circuit_open"
-  | "global_row_outside_tool_routes";
+  | "global_row_outside_tool_routes"
+  | "outside_tool_routes";
 
 export interface ExcludedRoute {
   provider_id: string;

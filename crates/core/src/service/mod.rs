@@ -76,6 +76,29 @@ pub struct ExecDiffEntry {
     pub v2: Vec<String>,
 }
 
+/// Summary of how existing tool-specific matrix rows (`tier_routes` / `model_overrides`)
+/// interact with the active provider after switching via `use_provider`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MatrixSwitchNotice {
+    /// Tiers where `active_id` has no matrix cell while another provider still inside
+    /// `tool_routes` does (so `active_id` will be excluded as `NotInMatrix`).
+    pub shadowed_tiers: Vec<(crate::model_alias::Tier, Vec<String>)>,
+    /// Model override keys where `active_id` has no matrix cell while another provider
+    /// still inside `tool_routes` does.
+    pub shadowed_overrides: Vec<(String, Vec<String>)>,
+    /// Provider IDs in tool-specific matrix rows ignored because they are outside
+    /// `tool_routes`.
+    pub ignored_outside_providers: Vec<String>,
+}
+
+impl MatrixSwitchNotice {
+    pub fn is_empty(&self) -> bool {
+        self.shadowed_tiers.is_empty()
+            && self.shadowed_overrides.is_empty()
+            && self.ignored_outside_providers.is_empty()
+    }
+}
+
 /// Runtime daemon circuit state snapshot for offline/online `explain` and `route list`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RuntimeSnapshot {

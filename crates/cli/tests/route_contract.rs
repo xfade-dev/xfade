@@ -116,9 +116,10 @@ async fn c2_provider_outside_matrix_is_never_attempted() {
     assert_eq!(office.requests.lock().unwrap().len(), 0);
 }
 
-/// C3: Tool-specific matrix row can include a registered provider outside tool_routes.
+/// C3: Tool-specific matrix row outside tool_routes is excluded as OutsideToolRoutes
+/// and falls back to legacy routing on tool_routes (same R3 boundary as global '*' rows).
 #[tokio::test]
-async fn c3_tool_specific_matrix_can_use_provider_outside_routes() {
+async fn c3_tool_specific_matrix_outside_tool_routes_falls_back_to_legacy() {
     let dir = tempfile::tempdir().unwrap();
     let devops = MockServer::spawn(MockAction::StatusJson(StatusCode::OK, ok_chat_json())).await;
     let extra = MockServer::spawn(MockAction::StatusJson(StatusCode::OK, ok_chat_json())).await;
@@ -146,13 +147,183 @@ async fn c3_tool_specific_matrix_can_use_provider_outside_routes() {
         )
         .unwrap();
 
+    let explained = core.explain_route("opencode", "sonnet", None).unwrap();
+    assert_eq!(
+        explained.mode,
+        xfade_core::router::execution::ExecMode::Legacy
+    );
+    assert!(explained.excluded.iter().any(|e| e.provider_id == "extra"
+        && e.reason == xfade_core::router::execution::ExcludeReason::OutsideToolRoutes));
+    assert_eq!(explained.entries.len(), 1);
+    assert_eq!(explained.entries[0].route_id, "devops");
+
     let svc = ProxyService::new(core);
     let tok = svc.token_manager.get_or_create(ToolKind::OpenCode).unwrap();
     let (url, _) = spawn_proxy_with_svc(svc).await;
     let resp = post_chat(&url, &tok, "sonnet").await;
     assert_eq!(resp.status(), 200);
-    assert_eq!(extra.requests.lock().unwrap().len(), 1);
+    assert_eq!(devops.requests.lock().unwrap().len(), 1);
+    assert_eq!(extra.requests.lock().unwrap().len(), 0);
+}
+
+/// Regression: switching single-route tool_routes via use_provider routes immediately
+/// to the new provider even when stale preset/global matrix rows still point to the old one.
+#[tokio::test]
+async fn use_provider_single_route_ignores_stale_matrix_rows_for_other_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let devops = MockServer::spawn(MockAction::StatusJson(
+        StatusCode::TOO_MANY_REQUESTS,
+        r#"{"error":"budget exceeded"}"#.into(),
+    ))
+    .await;
+    let office = MockServer::spawn(MockAction::StatusJson(StatusCode::OK, ok_chat_json())).await;
+    let core = setup_test_core_for_tool(
+        &dir,
+        ToolKind::ClaudeCode,
+        &[("devops", &devops.url, ProviderProtocol::Chat)],
+    );
+    core.secrets().set("ref:office", "sk-office").unwrap();
+    core.db()
+        .upsert(
+            &Provider::new("office", ToolKind::ClaudeCode, Some(office.url.clone()))
+                .with_protocol(ProviderProtocol::Chat),
+        )
+        .unwrap();
+    // Simulate single-route tool_routes pointing at devops plus stale preset + global '*' rows.
+    core.db()
+        .set_tool_routes("claude", &["devops".into()], None, "chat")
+        .unwrap();
+    for tier in [Tier::Flagship, Tier::Balanced, Tier::Fast, Tier::Aux] {
+        core.db()
+            .upsert_tier_route(
+                "claude",
+                tier,
+                "devops",
+                "gpt-6.2-sol-azure",
+                None,
+                None,
+                RouteSource::Preset,
+            )
+            .unwrap();
+    }
+    for tier in [Tier::Flagship, Tier::Balanced, Tier::Fast] {
+        core.db()
+            .upsert_tier_route(
+                "*",
+                tier,
+                "devops",
+                "gpt-6.2-sol-azure",
+                None,
+                None,
+                RouteSource::Preset,
+            )
+            .unwrap();
+    }
+    core.db()
+        .set_model_mapping("balanced", "devops", "gpt-6.2-sol-azure")
+        .unwrap();
+
+    // Switch claude -> office (updates tool_routes to ["office"] without touching tier_routes).
+    core.db()
+        .set_tool_routes("claude", &["office".into()], None, "chat")
+        .unwrap();
+    core.db()
+        .set_active(ToolKind::ClaudeCode, "office")
+        .unwrap();
+
+    let explained = core
+        .explain_route("claude", "claude-sonnet-5-5", None)
+        .unwrap();
+    assert_eq!(
+        explained.mode,
+        xfade_core::router::execution::ExecMode::Legacy
+    );
+    assert_eq!(explained.entries.len(), 1);
+    assert_eq!(explained.entries[0].route_id, "office");
+    assert!(explained.excluded.iter().any(|e| e.provider_id == "devops"
+        && e.reason == xfade_core::router::execution::ExcludeReason::OutsideToolRoutes));
+
+    let notice = core
+        .matrix_switch_notice(ToolKind::ClaudeCode, "office")
+        .unwrap();
+    assert!(notice.shadowed_tiers.is_empty());
+    assert!(notice.shadowed_overrides.is_empty());
+    assert_eq!(notice.ignored_outside_providers, vec!["devops".to_string()]);
+
+    let svc = ProxyService::new(core);
+    let tok = svc
+        .token_manager
+        .get_or_create(ToolKind::ClaudeCode)
+        .unwrap();
+    let (url, _) = spawn_proxy_with_svc(svc).await;
+    let resp = post_chat(&url, &tok, "claude-sonnet-5-5").await;
+    assert_eq!(resp.status(), 200);
     assert_eq!(devops.requests.lock().unwrap().len(), 0);
+    assert_eq!(office.requests.lock().unwrap().len(), 1);
+    assert_eq!(
+        office.requests.lock().unwrap()[0].model_field().as_deref(),
+        Some("claude-sonnet-5-5")
+    );
+}
+
+/// Regression: in a multi-provider failover chain where another provider remains in
+/// tool_routes and owns matrix cells, matrix_switch_notice flags shadowed tiers/overrides.
+#[test]
+fn matrix_switch_notice_reports_shadowed_tiers_and_overrides_in_failover_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = setup_test_core_for_tool(
+        &dir,
+        ToolKind::ClaudeCode,
+        &[
+            (
+                "devops",
+                "https://devops.example/v1",
+                ProviderProtocol::Chat,
+            ),
+            (
+                "office",
+                "https://office.example/v1",
+                ProviderProtocol::Chat,
+            ),
+        ],
+    );
+    core.db()
+        .set_tool_routes("claude", &["office".into(), "devops".into()], None, "chat")
+        .unwrap();
+    core.db()
+        .upsert_tier_route(
+            "claude",
+            Tier::Balanced,
+            "devops",
+            "gpt-6.2-sol-azure",
+            None,
+            None,
+            RouteSource::Preset,
+        )
+        .unwrap();
+    core.db()
+        .upsert_model_override(
+            "claude",
+            "my-special-model",
+            "devops",
+            "gpt-6.2-sol-azure",
+            None,
+            RouteSource::Manual,
+        )
+        .unwrap();
+
+    let notice = core
+        .matrix_switch_notice(ToolKind::ClaudeCode, "office")
+        .unwrap();
+    assert_eq!(
+        notice.shadowed_tiers,
+        vec![(Tier::Balanced, vec!["devops".to_string()])]
+    );
+    assert_eq!(
+        notice.shadowed_overrides,
+        vec![("my-special-model".to_string(), vec!["devops".to_string()])]
+    );
+    assert!(notice.ignored_outside_providers.is_empty());
 }
 
 /// C4: Global '*' row is constrained to tool's routes (R3); otherwise falls back to Legacy.
