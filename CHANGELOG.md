@@ -2,6 +2,22 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## v0.20.0 — 2026-12-25
+
+### Features
+- **feat(import)**: Added `xfade import cc-switch [--path <PATH>] [--dry-run]` to migrate providers and API keys from a CC Switch SQLite database into xfade.
+- **feat(cli)**: Added `--key-stdin` and `--key-env <VAR>` (mutually exclusive with `--key`) for safer API key input without shell history or process-list exposure, and scrubbed inline key examples from public docs.
+
+### Routing & Desktop Reliability
+- **fix(router)**: Enforced the `tool_routes` boundary (R3) consistently on tool-specific `tier_routes` and `model_overrides` via `ExcludeReason::OutsideToolRoutes`, preventing stale matrix rows from hijacking single-route switches. Added `Core::matrix_switch_notice` and CLI `warning:` / `note:` output on `xfade use` when matrix rows shadow or ignore providers, and synced `"outside_tool_routes"` in desktop TypeScript types.
+- **fix(gui)**: Reported the expected sidecar path on missing/spawn errors and guarded macOS LaunchAgent relinking against nonexistent target binaries (`should_relink_launch_agent`).
+
+### Security, Testing & Governance
+- **chore(security)**: Updated `Cargo.lock` dependencies (`tauri 2.11.5 -> 2.12.7`, `tauri-runtime-wry 2.11.4 -> 2.12.5`, `tao 0.35.3 -> 0.37.3`) to resolve `RUSTSEC-2026-0717`, keeping `cargo deny check` green.
+- **chore(security)**: Added `scripts/ci/outbound-guard.sh` (wired into CI and `just outbound-check`) and an offline zero-telemetry test, and documented outbound network guarantees in READMEs.
+- **test(cli)**: Used current UTC timestamps in cost estimation tests and wrote a `.cmd` shim on Windows in `install_env_capturing_bin`.
+- **docs(agent)**: Standardized repository instructions on `AGENTS.md`, added `crates/gui/AGENTS.md`, updated `AGENT.md`/`CLAUDE.md`, and added `clean` to `justfile`.
+
 ## v0.19.3 — 2026-12-17
 
 ### Security & Reliability
