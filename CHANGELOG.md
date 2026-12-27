@@ -2,6 +2,16 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## v0.20.2 — 2026-12-27
+
+### Model Catalog & Adapter Limits
+- **fix(catalog,db)**: Persisted `context_window` and `max_output_tokens` in `provider_catalog`, scoped by `(tool, provider_id, base_url, protocol, model_id)` with lossless migration from legacy rows, and deduplicated probe targets by `(tool, id, base_url, protocol)`.
+- **fix(adapters,cli)**: Removed Oh My Pi's hardcoded `128000` fallback, shared `merge_pi_style_model_entries` across Pi, Oh My Pi, and OpenClaw so non-limit metadata is preserved without leaking stale limits across providers, and injected scoped catalog limits in `use_provider` and `xfade run`/instant launch for Pi, Oh My Pi, OpenClaw, OpenCode, Cline (including blank `model` fallback), and Codex.
+
+### Proxy Streaming & CI
+- **fix(proxy)**: Checked both `reasoning_content` and `reasoning` independently in `SemanticDetector`, committed on protocol terminal events (`finish_reason`, `message_stop`, `message_delta.delta.stop_reason`, `response.completed` / `response.incomplete`, `finishReason`), and polled queued upstream data before firing idle timeout when the deadline has elapsed.
+- **ci(release,security)**: Supported Python `<3.11` in `scripts/ci/check-release-sync.py`, and ignored the upstream-blocked Linux-only GUI advisory `RUSTSEC-2026-0724` (`zbus <6.9.0` via `tauri-plugin-single-instance`) in `deny.toml`.
+
 ## v0.20.1 — 2026-12-25
 
 ### Release & Desktop Packaging
