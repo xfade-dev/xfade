@@ -183,6 +183,62 @@ pub(crate) fn native_model_entry(native: Option<&Vec<Value>>, id: &str) -> Optio
         .cloned()
 }
 
+/// Parse a positive `u32` from `extra[key]`.
+pub(crate) fn positive_extra_u32(extra: &Value, key: &str) -> Option<u32> {
+    extra
+        .get(key)
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_i64().filter(|n| *n > 0).map(|n| n as u64))
+        })
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|v| *v > 0)
+}
+
+/// Return whether `obj[key]` holds a positive integer.
+pub(crate) fn has_positive_u64(obj: &serde_json::Map<String, Value>, key: &str) -> bool {
+    obj.get(key)
+        .is_some_and(|v| v.as_u64().is_some_and(|n| n > 0))
+}
+
+pub(crate) fn merge_pi_style_model_entries(
+    ids: &[String],
+    native: Option<&Vec<Value>>,
+    existing: Option<&Vec<Value>>,
+    extra_cw: Option<u32>,
+    extra_max_tokens: Option<u32>,
+    include_name: bool,
+) -> Vec<Value> {
+    ids.iter()
+        .map(|id| {
+            let mut entry = native_model_entry(existing, id)
+                .filter(|v| v.is_object())
+                .unwrap_or_else(|| json!({ "id": id }));
+            let obj = entry.as_object_mut().expect("entry is object");
+            // The fixed xfade entry may belong to a different upstream provider.
+            obj.remove("contextWindow");
+            obj.remove("maxTokens");
+            if let Some(extra_entry) = native_model_entry(native, id).filter(|v| v.is_object()) {
+                obj.extend(extra_entry.as_object().unwrap().clone());
+            }
+            obj.insert("id".to_string(), json!(id));
+            if include_name {
+                obj.entry("name".to_string()).or_insert_with(|| json!(id));
+            }
+            for (key, fallback) in [("contextWindow", extra_cw), ("maxTokens", extra_max_tokens)] {
+                if !has_positive_u64(obj, key) {
+                    if let Some(limit) = fallback {
+                        obj.insert(key.to_string(), json!(limit));
+                    } else if obj.contains_key(key) {
+                        obj.remove(key);
+                    }
+                }
+            }
+            entry
+        })
+        .collect()
+}
+
 /// Read the current `defaultProvider` from a settings.json file as the restore target
 /// when switching back to official. Returns None when the field is absent.
 pub(crate) fn capture_default_provider(settings_path: &Path) -> Result<Option<Value>> {
@@ -285,6 +341,52 @@ pub(crate) fn resolve_pi_style_api(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_entry_limits_use_only_current_provider_metadata() {
+        let ids = vec!["shared".to_string()];
+        let existing = vec![
+            json!({"id": "shared", "name": "Friendly", "reasoning": true,
+            "contextWindow": 1_000_000, "maxTokens": 128_000}),
+        ];
+        for invalid in [Value::Null, json!(0), json!(-1), json!("bad")] {
+            let native =
+                vec![json!({"id": "shared", "contextWindow": invalid, "maxTokens": invalid})];
+            for fallback in [None, Some(64_000)] {
+                let merged = merge_pi_style_model_entries(
+                    &ids,
+                    Some(&native),
+                    Some(&existing),
+                    fallback,
+                    fallback,
+                    true,
+                );
+                assert_eq!(merged[0]["name"], "Friendly");
+                assert_eq!(merged[0]["reasoning"], true);
+                for key in ["contextWindow", "maxTokens"] {
+                    match fallback {
+                        Some(limit) => assert_eq!(merged[0][key], limit),
+                        None => assert!(merged[0].get(key).is_none()),
+                    }
+                }
+            }
+        }
+        let native = vec![json!({"id": "shared", "contextWindow": 200_000, "maxTokens": 32_000})];
+        let mut existing = existing;
+        for _ in 0..2 {
+            let merged = merge_pi_style_model_entries(
+                &ids,
+                Some(&native),
+                Some(&existing),
+                Some(100_000),
+                Some(16_000),
+                true,
+            );
+            assert_eq!(merged[0]["contextWindow"], 200_000);
+            assert_eq!(merged[0]["maxTokens"], 32_000);
+            existing = merged;
+        }
+    }
 
     #[test]
     fn atomic_write_creates_parent_dirs() {

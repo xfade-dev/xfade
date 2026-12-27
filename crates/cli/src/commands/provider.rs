@@ -192,6 +192,7 @@ pub(crate) fn cmd_run(
         .into_iter()
         .find(|p| p.id == name)
         .ok_or_else(|| CoreError::ProviderNotFound(name.into()))?;
+    let p = core.enrich_model_metadata(p)?;
 
     let key = if p.is_official() {
         None
@@ -284,6 +285,7 @@ pub(crate) fn cmd_run_instant(tool: ToolKind, opts: RunOpts) -> Result<(), CoreE
     if let Some(u) = &opts.base_url {
         p.base_url = Some(u.clone());
     }
+    let p = core.enrich_model_metadata(p)?;
 
     // Key precedence: CLI key (--key/--key-stdin/--key-env) > the provider's
     // stored secret > the global key. A --base-url override that flips an

@@ -106,25 +106,27 @@ impl ToolAdapter for PiAdapter {
             let base_url = client_base_url(base_url, &api_type);
 
             // Every configured model is registered so Pi's own picker can
-            // switch between them; `extra.model` leads as the default. An
-            // entry the tool already wrote keeps its own fields.
+            // switch between them; `extra.model` leads as the default. Existing
+            // non-limit fields are preserved while `extra.models` (including
+            // catalog-discovered limits) overlays matching keys.
             let native = provider.extra.get("models").and_then(|v| v.as_array());
-            let ids = model_ids(&provider.extra);
-            let models_val = if ids.is_empty() {
-                match existing_models {
-                    Some(models) => serde_json::Value::Array(models),
-                    None => json!([{ "id": "gpt-4o" }]),
+            let extra_cw = super::positive_extra_u32(&provider.extra, "context_window");
+            let extra_max_tokens = super::positive_extra_u32(&provider.extra, "max_tokens");
+            let mut ids = model_ids(&provider.extra);
+            if ids.is_empty() {
+                ids = model_ids(&json!({ "models": existing_models }));
+                if ids.is_empty() {
+                    ids.push("gpt-4o".to_string());
                 }
-            } else {
-                serde_json::Value::Array(
-                    ids.iter()
-                        .map(|id| {
-                            super::native_model_entry(native, id)
-                                .unwrap_or_else(|| json!({ "id": id }))
-                        })
-                        .collect(),
-                )
-            };
+            }
+            let models_val = serde_json::Value::Array(super::merge_pi_style_model_entries(
+                &ids,
+                native,
+                existing_models.as_ref(),
+                extra_cw,
+                extra_max_tokens,
+                false,
+            ));
 
             let mut entry = existing.cloned().unwrap_or_default();
             entry.insert("baseUrl".to_string(), json!(base_url));
@@ -432,5 +434,65 @@ mod tests {
             "deepseek-v4-pro"
         );
         assert_eq!(models["providers"]["xfade"]["apiKey"], "tok-new");
+    }
+
+    #[test]
+    fn apply_preserves_existing_model_fields_and_writes_context_limits() {
+        let (dir, ad) = setup();
+        write_initial(&dir);
+        std::fs::write(
+            dir.path().join(".pi/agent/models.json"),
+            serde_json::to_string_pretty(&json!({
+                "providers": {
+                    "xfade": {
+                        "baseUrl": "http://127.0.0.1:24860/v1",
+                        "api": "openai-completions",
+                        "apiKey": "old",
+                        "models": [{
+                            "id": "claude-sonnet-5-5",
+                            "name": "Sonnet",
+                            "reasoning": true,
+                            "contextWindow": 1000000,
+                            "maxTokens": 128000
+                        }]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut p = Provider::new("office", ToolKind::Pi, Some("https://gw.example/v1".into()));
+        p.extra = json!({
+            "model": "claude-sonnet-5-5",
+            "model_list": ["gemini-4-hydrogen", "claude-sonnet-5-5", "zero-limit"],
+            "context_window": 1000000,
+            "max_tokens": 64000,
+            "models": [
+                {"id": "claude-sonnet-5-5"},
+                {"id": "zero-limit", "contextWindow": 0, "maxTokens": 0}
+            ]
+        });
+        ad.apply(&p, Some("k")).unwrap();
+
+        let models = read_models(&dir);
+        let entries = models["providers"]["xfade"]["models"].as_array().unwrap();
+        let claude = entries
+            .iter()
+            .find(|m| m["id"] == "claude-sonnet-5-5")
+            .unwrap();
+        assert_eq!(claude["name"], "Sonnet");
+        assert_eq!(claude["reasoning"], true);
+        assert_eq!(claude["contextWindow"], 1000000);
+        assert_eq!(claude["maxTokens"], 64000);
+        let gemini = entries
+            .iter()
+            .find(|m| m["id"] == "gemini-4-hydrogen")
+            .unwrap();
+        assert_eq!(gemini["contextWindow"], 1000000);
+        assert_eq!(gemini["maxTokens"], 64000);
+        let zero = entries.iter().find(|m| m["id"] == "zero-limit").unwrap();
+        assert_eq!(zero["contextWindow"], 1000000);
+        assert_eq!(zero["maxTokens"], 64000);
     }
 }

@@ -638,14 +638,14 @@ async fn spawn_responses_chat_proxy(
 async fn test_converted_stream_stays_alive_while_raw_upstream_sends_keepalives() {
     let dir = tempfile::tempdir().unwrap();
 
-    // Upstream responds with Responses SSE:
-    // - first text delta arrives immediately (commits stream)
-    // - then 5 raw `: keepalive\n\n` comments spaced 35ms apart (total 175ms > 80ms idle_timeout),
-    //   which `stream_responses_to_chat` drops without yielding converted chunks
-    // - then final text delta + response.completed
+    // Leave socket scheduling headroom while keeping the converted gap longer than the timeout.
+    let idle_timeout = Duration::from_millis(500);
+    let keepalive_interval = idle_timeout / 20;
+    let keepalive_count = 25;
+    assert!(keepalive_interval * keepalive_count > idle_timeout);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
+    let upstream = tokio::spawn(async move {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut buf = [0u8; 4096];
@@ -657,10 +657,12 @@ async fn test_converted_stream_stays_alive_while_raw_upstream_sends_keepalives()
             b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"A\"}\n\n",
         )
         .await;
-        for _ in 0..5 {
-            tokio::time::sleep(Duration::from_millis(35)).await;
+        let start = Instant::now();
+        for _ in 0..keepalive_count {
+            tokio::time::sleep(keepalive_interval).await;
             write_http_chunk(&mut socket, b": keepalive\n\n").await;
         }
+        let converted_gap = start.elapsed();
         write_http_chunk(
             &mut socket,
             b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"B\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
@@ -668,10 +670,10 @@ async fn test_converted_stream_stays_alive_while_raw_upstream_sends_keepalives()
         .await;
         socket.write_all(b"0\r\n\r\n").await.unwrap();
         socket.flush().await.unwrap();
+        converted_gap
     });
 
-    let (_core, proxy_addr, pi_token) =
-        spawn_responses_chat_proxy(&dir, addr, Duration::from_millis(80)).await;
+    let (_core, proxy_addr, pi_token) = spawn_responses_chat_proxy(&dir, addr, idle_timeout).await;
 
     let resp = reqwest::Client::new()
         .post(format!("http://{proxy_addr}/v1/chat/completions"))
@@ -689,6 +691,7 @@ async fn test_converted_stream_stays_alive_while_raw_upstream_sends_keepalives()
         !body.contains("xfade_stream_interrupted"),
         "raw upstream was active; should not time out: {body}"
     );
+    assert!(upstream.await.unwrap() > idle_timeout);
 }
 
 #[tokio::test]

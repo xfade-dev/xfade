@@ -816,6 +816,170 @@ fn doctor_strict_rejects_warn_even_when_overall_guarded() {
 // "not found in PATH" error instead of launching a real CLI.
 
 #[test]
+#[cfg(unix)]
+fn codex_run_and_instant_launch_inject_scoped_catalog_limits() {
+    use std::os::unix::fs::PermissionsExt;
+    use xfade_core::{
+        models::{Provider, ToolKind},
+        store::db::{Database, ModelCatalogEntry},
+    };
+    let home = tempfile::tempdir().unwrap();
+    xfade(home.path())
+        .args([
+            "add",
+            "--tool",
+            "codex",
+            "office",
+            "--base-url",
+            "https://gw.example/v1",
+            "--key",
+            "test",
+            "--set",
+            "model=shared",
+        ])
+        .assert()
+        .success();
+    let p = Provider::new(
+        "office",
+        ToolKind::Codex,
+        Some("https://gw.example/v1".into()),
+    );
+    let db = Database::open(&home.path().join(".xfade-data/xfade.db")).unwrap();
+    db.upsert_provider_catalog_entries(
+        &p,
+        &[
+            ModelCatalogEntry {
+                id: "shared".into(),
+                context_window: Some(200_000),
+                max_output_tokens: Some(32_000),
+            },
+            ModelCatalogEntry {
+                id: "alternate".into(),
+                context_window: Some(512_000),
+                max_output_tokens: Some(64_000),
+            },
+        ],
+    )
+    .unwrap();
+    drop(db);
+    let bin = home.path().join("codex");
+    fs::write(&bin, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::create_dir_all(home.path().join(".codex")).unwrap();
+    let config = home.path().join(".codex/config.toml");
+    let original = "model_context_window = 42\n";
+    fs::write(&config, original).unwrap();
+    let cases = [
+        (vec!["run", "office", "--tool", "codex"], Some(200_000)),
+        (vec!["codex", "office", "--direct"], Some(200_000)),
+        (vec!["codex", "office"], Some(200_000)),
+        (
+            vec!["codex", "office", "--direct", "--model", "alternate"],
+            Some(512_000),
+        ),
+        (
+            vec![
+                "codex",
+                "office",
+                "--direct",
+                "--base-url",
+                "https://other.example/v1",
+            ],
+            None,
+        ),
+    ];
+    for (args, expected) in cases {
+        let output = xfade(home.path())
+            .env("PATH", home.path())
+            .args(args)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let stdout = String::from_utf8(output).unwrap();
+        match expected {
+            Some(limit) => assert!(
+                stdout
+                    .lines()
+                    .any(|line| line == format!("model_context_window={limit}")),
+                "{stdout}"
+            ),
+            None => assert!(!stdout.contains("model_context_window="), "{stdout}"),
+        }
+        assert_eq!(fs::read_to_string(&config).unwrap(), original);
+    }
+}
+
+#[test]
+fn opencode_run_and_instant_launch_inject_catalog_limits_without_writing_config() {
+    use xfade_core::{
+        models::{Provider, ToolKind},
+        store::db::{Database, ModelCatalogEntry},
+    };
+    let home = tempfile::tempdir().unwrap();
+    xfade(home.path())
+        .args([
+            "add",
+            "--tool",
+            "opencode",
+            "office",
+            "--base-url",
+            "https://gw.example/v1",
+            "--key",
+            "test",
+            "--set",
+            "model=shared",
+        ])
+        .assert()
+        .success();
+    let p = Provider::new(
+        "office",
+        ToolKind::OpenCode,
+        Some("https://gw.example/v1".into()),
+    );
+    let db = Database::open(&home.path().join(".xfade-data/xfade.db")).unwrap();
+    db.upsert_provider_catalog_entries(
+        &p,
+        &[ModelCatalogEntry {
+            id: "shared".into(),
+            context_window: Some(200_000),
+            max_output_tokens: Some(32_000),
+        }],
+    )
+    .unwrap();
+    drop(db);
+    let bin_dir = home.path().join("bin");
+    let dump = home.path().join("opencode-env.txt");
+    install_env_capturing_bin(&bin_dir, "opencode", &dump);
+    let config = home.path().join(".config/opencode/opencode.json");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let original = "{\"provider\": {\"other\": {}}}\n";
+    fs::write(&config, original).unwrap();
+    for args in [
+        vec!["run", "office", "--tool", "opencode"],
+        vec!["opencode", "office", "--direct"],
+        vec!["opencode", "office"],
+    ] {
+        xfade(home.path())
+            .env("PATH", &bin_dir)
+            .args(args)
+            .assert()
+            .success();
+        let env = fs::read_to_string(&dump).unwrap();
+        let raw = env
+            .lines()
+            .find_map(|line| line.strip_prefix("OPENCODE_CONFIG_CONTENT="))
+            .unwrap();
+        let cfg: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let limit = &cfg["provider"]["office"]["models"]["shared"]["limit"];
+        assert_eq!(limit["context"], 200_000);
+        assert_eq!(limit["output"], 32_000);
+        assert_eq!(fs::read_to_string(&config).unwrap(), original);
+    }
+}
+
+#[test]
 fn instant_config_file_tool_points_to_use() {
     let home = tempfile::tempdir().unwrap();
     // codex/opencode have a verified injection contract (launch.rs) and pass

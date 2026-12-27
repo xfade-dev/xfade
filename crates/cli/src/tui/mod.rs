@@ -254,7 +254,6 @@ fn event_loop(
                 Ok(models) => {
                     app.model_probe_round.ok += 1;
                     app.model_probe_round.total += models.len();
-                    let _ = core.db().upsert_provider_catalog_batch(&id, &models);
                     app.model_probes
                         .insert(id, ModelProbeResult::Models(models));
                 }
@@ -1070,18 +1069,24 @@ fn start_model_probes_for(
             match core.resolve_probe_params(&p) {
                 Ok((base_url, protocol, auth_key)) => {
                     let tx = tx.clone();
-                    let id = p.id;
+                    let core = core.clone();
+                    let id = p.id.clone();
                     std::thread::spawn(move || {
                         let res = match tokio::runtime::Builder::new_current_thread()
                             .enable_all()
                             .build()
                         {
-                            Ok(rt) => rt.block_on(xfade_core::service::probe_models_http(
-                                &base_url,
-                                protocol,
-                                auth_key.as_deref(),
-                                Duration::from_secs(5),
-                            )),
+                            Ok(rt) => rt
+                                .block_on(xfade_core::service::probe_model_catalog_http(
+                                    &base_url,
+                                    protocol,
+                                    auth_key.as_deref(),
+                                    Duration::from_secs(5),
+                                ))
+                                .map(|entries| {
+                                    let _ = core.db().upsert_provider_catalog_entries(&p, &entries);
+                                    entries.into_iter().map(|m| m.id).collect::<Vec<_>>()
+                                }),
                             Err(e) => Err(format!("runtime: {e}")),
                         };
                         let _ = tx.send((current_tool, id, res));
