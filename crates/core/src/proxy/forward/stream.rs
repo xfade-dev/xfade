@@ -115,21 +115,7 @@ where
                 Some(act) => st.idle_timeout.saturating_sub(act.raw_idle()),
                 None => st.idle_timeout,
             };
-            if wait_for.is_zero() {
-                if let Some(act) = &st.activity {
-                    act.set_interrupted_kind(StreamActivity::KIND_IDLE_TIMEOUT);
-                    eprintln!(
-                        "[xfade::proxy] req_id={} provider={} upstream stream idle timeout after {}ms (raw_idle_ms={}, converted_idle_ms={})",
-                        st.req_id,
-                        st.provider_id,
-                        st.idle_timeout.as_millis(),
-                        act.raw_idle().as_millis(),
-                        act.out_idle().as_millis(),
-                    );
-                }
-                break;
-            }
-
+            // Even at an elapsed deadline, poll queued upstream data before declaring silence.
             match tokio::time::timeout(wait_for, st.stream.next()).await {
                 Ok(Some(Ok(chunk))) => {
                     if let Some(act) = &st.activity {
@@ -737,6 +723,142 @@ impl futures::Stream for TailLogStream {
                 std::task::Poll::Ready(None)
             }
             std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::StreamExt;
+    use std::task::Poll;
+
+    fn expired_activity() -> Arc<StreamActivity> {
+        Arc::new(StreamActivity {
+            origin: Instant::now() - Duration::from_secs(10),
+            ..StreamActivity::new()
+        })
+    }
+
+    #[tokio::test]
+    async fn expired_idle_polls_raw_keepalive_before_interrupting() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::store::db::Database::open(&dir.path().join("db.sqlite")).unwrap();
+        let cb = Arc::new(crate::proxy::CircuitBreaker::new(Default::default()));
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let activity = expired_activity();
+        let upstream_activity = activity.clone();
+        let mut step = 0;
+        let raw_stream = futures::stream::poll_fn(move |cx| {
+            let current = step;
+            step += 1;
+            match current {
+                0 => {
+                    upstream_activity.touch_raw();
+                    Poll::Ready(Some(Ok(Bytes::from_static(b": keepalive\n\n"))))
+                }
+                1 => {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+                2 => {
+                    upstream_activity.touch_raw();
+                    Poll::Ready(Some(Ok(Bytes::from_static(
+                        b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"B\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+                    ))))
+                }
+                _ => Poll::Ready(None),
+            }
+        });
+        let converted = crate::proxy::convert::stream_responses_to_chat(raw_stream, "model".into());
+        let robust = make_robust_stream(
+            converted,
+            Duration::from_secs(1),
+            ProviderProtocol::Chat,
+            "req-keepalive".into(),
+            false,
+            "pi/devops".into(),
+            cb.clone(),
+            db,
+            flag.clone(),
+            Some(activity.clone()),
+        );
+        let chunks: Vec<_> = robust.map(|chunk| chunk.unwrap()).collect().await;
+        let body = String::from_utf8(chunks.concat()).unwrap();
+        assert!(body.contains(r#""content":"B""#), "{body}");
+        assert!(!body.contains("xfade_stream_interrupted"), "{body}");
+        assert!(!flag.load(Ordering::SeqCst));
+        assert_eq!(activity.interrupted_kind.load(Ordering::SeqCst), 0);
+        assert_eq!(cb.failure_count("pi/devops"), 0);
+    }
+
+    #[tokio::test]
+    async fn expired_idle_still_interrupts_a_pending_silent_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::store::db::Database::open(&dir.path().join("db.sqlite")).unwrap();
+        let cb = Arc::new(crate::proxy::CircuitBreaker::new(Default::default()));
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let activity = expired_activity();
+        let robust = make_robust_stream(
+            futures::stream::pending(),
+            Duration::from_secs(1),
+            ProviderProtocol::Chat,
+            "req-silence".into(),
+            false,
+            "pi/devops".into(),
+            cb.clone(),
+            db,
+            flag.clone(),
+            Some(activity.clone()),
+        );
+        let chunks: Vec<_> = robust.map(|chunk| chunk.unwrap()).collect().await;
+        assert_eq!(chunks.len(), 1);
+        assert!(String::from_utf8_lossy(&chunks[0]).contains("xfade_stream_interrupted"));
+        assert!(flag.load(Ordering::SeqCst));
+        assert_eq!(
+            activity.interrupted_kind.load(Ordering::SeqCst),
+            StreamActivity::KIND_IDLE_TIMEOUT
+        );
+        assert_eq!(cb.failure_count("pi/devops"), 1);
+    }
+
+    #[tokio::test]
+    async fn expired_idle_preserves_ready_eof_and_read_error() {
+        for read_error in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = crate::store::db::Database::open(&dir.path().join("db.sqlite")).unwrap();
+            let cb = Arc::new(crate::proxy::CircuitBreaker::new(Default::default()));
+            let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let activity = expired_activity();
+            let items = if read_error {
+                vec![Err(std::io::Error::other("read failed"))]
+            } else {
+                Vec::new()
+            };
+            let robust = make_robust_stream(
+                futures::stream::iter(items),
+                Duration::from_secs(1),
+                ProviderProtocol::Chat,
+                "req-ready".into(),
+                false,
+                "pi/devops".into(),
+                cb.clone(),
+                db,
+                flag.clone(),
+                Some(activity.clone()),
+            );
+            let chunks: Vec<_> = robust.map(|chunk| chunk.unwrap()).collect().await;
+            assert_eq!(chunks.len(), usize::from(read_error));
+            assert_eq!(flag.load(Ordering::SeqCst), read_error);
+            assert_eq!(
+                activity.interrupted_kind.load(Ordering::SeqCst),
+                if read_error {
+                    StreamActivity::KIND_READ_ERROR
+                } else {
+                    0
+                }
+            );
+            assert_eq!(cb.failure_count("pi/devops"), u32::from(read_error));
         }
     }
 }

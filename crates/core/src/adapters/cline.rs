@@ -116,21 +116,30 @@ impl ToolAdapter for ClineAdapter {
             if let Some(model) = provider.extra.get("model").and_then(|m| m.as_str()) {
                 obj.insert("model".to_string(), json!(model));
             }
-            if let Some(cw) = provider
-                .extra
-                .get("context_window")
-                .and_then(|v| v.as_i64())
-            {
+            let context_window = super::positive_extra_u32(&provider.extra, "context_window");
+            let max_tokens = super::positive_extra_u32(&provider.extra, "max_tokens");
+            let model = provider.extra.get("model").and_then(|m| m.as_str());
+            let native = provider.extra.get("models").and_then(|v| v.as_array());
+            let ids = model_ids(&provider.extra);
+            let active_entry = model
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| ids.first().map(String::as_str))
+                .and_then(|id| super::native_model_entry(native, id));
+            let active_cw = active_entry
+                .as_ref()
+                .and_then(|v| super::positive_extra_u32(v, "contextWindow"))
+                .or(context_window);
+            let active_max = active_entry
+                .as_ref()
+                .and_then(|v| super::positive_extra_u32(v, "maxTokens"))
+                .or(max_tokens);
+            if let Some(cw) = active_cw {
                 obj.insert("contextWindow".to_string(), json!(cw));
             }
-            if let Some(mt) = provider.extra.get("max_tokens").and_then(|v| v.as_i64()) {
+            if let Some(mt) = active_max {
                 obj.insert("maxTokens".to_string(), json!(mt));
             }
-            let model = provider.extra.get("model").and_then(|m| m.as_str());
-            let context_window = provider
-                .extra
-                .get("context_window")
-                .and_then(|v| v.as_i64());
 
             let providers = root
                 .entry("providers".to_string())
@@ -174,11 +183,21 @@ impl ToolAdapter for ClineAdapter {
             // switch between them; `extra.model` stays `defaultModelId`.
             for id in model_ids(&provider.extra) {
                 let mut entry = json!({ "name": id });
-                if let Some(cw) = context_window {
-                    entry
-                        .as_object_mut()
-                        .unwrap()
-                        .insert("contextWindow".to_string(), json!(cw));
+                let native_entry = super::native_model_entry(native, &id);
+                let model_cw = native_entry
+                    .as_ref()
+                    .and_then(|v| super::positive_extra_u32(v, "contextWindow"))
+                    .or(context_window);
+                let model_mt = native_entry
+                    .as_ref()
+                    .and_then(|v| super::positive_extra_u32(v, "maxTokens"))
+                    .or(max_tokens);
+                let entry_obj = entry.as_object_mut().unwrap();
+                if let Some(cw) = model_cw {
+                    entry_obj.insert("contextWindow".to_string(), json!(cw));
+                }
+                if let Some(mt) = model_mt {
+                    entry_obj.insert("maxTokens".to_string(), json!(mt));
                 }
                 models_map.as_object_mut().unwrap().insert(id, entry);
             }
@@ -402,5 +421,63 @@ mod tests {
             );
             assert!(ad.capture_original_state().unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn apply_writes_per_model_context_window_and_max_tokens() {
+        let (dir, ad) = setup();
+        ad.apply(
+            &provider(
+                "http://127.0.0.1:24860",
+                json!({
+                    "model": "claude-sonnet-5-5",
+                    "model_list": ["gemini-4-hydrogen"],
+                    "context_window": 1000000,
+                    "max_tokens": 128000,
+                    "models": [
+                        {"id": "claude-sonnet-5-5", "contextWindow": 1000000, "maxTokens": 128000},
+                        {"id": "gemini-4-hydrogen", "contextWindow": 512000, "maxTokens": 64000}
+                    ]
+                }),
+            ),
+            Some("k"),
+        )
+        .unwrap();
+
+        let settings = &read_doc(&dir)["providers"]["openai-compatible"]["settings"];
+        assert_eq!(settings["contextWindow"], 1000000);
+        assert_eq!(settings["maxTokens"], 128000);
+
+        let models_raw =
+            std::fs::read_to_string(dir.path().join(".cline/data/settings/models.json")).unwrap();
+        let models_doc: Value = serde_json::from_str(&models_raw).unwrap();
+        let models = &models_doc["providers"]["openai-compatible"]["models"];
+        assert_eq!(models["claude-sonnet-5-5"]["contextWindow"], 1000000);
+        assert_eq!(models["claude-sonnet-5-5"]["maxTokens"], 128000);
+        assert_eq!(models["gemini-4-hydrogen"]["contextWindow"], 512000);
+        assert_eq!(models["gemini-4-hydrogen"]["maxTokens"], 64000);
+    }
+
+    #[test]
+    fn apply_falls_back_to_first_model_limits_when_model_is_blank() {
+        let (dir, ad) = setup();
+        ad.apply(
+            &provider(
+                "http://127.0.0.1:24860",
+                json!({
+                    "model": "   ",
+                    "model_list": ["gemini-4-hydrogen"],
+                    "models": [
+                        {"id": "gemini-4-hydrogen", "contextWindow": 512000, "maxTokens": 64000}
+                    ]
+                }),
+            ),
+            Some("k"),
+        )
+        .unwrap();
+
+        let settings = &read_doc(&dir)["providers"]["openai-compatible"]["settings"];
+        assert_eq!(settings["contextWindow"], 512000);
+        assert_eq!(settings["maxTokens"], 64000);
     }
 }

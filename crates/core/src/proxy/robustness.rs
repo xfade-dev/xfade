@@ -196,12 +196,13 @@ impl SemanticDetector {
                                                 has_semantic = true;
                                             }
                                         }
-                                        if let Some(reasoning) =
-                                            delta.get("reasoning_content").and_then(|r| r.as_str())
-                                        {
-                                            if !reasoning.is_empty() {
-                                                has_semantic = true;
-                                            }
+                                        if ["reasoning_content", "reasoning"].iter().any(|key| {
+                                            delta
+                                                .get(key)
+                                                .and_then(|r| r.as_str())
+                                                .is_some_and(|r| !r.trim().is_empty())
+                                        }) {
+                                            has_semantic = true;
                                         }
                                         if let Some(tools) =
                                             delta.get("tool_calls").and_then(|t| t.as_array())
@@ -215,6 +216,9 @@ impl SemanticDetector {
                                             has_semantic = true;
                                             has_tool_call = true;
                                         }
+                                    }
+                                    if choice.get("finish_reason").is_some_and(non_empty_value) {
+                                        has_semantic = true;
                                     }
                                 }
                             }
@@ -244,6 +248,13 @@ impl SemanticDetector {
                                         has_semantic = true;
                                     }
                                 }
+                            } else if type_str == "message_stop"
+                                || (type_str == "message_delta"
+                                    && val
+                                        .pointer("/delta/stop_reason")
+                                        .is_some_and(non_empty_value))
+                            {
+                                has_semantic = true;
                             }
                         }
                         ProviderProtocol::Responses => {
@@ -271,6 +282,10 @@ impl SemanticDetector {
                                 if ev_type.contains("function_call") {
                                     has_tool_call = true;
                                 }
+                            } else if ev_type == "response.completed"
+                                || ev_type == "response.incomplete"
+                            {
+                                has_semantic = true;
                             }
                         }
                         ProviderProtocol::Gemini => {
@@ -278,6 +293,9 @@ impl SemanticDetector {
                                 val.get("candidates").and_then(|c| c.as_array())
                             {
                                 for cand in candidates {
+                                    if cand.get("finishReason").is_some_and(non_empty_value) {
+                                        has_semantic = true;
+                                    }
                                     if let Some(parts) =
                                         cand.pointer("/content/parts").and_then(|p| p.as_array())
                                     {
@@ -314,6 +332,14 @@ impl SemanticDetector {
         } else {
             CommitDecision::Buffering
         }
+    }
+}
+
+fn non_empty_value(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null => false,
+        serde_json::Value::String(s) => !s.trim().is_empty(),
+        _ => true,
     }
 }
 
@@ -535,6 +561,134 @@ mod tests {
             CommitDecision::Commit {
                 has_tool_call: false
             }
+        ));
+    }
+
+    #[test]
+    fn test_semantic_detector_commits_on_reasoning_alias_and_terminal_events() {
+        use crate::models::ProviderProtocol;
+        use CommitDecision::{Buffering, Commit};
+
+        let reasoning_alias = b"data: {\"choices\":[{\"delta\":{\"reasoning\":\"thinking\"}}]}\n\n";
+        assert!(matches!(
+            SemanticDetector::inspect_chunk(reasoning_alias, ProviderProtocol::Chat),
+            Commit {
+                has_tool_call: false
+            }
+        ));
+
+        let empty_finish = b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n";
+        assert!(matches!(
+            SemanticDetector::inspect_chunk(empty_finish, ProviderProtocol::Chat),
+            Commit {
+                has_tool_call: false
+            }
+        ));
+
+        let null_finish = b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":null}]}\n\n";
+        assert_eq!(
+            SemanticDetector::inspect_chunk(null_finish, ProviderProtocol::Chat),
+            Buffering
+        );
+
+        let msg_stop = b"data: {\"type\":\"message_stop\"}\n\n";
+        assert!(matches!(
+            SemanticDetector::inspect_chunk(msg_stop, ProviderProtocol::Messages),
+            Commit {
+                has_tool_call: false
+            }
+        ));
+
+        let msg_delta_stop =
+            b"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\n";
+        assert!(matches!(
+            SemanticDetector::inspect_chunk(msg_delta_stop, ProviderProtocol::Messages),
+            Commit {
+                has_tool_call: false
+            }
+        ));
+
+        let resp_completed = b"data: {\"type\":\"response.completed\"}\n\n";
+        assert!(matches!(
+            SemanticDetector::inspect_chunk(resp_completed, ProviderProtocol::Responses),
+            Commit {
+                has_tool_call: false
+            }
+        ));
+
+        let resp_incomplete = b"data: {\"type\":\"response.incomplete\"}\n\n";
+        assert!(matches!(
+            SemanticDetector::inspect_chunk(resp_incomplete, ProviderProtocol::Responses),
+            Commit {
+                has_tool_call: false
+            }
+        ));
+
+        let gemini_finish = b"data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n";
+        assert!(matches!(
+            SemanticDetector::inspect_chunk(gemini_finish, ProviderProtocol::Gemini),
+            Commit {
+                has_tool_call: false
+            }
+        ));
+
+        // Error payload still wins over finish_reason.
+        let err_with_finish = b"data: {\"error\":{\"message\":\"overloaded\"},\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+        assert!(matches!(
+            SemanticDetector::inspect_chunk(err_with_finish, ProviderProtocol::Chat),
+            CommitDecision::Error(_)
+        ));
+    }
+
+    #[test]
+    fn test_semantic_detector_reasoning_alias_ignores_empty_primary() {
+        for primary in [
+            serde_json::Value::Null,
+            serde_json::json!(""),
+            serde_json::json!("   "),
+            serde_json::json!(0),
+        ] {
+            let body = format!(
+                "data: {}\n\n",
+                serde_json::json!({
+                    "choices": [{"delta": {
+                        "reasoning_content": primary,
+                        "reasoning": "thinking"
+                    }}]
+                })
+            );
+            assert_eq!(
+                SemanticDetector::inspect_chunk(body.as_bytes(), ProviderProtocol::Chat),
+                CommitDecision::Commit {
+                    has_tool_call: false
+                }
+            );
+        }
+        for delta in [
+            serde_json::json!({"reasoning_content": "thinking", "reasoning": null}),
+            serde_json::json!({"reasoning_content": null, "reasoning": ""}),
+            serde_json::json!({"reasoning_content": " ", "reasoning": null}),
+        ] {
+            let expected = if delta["reasoning_content"] == "thinking" {
+                CommitDecision::Commit {
+                    has_tool_call: false,
+                }
+            } else {
+                CommitDecision::Buffering
+            };
+            let body = format!(
+                "data: {}\n\n",
+                serde_json::json!({"choices": [{"delta": delta}]})
+            );
+            assert_eq!(
+                SemanticDetector::inspect_chunk(body.as_bytes(), ProviderProtocol::Chat),
+                expected
+            );
+        }
+        let error = b"data: {\"error\":{\"message\":\"overloaded\"},\"choices\":[{\"delta\":{\"reasoning_content\":null,\"reasoning\":\"thinking\"}}]}\n\n";
+        assert!(matches!(
+            SemanticDetector::inspect_chunk(error, ProviderProtocol::Chat),
+            CommitDecision::Error(_)
         ));
     }
 

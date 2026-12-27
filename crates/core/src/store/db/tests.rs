@@ -2,6 +2,99 @@ use super::*;
 use crate::models::{Provider, ProviderProtocol, ToolKind};
 
 #[test]
+fn provider_catalog_isolates_metadata_by_tool_endpoint_and_protocol() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&dir.path().join("test.db")).unwrap();
+    let p = Provider::new("office", ToolKind::Pi, Some("https://a.example/v1".into()));
+    let mut other_tool = p.clone();
+    other_tool.tool = ToolKind::Codex;
+    let mut other_endpoint = p.clone();
+    other_endpoint.base_url = Some("https://b.example/v1".into());
+    let mut other_protocol = p.clone();
+    other_protocol.protocol = ProviderProtocol::Messages;
+    let mut other_id = p.clone();
+    other_id.id = "other".into();
+    let providers = [
+        p.clone(),
+        other_tool,
+        other_endpoint,
+        other_protocol,
+        other_id,
+    ];
+    for (index, provider) in providers.iter().enumerate() {
+        let limit = 100_000 + index as u32;
+        db.upsert_provider_catalog_entries(
+            provider,
+            &[ModelCatalogEntry {
+                id: "shared".into(),
+                context_window: Some(limit),
+                max_output_tokens: Some(32_000 + index as u32),
+            }],
+        )
+        .unwrap();
+    }
+    for (index, provider) in providers.iter().enumerate() {
+        let rows = db.list_provider_model_catalog(provider).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].context_window, Some(100_000 + index as u32));
+        assert_eq!(rows[0].max_output_tokens, Some(32_000 + index as u32));
+    }
+    let mut trailing_slash = p.clone();
+    trailing_slash.base_url = Some("https://a.example/v1/".into());
+    assert_eq!(
+        db.list_provider_model_catalog(&p).unwrap(),
+        db.list_provider_model_catalog(&trailing_slash).unwrap()
+    );
+    let aggregate = db.list_provider_catalog(Some("office")).unwrap();
+    assert_eq!(aggregate.len(), 1);
+    assert_eq!(aggregate[0].context_window, None);
+    assert_eq!(aggregate[0].max_output_tokens, None);
+    db.upsert_provider_catalog_batch("office", &["id-only".into()])
+        .unwrap();
+    assert_eq!(db.list_provider_model_catalog(&p).unwrap()[0].id, "shared");
+    db.upsert_provider_catalog_entries(&p, &[]).unwrap();
+    assert!(db.list_provider_model_catalog(&p).unwrap().is_empty());
+    for provider in &providers[1..] {
+        assert_eq!(db.list_provider_model_catalog(provider).unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn provider_catalog_migration_preserves_rows_without_trusting_legacy_limits() {
+    for with_output in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        let conn = Connection::open(&path).unwrap();
+        let output_column = if with_output {
+            "max_output_tokens INTEGER,"
+        } else {
+            ""
+        };
+        conn.execute_batch(&format!(
+            "CREATE TABLE provider_catalog (
+                provider_id TEXT NOT NULL, model_id TEXT NOT NULL, context_window INTEGER,
+                {output_column} capabilities TEXT, fetched_at INTEGER NOT NULL,
+                PRIMARY KEY(provider_id, model_id)
+            );
+            INSERT INTO provider_catalog (provider_id, model_id, context_window, capabilities, fetched_at)
+            VALUES ('office', 'shared', 1000000, 'kept', 123);"
+        )).unwrap();
+        drop(conn);
+        let p = Provider::new("office", ToolKind::Pi, Some("https://a.example/v1".into()));
+        for _ in 0..2 {
+            let db = Database::open(&path).unwrap();
+            let rows = db.list_provider_catalog(Some("office")).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].context_window, Some(1_000_000));
+            assert_eq!(rows[0].max_output_tokens, None);
+            assert_eq!(rows[0].capabilities.as_deref(), Some("kept"));
+            assert_eq!(rows[0].fetched_at, 123);
+            assert!(db.list_provider_model_catalog(&p).unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
 fn test_migration_and_backfill_provider_protocol() {
     let tmp = tempfile::tempdir().unwrap();
     let db_path = tmp.path().join("test.db");

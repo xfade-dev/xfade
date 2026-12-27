@@ -1,6 +1,7 @@
 //! Provider catalog refresh and probing (`impl Core` + free probe helpers).
 
 use super::*;
+use crate::store::db::ModelCatalogEntry;
 
 impl Core {
     pub async fn refresh_provider_catalog(
@@ -27,25 +28,27 @@ impl Core {
             match self.resolve_probe_params(p) {
                 Ok((base_url, proto, key)) => {
                     let client = client.clone();
+                    let provider = p.clone();
                     probes.push(async move {
-                        let res = probe_models_http_with_client(
+                        let res = probe_model_catalog_http_with_client(
                             &client,
                             &base_url,
                             proto,
                             key.as_deref(),
                         )
                         .await;
-                        (pid, res)
+                        (provider, res)
                     });
                 }
                 Err(e) => outcomes.entry(pid).or_default().push(Err(e.to_string())),
             }
         }
-        for (pid, res) in futures::future::join_all(probes).await {
-            let entry = outcomes.entry(pid.clone()).or_default();
+        for (provider, res) in futures::future::join_all(probes).await {
+            let entry = outcomes.entry(provider.id.clone()).or_default();
             match res {
                 Ok(models) => {
-                    self.db.upsert_provider_catalog_batch(&pid, &models)?;
+                    self.db
+                        .upsert_provider_catalog_entries(&provider, &models)?;
                     entry.push(Ok(()));
                 }
                 Err(e) => entry.push(Err(e)),
@@ -64,14 +67,12 @@ impl Core {
         Ok(Self::aggregate_catalog_status(per_provider))
     }
 
-    /// Deduplicate providers by `(id, base_url, protocol)` so a shared provider id
-    /// with multiple endpoint/protocol configurations probes each unique target once.
     pub(super) fn unique_probe_targets(providers: &[Provider]) -> Vec<&Provider> {
-        let mut seen: std::collections::HashSet<(&str, Option<&str>, ProviderProtocol)> =
+        let mut seen: std::collections::HashSet<(ToolKind, &str, Option<&str>, ProviderProtocol)> =
             std::collections::HashSet::new();
         let mut out = Vec::new();
         for p in providers {
-            if seen.insert((p.id.as_str(), p.base_url.as_deref(), p.protocol)) {
+            if seen.insert((p.tool, p.id.as_str(), p.base_url.as_deref(), p.protocol)) {
                 out.push(p);
             }
         }
@@ -160,6 +161,22 @@ pub enum ProbeParamError {
     Keyring(String),
 }
 
+/// Probe a provider's `/v1/models` endpoint and return the discovered models
+/// with any context-window / output-token metadata the provider advertises.
+pub async fn probe_model_catalog_http(
+    base_url: &str,
+    protocol: ProviderProtocol,
+    auth_key: Option<&str>,
+    timeout: std::time::Duration,
+) -> std::result::Result<Vec<ModelCatalogEntry>, String> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .build()
+        .map_err(|e| format!("http client: {e}"))?;
+    probe_model_catalog_http_with_client(&client, base_url, protocol, auth_key).await
+}
+
 /// Probe a provider's `/v1/models` endpoint and return the discovered model IDs.
 pub async fn probe_models_http(
     base_url: &str,
@@ -167,20 +184,17 @@ pub async fn probe_models_http(
     auth_key: Option<&str>,
     timeout: std::time::Duration,
 ) -> std::result::Result<Vec<String>, String> {
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(timeout)
-        .build()
-        .map_err(|e| format!("http client: {e}"))?;
-    probe_models_http_with_client(&client, base_url, protocol, auth_key).await
+    probe_model_catalog_http(base_url, protocol, auth_key, timeout)
+        .await
+        .map(|models| models.into_iter().map(|m| m.id).collect())
 }
 
-async fn probe_models_http_with_client(
+async fn probe_model_catalog_http_with_client(
     client: &reqwest::Client,
     base_url: &str,
     protocol: ProviderProtocol,
     auth_key: Option<&str>,
-) -> std::result::Result<Vec<String>, String> {
+) -> std::result::Result<Vec<ModelCatalogEntry>, String> {
     let base = crate::adapters::with_v1_if_bare_host(base_url);
     let url = format!("{base}/models");
 
@@ -204,7 +218,7 @@ async fn probe_models_http_with_client(
         crate::proxy::pricing_sync::read_response_bytes_capped(resp, MAX_MODELS_PROBE_BYTES, &url)
             .await
             .map_err(|e| e.to_string())?;
-    parse_models_response(&bytes)
+    parse_models_catalog_response(&bytes)
 }
 
 /// TCP connect timing for probing a provider endpoint. Returns elapsed
@@ -234,6 +248,15 @@ pub fn probe_target(base_url: &str) -> Option<(String, u16)> {
 /// Parse model IDs from a `/v1/models` JSON payload (`{data:[{id}]}`,
 /// `{models:[...]}`, or a top-level array), preserving order and deduplicating.
 pub fn parse_models_response(bytes: &[u8]) -> std::result::Result<Vec<String>, String> {
+    parse_models_catalog_response(bytes).map(|models| models.into_iter().map(|m| m.id).collect())
+}
+
+/// Parse models and their advertised limits from a `/v1/models` JSON payload
+/// (`{data:[{id}]}`, `{models:[...]}`, or a top-level array), preserving order
+/// and deduplicating by model ID.
+pub fn parse_models_catalog_response(
+    bytes: &[u8],
+) -> std::result::Result<Vec<ModelCatalogEntry>, String> {
     let value: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|e| format!("invalid JSON: {e}"))?;
 
@@ -245,7 +268,7 @@ pub fn parse_models_response(bytes: &[u8]) -> std::result::Result<Vec<String>, S
         .ok_or_else(|| "missing models array in response".to_string())?;
 
     let mut seen = std::collections::HashSet::new();
-    let mut ids = Vec::new();
+    let mut models = Vec::new();
     for item in items {
         let id = item
             .as_str()
@@ -253,9 +276,52 @@ pub fn parse_models_response(bytes: &[u8]) -> std::result::Result<Vec<String>, S
             .or_else(|| item.get("name").and_then(|v| v.as_str()));
         if let Some(id) = id.map(str::trim).filter(|s| !s.is_empty()) {
             if seen.insert(id.to_string()) {
-                ids.push(id.to_string());
+                let context_window = first_positive_u32(
+                    item,
+                    &[
+                        "/max_input_tokens",
+                        "/context_window",
+                        "/context_length",
+                        "/max_context_length",
+                        "/max_model_len",
+                        "/input_token_limit",
+                        "/top_provider/context_length",
+                    ],
+                );
+                let max_output_tokens = first_positive_u32(
+                    item,
+                    &[
+                        "/max_output_tokens",
+                        "/max_completion_tokens",
+                        "/output_token_limit",
+                        "/top_provider/max_completion_tokens",
+                    ],
+                );
+                models.push(ModelCatalogEntry {
+                    id: id.to_string(),
+                    context_window,
+                    max_output_tokens,
+                });
             }
         }
     }
-    Ok(ids)
+    Ok(models)
+}
+
+fn first_positive_u32(item: &serde_json::Value, pointers: &[&str]) -> Option<u32> {
+    pointers
+        .iter()
+        .find_map(|ptr| positive_u32(item.pointer(ptr)))
+}
+
+fn positive_u32(value: Option<&serde_json::Value>) -> Option<u32> {
+    let value = value?;
+    let raw = value
+        .as_u64()
+        .or_else(|| value.as_i64().filter(|n| *n > 0).map(|n| n as u64))
+        .or_else(|| value.as_str()?.trim().parse::<u64>().ok())?;
+    if raw == 0 {
+        return None;
+    }
+    u32::try_from(raw).ok()
 }

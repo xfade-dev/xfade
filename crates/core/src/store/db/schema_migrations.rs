@@ -25,7 +25,7 @@ fn ensure_column(
 
 impl Database {
     pub(super) fn migrate(&self) -> Result<()> {
-        let conn = self.conn();
+        let mut conn = self.conn();
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS providers (
                 tool TEXT NOT NULL,
@@ -341,12 +341,16 @@ impl Database {
                 ON model_overrides (tool, client_model);
 
             CREATE TABLE IF NOT EXISTS provider_catalog (
-                provider_id    TEXT NOT NULL,
-                model_id       TEXT NOT NULL,
-                context_window INTEGER,
-                capabilities   TEXT,
-                fetched_at     INTEGER NOT NULL,
-                PRIMARY KEY (provider_id, model_id)
+                tool              TEXT NOT NULL,
+                provider_id       TEXT NOT NULL,
+                base_url          TEXT NOT NULL,
+                protocol          TEXT NOT NULL,
+                model_id          TEXT NOT NULL,
+                context_window    INTEGER,
+                max_output_tokens INTEGER,
+                capabilities      TEXT,
+                fetched_at        INTEGER NOT NULL,
+                PRIMARY KEY (tool, provider_id, base_url, protocol, model_id)
             );
             CREATE INDEX IF NOT EXISTS idx_provider_catalog_provider
                 ON provider_catalog (provider_id, fetched_at);
@@ -367,6 +371,39 @@ impl Database {
                 applied_at TEXT NOT NULL
             );",
         )?;
+        let catalog_cols = table_columns(&conn, "provider_catalog")?;
+        ensure_column(
+            &conn,
+            &catalog_cols,
+            "max_output_tokens",
+            "ALTER TABLE provider_catalog ADD COLUMN max_output_tokens INTEGER",
+        )?;
+        if !catalog_cols.contains("tool") {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE provider_catalog_scoped (
+                    tool TEXT NOT NULL,
+                    provider_id TEXT NOT NULL,
+                    base_url TEXT NOT NULL,
+                    protocol TEXT NOT NULL,
+                    model_id TEXT NOT NULL,
+                    context_window INTEGER,
+                    max_output_tokens INTEGER,
+                    capabilities TEXT,
+                    fetched_at INTEGER NOT NULL,
+                    PRIMARY KEY (tool, provider_id, base_url, protocol, model_id)
+                );
+                INSERT INTO provider_catalog_scoped
+                    SELECT '', provider_id, '', '', model_id, context_window,
+                           max_output_tokens, capabilities, fetched_at
+                    FROM provider_catalog;
+                DROP TABLE provider_catalog;
+                ALTER TABLE provider_catalog_scoped RENAME TO provider_catalog;
+                CREATE INDEX idx_provider_catalog_provider
+                    ON provider_catalog (provider_id, fetched_at);",
+            )?;
+            tx.commit()?;
+        }
         drop(conn);
         self.migrate_tier_routing_v2()?;
         self.migrate_canonical_tool_ids()?;

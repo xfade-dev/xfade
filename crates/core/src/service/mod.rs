@@ -1,4 +1,6 @@
-use crate::adapters::{adapter_for, ToolAdapter};
+use crate::adapters::{
+    adapter_for, has_positive_u64, model_ids, native_model_entry, positive_extra_u32, ToolAdapter,
+};
 use crate::backup::{backup_file, list_backups, restore};
 use crate::error::{CoreError, Result};
 use crate::models::{Provider, ProviderProtocol, ToolKind};
@@ -689,6 +691,7 @@ impl Core {
 
         let p = self.patch_official_removal(tool, p)?;
         let p = self.patch_original_capture(tool, p)?;
+        let p = self.enrich_model_metadata(p)?;
 
         if p.is_official() {
             if let Err(e) = adapter.apply(&p, None) {
@@ -846,6 +849,130 @@ impl Core {
                 }
             }
         }
+        Ok(p)
+    }
+
+    pub fn enrich_model_metadata(&self, mut p: Provider) -> Result<Provider> {
+        let tool = p.tool;
+        if p.is_official()
+            || !matches!(
+                tool,
+                ToolKind::Pi
+                    | ToolKind::OhMyPi
+                    | ToolKind::OpenClaw
+                    | ToolKind::OpenCode
+                    | ToolKind::Cline
+                    | ToolKind::Codex
+            )
+        {
+            return Ok(p);
+        }
+        let rows = self.db.list_provider_model_catalog(&p)?;
+        let fallback_cw = positive_extra_u32(&p.extra, "context_window");
+        let fallback_max = positive_extra_u32(&p.extra, "max_tokens");
+        if rows.is_empty() && fallback_cw.is_none() && fallback_max.is_none() {
+            return Ok(p);
+        }
+        let ids = model_ids(&p.extra);
+        if ids.is_empty() {
+            return Ok(p);
+        }
+        let catalog: std::collections::HashMap<String, (Option<u32>, Option<u32>)> = rows
+            .into_iter()
+            .map(|r| (r.id, (r.context_window, r.max_output_tokens)))
+            .collect();
+        let mut extra = p.extra.as_object().cloned().unwrap_or_default();
+        let active_id = p
+            .extra
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| ids.first().map(String::as_str));
+
+        match tool {
+            ToolKind::Pi | ToolKind::OhMyPi | ToolKind::OpenClaw | ToolKind::Cline => {
+                let native = p.extra.get("models").and_then(|v| v.as_array());
+                let entries: Vec<serde_json::Value> = ids
+                    .iter()
+                    .map(|id| {
+                        let mut entry = native_model_entry(native, id)
+                            .filter(|v| v.is_object())
+                            .unwrap_or_else(|| serde_json::json!({ "id": id }));
+                        let obj = entry.as_object_mut().expect("entry is object");
+                        obj.entry("id".to_string())
+                            .or_insert_with(|| serde_json::json!(id));
+                        let (catalog_cw, catalog_max) =
+                            catalog.get(id).copied().unwrap_or_default();
+                        if let Some(cw) = catalog_cw.or(fallback_cw) {
+                            if !has_positive_u64(obj, "contextWindow") {
+                                obj.insert("contextWindow".to_string(), serde_json::json!(cw));
+                            }
+                        }
+                        if let Some(max_tokens) = catalog_max.or(fallback_max) {
+                            if !has_positive_u64(obj, "maxTokens") {
+                                obj.insert("maxTokens".to_string(), serde_json::json!(max_tokens));
+                            }
+                        }
+                        entry
+                    })
+                    .collect();
+                extra.insert("models".to_string(), serde_json::Value::Array(entries));
+            }
+            ToolKind::OpenCode => {
+                let mut models = p
+                    .extra
+                    .get("models")
+                    .and_then(|v| v.as_object())
+                    .cloned()
+                    .unwrap_or_default();
+                for id in &ids {
+                    let (catalog_cw, catalog_max) = catalog.get(id).copied().unwrap_or_default();
+                    let cw = catalog_cw.or(fallback_cw);
+                    let max_tokens = catalog_max.or(fallback_max);
+                    if cw.is_none() && max_tokens.is_none() {
+                        continue;
+                    }
+                    let entry = models
+                        .entry(id.clone())
+                        .or_insert_with(|| serde_json::json!({ "name": id }));
+                    if !entry.is_object() {
+                        *entry = serde_json::json!({ "name": id });
+                    }
+                    let obj = entry.as_object_mut().expect("entry is object");
+                    obj.entry("name".to_string())
+                        .or_insert_with(|| serde_json::json!(id));
+                    let limit = obj
+                        .entry("limit".to_string())
+                        .or_insert_with(|| serde_json::json!({}));
+                    if !limit.is_object() {
+                        *limit = serde_json::json!({});
+                    }
+                    let limit_obj = limit.as_object_mut().expect("limit is object");
+                    if let Some(cw) = cw {
+                        if !has_positive_u64(limit_obj, "context") {
+                            limit_obj.insert("context".to_string(), serde_json::json!(cw));
+                        }
+                    }
+                    if let Some(max_tokens) = max_tokens {
+                        if !has_positive_u64(limit_obj, "output") {
+                            limit_obj.insert("output".to_string(), serde_json::json!(max_tokens));
+                        }
+                    }
+                }
+                extra.insert("models".to_string(), serde_json::Value::Object(models));
+            }
+            ToolKind::Codex if fallback_cw.is_none() => {
+                if let Some(active) = active_id {
+                    if let Some((Some(cw), _)) = catalog.get(active).copied() {
+                        extra.insert("context_window".to_string(), serde_json::json!(cw));
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        p.extra = serde_json::Value::Object(extra);
         Ok(p)
     }
 
