@@ -2,6 +2,21 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## v0.22.1 — 2026-12-28
+
+### Desktop GUI Palette & State-Highlight Polish
+- **feat(gui)**: Brightened the light-mode accent palette to `#007e8e` (hover `#006976`, soft `#e6f6f8`, ink `#005f6c`), introduced `--accent-border` tokens for light/dark themes, and switched `Reset to auto` actions to `--accent-ink`.
+- **fix(gui)**: Synchronized active highlight states across the sidebar (`Layout`), `SegmentedControl` tabs, and `ProvidersPage` tool rail by adding ARIA/data state attributes (`aria-current`, `role="tablist"`/`tab`, `aria-selected`, `aria-pressed`, `data-active`), setting explicit `bg-transparent` on inactive buttons, and removing `transition-colors` lag. Replaced the fix-unmatched modal mode toggle in `ModelMapEditor` with `SegmentedControl`.
+- **feat(gui)**: Unified disabled button styling with dedicated `--bg-disabled`, `--ink-disabled`, and `--border-disabled` tokens at `opacity: 1` (plus `border: 1px solid transparent` on `.btn-primary` / `.btn-danger`) across all button tiers.
+- **feat(gui)**: Added `StatusDot` `tone="hollow"` and switched unprobed/uncataloged model cells in `ModelMapEditor` from amber dots to hollow rings with `aria-label="Not found in persisted catalog"`.
+- **feat(gui)**: Standardized 4-tier action hierarchy on `ProvidersPage`, `ModelMapEditor`, and `RoutesEditor` (demoted non-active `Switch` and `Save current` to `btn-secondary`, neutralized `Direct` to plain `btn-ghost`, and converted `Delete`/`Remove`/`Clear` to danger `btn-ghost` with disabled token styling).
+- **fix(gui)**: Added distinct React `key` props (`restart`, `stop`, `start`) on `ProxyPage` header action buttons and `ariaLabel="Proxy sections"` on its `SegmentedControl`.
+- **fix(gui)**: Prevented `ProvidersPage` provider IDs from wrapping (`min-w-[150px] whitespace-nowrap` + `title={p.id}`) and tuned responsive endpoint truncation (`max-w-[210px] xl:max-w-[260px]`).
+- **test(gui)**: Added `crates/gui/src/palette.test.tsx` covering palette tokens, active states, disabled states, action tiers, and column/key fixes.
+
+### Release CI
+- **ci(release)**: Updated the release workflow to run `homebrew-tap` whenever the `release` job succeeds.
+
 ## v0.22.0 — 2026-12-28
 
 ### Model Combo Profiles & Multi-Window Isolation
