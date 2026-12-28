@@ -630,6 +630,139 @@ fn test_model_map_profiles_and_batch_apply() {
 }
 
 #[test]
+fn model_map_profile_snapshots_and_switches_full_bundle() {
+    use crate::model_alias::{RouteSource, Tier};
+
+    let db = Database::open_memory().unwrap();
+    db.set_model_mapping("sonnet", "ds", "deepseek-chat")
+        .unwrap();
+    db.upsert_tier_route(
+        "claude",
+        Tier::Flagship,
+        "ds",
+        "deepseek-reasoner",
+        Some(1),
+        Some(100),
+        RouteSource::Manual,
+    )
+    .unwrap();
+    db.upsert_tier_route(
+        "*",
+        Tier::Balanced,
+        "glm",
+        "glm-5",
+        None,
+        None,
+        RouteSource::Preset,
+    )
+    .unwrap();
+    db.upsert_model_override(
+        "pi",
+        "opus",
+        "ds",
+        "deepseek-reasoner",
+        Some(1),
+        RouteSource::Manual,
+    )
+    .unwrap();
+
+    db.save_model_map_profile("heavy", "Full combo", None)
+        .unwrap();
+    let saved = db.get_model_map_profile("heavy").unwrap().unwrap();
+    let bundle = saved.bundle.as_ref().expect("bundle should be persisted");
+    assert_eq!(bundle.tier_routes.len(), 2);
+    assert_eq!(bundle.model_overrides.len(), 1);
+
+    // Mutate all three tables to a completely different combo.
+    db.apply_model_mappings_batch(&[("sonnet".into(), "glm".into(), "glm-4.5".into())], true)
+        .unwrap();
+    db.conn().execute("DELETE FROM tier_routes", []).unwrap();
+    db.conn()
+        .execute("DELETE FROM model_overrides", [])
+        .unwrap();
+    db.upsert_tier_route(
+        "claude",
+        Tier::Fast,
+        "glm",
+        "glm-air",
+        None,
+        None,
+        RouteSource::Manual,
+    )
+    .unwrap();
+    db.upsert_model_override("codex", "fast", "glm", "glm-air", None, RouteSource::Manual)
+        .unwrap();
+
+    // Merge (replace=false) keeps unrelated rows while restoring heavy's rows.
+    db.switch_model_map_profile("heavy", false).unwrap();
+    assert_eq!(db.list_tier_routes(None).unwrap().len(), 3);
+    assert_eq!(db.list_model_overrides(None).unwrap().len(), 2);
+    assert_eq!(db.get_model_mappings().unwrap()["sonnet"]["glm"], "glm-4.5");
+    assert_eq!(
+        db.get_model_mappings().unwrap()["sonnet"]["ds"],
+        "deepseek-chat"
+    );
+
+    // Replace (replace=true) restores the exact heavy bundle.
+    db.switch_model_map_profile("heavy", true).unwrap();
+    let tiers = db.list_tier_routes(None).unwrap();
+    assert_eq!(tiers.len(), 2);
+    assert!(tiers.iter().any(|r| r.tool == "claude"
+        && r.tier == Tier::Flagship
+        && r.upstream_model == "deepseek-reasoner"));
+    assert!(tiers
+        .iter()
+        .any(|r| r.tool == "*" && r.tier == Tier::Balanced && r.upstream_model == "glm-5"));
+    let overrides = db.list_model_overrides(None).unwrap();
+    assert_eq!(overrides.len(), 1);
+    assert_eq!(overrides[0].tool, "pi");
+    assert_eq!(overrides[0].client_model, "opus");
+    assert_eq!(overrides[0].upstream_model, "deepseek-reasoner");
+    let maps = db.get_model_mappings().unwrap();
+    assert_eq!(maps.len(), 1);
+    assert_eq!(maps["sonnet"]["ds"], "deepseek-chat");
+}
+
+#[test]
+fn legacy_model_map_profile_without_bundle_preserves_tiers_and_overrides() {
+    use crate::model_alias::{RouteSource, Tier};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.db");
+    let db = Database::open(&path).unwrap();
+    db.conn()
+        .execute(
+            "INSERT INTO model_map_profiles (name, description, mappings_json, is_active, updated_at)
+             VALUES ('legacy', 'Old row', '{\"sonnet\":{\"ds\":\"deepseek-chat\"}}', 0, '2026-11-29T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+    db.upsert_tier_route(
+        "claude",
+        Tier::Flagship,
+        "glm",
+        "glm-5",
+        None,
+        None,
+        RouteSource::Manual,
+    )
+    .unwrap();
+    db.upsert_model_override("pi", "opus", "glm", "glm-5", None, RouteSource::Manual)
+        .unwrap();
+
+    let p = db.get_model_map_profile("legacy").unwrap().unwrap();
+    assert!(p.bundle.is_none());
+
+    db.switch_model_map_profile("legacy", true).unwrap();
+    assert_eq!(
+        db.get_model_mappings().unwrap()["sonnet"]["ds"],
+        "deepseek-chat"
+    );
+    assert_eq!(db.list_tier_routes(None).unwrap().len(), 1);
+    assert_eq!(db.list_model_overrides(None).unwrap().len(), 1);
+}
+
+#[test]
 fn same_id_allowed_across_tools() {
     let db = Database::open_memory().unwrap();
     db.upsert(&sample("kimi", ToolKind::Codex)).unwrap();
