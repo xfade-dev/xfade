@@ -125,12 +125,15 @@ pub(crate) enum Cmd {
         #[arg(long)]
         direct: bool,
     },
-    /// Run a tool CLI with a provider injected via env vars (claude / aider only, no config changes; shorthand: `xfade claude <name>`)
+    /// Run a tool CLI with a provider injected via env vars (no config changes; shorthand: `xfade claude <name>`)
     Run {
         /// Provider name (as shown in `xfade ls`)
         name: String,
         #[arg(long)]
         tool: Option<ToolKind>,
+        /// Bind this window to a saved model map profile via a scoped local gateway token (or set XFADE_PROFILE)
+        #[arg(long)]
+        profile: Option<String>,
         /// Arguments after `--` are passed to the tool itself
         #[arg(last = true)]
         args: Vec<String>,
@@ -353,6 +356,9 @@ pub(crate) struct RunOpts {
     /// Bypass the local gateway and inject the raw upstream key (legacy)
     #[arg(long)]
     pub(crate) direct: bool,
+    /// Bind this window to a saved model map profile via a scoped local gateway token (or set XFADE_PROFILE)
+    #[arg(long)]
+    pub(crate) profile: Option<String>,
     /// Capture and copy handover context from the previous session into clipboard
     #[arg(long)]
     pub(crate) handover: bool,
