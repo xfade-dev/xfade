@@ -96,6 +96,14 @@ impl Database {
                 created_at_secs INTEGER NOT NULL,
                 last_used_secs INTEGER
             );
+            CREATE TABLE IF NOT EXISTS profile_tokens (
+                token TEXT PRIMARY KEY,
+                tool TEXT NOT NULL,
+                profile TEXT NOT NULL,
+                created_at_secs INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_profile_tokens_profile
+                ON profile_tokens (profile);
             CREATE TABLE IF NOT EXISTS tool_routes (
                 tool TEXT PRIMARY KEY,
                 routes TEXT NOT NULL,
@@ -138,6 +146,7 @@ impl Database {
                 name TEXT PRIMARY KEY,
                 description TEXT NOT NULL DEFAULT '',
                 mappings_json TEXT NOT NULL,
+                bundle_json TEXT,
                 is_active INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL
             );
@@ -377,6 +386,13 @@ impl Database {
             &catalog_cols,
             "max_output_tokens",
             "ALTER TABLE provider_catalog ADD COLUMN max_output_tokens INTEGER",
+        )?;
+        let profile_cols = table_columns(&conn, "model_map_profiles")?;
+        ensure_column(
+            &conn,
+            &profile_cols,
+            "bundle_json",
+            "ALTER TABLE model_map_profiles ADD COLUMN bundle_json TEXT",
         )?;
         if !catalog_cols.contains("tool") {
             let tx = conn.transaction()?;

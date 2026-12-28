@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::error::Result;
 use crate::model_alias::Tier;
-use crate::models::{Provider, ToolKind};
+use crate::models::{ModelMapProfile, Provider, ToolKind};
 use crate::store::db::{
     Database, ModelOverrideRow, ModelRoute, ModelRoutes, ProviderModelMap, RoutesConfig,
     TierRouteRow,
@@ -22,6 +22,7 @@ pub struct RoutingState {
     pub route_models: BTreeMap<String, String>,
     pub legacy_model_mappings: BTreeMap<String, ProviderModelMap>,
     pub model_routes: ModelRoutes,
+    pub profiles: HashMap<String, ModelMapProfile>,
     pub smart_enabled: bool,
     pub failover_4xx: bool,
     pub models_merge: bool,
@@ -78,6 +79,12 @@ impl RoutingState {
         let route_models = db.get_route_models().unwrap_or_default();
         let legacy_model_mappings = db.get_model_mappings().unwrap_or_default();
         let model_routes = db.get_model_routes().unwrap_or_default();
+        let profiles: HashMap<String, ModelMapProfile> = db
+            .list_model_map_profiles()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| (p.name.clone(), p))
+            .collect();
         let smart_enabled = db.smart_enabled().unwrap_or(false);
         let failover_4xx = db.get_failover_4xx().unwrap_or(false);
         let models_merge = db.models_merge_enabled().unwrap_or(false);
@@ -94,6 +101,7 @@ impl RoutingState {
             route_models,
             legacy_model_mappings,
             model_routes,
+            profiles,
             smart_enabled,
             failover_4xx,
             models_merge,
@@ -114,6 +122,75 @@ impl RoutingState {
 
     pub fn model_route_for(&self, model: &str) -> Option<&ModelRoute> {
         self.model_routes.get(model)
+    }
+
+    /// Return a request-scoped overlay of this [`RoutingState`] with the named
+    /// profile's `mappings` (and optional `tier_routes` / `model_overrides` bundle)
+    /// applied. Never mutates `self` or SQLite.
+    pub fn with_profile_override(&self, name: &str) -> Option<RoutingState> {
+        let profile = self.profiles.get(name.trim())?;
+        let mut overlaid = self.clone();
+        overlaid.legacy_model_mappings = profile.mappings.clone();
+        if let Some(bundle) = &profile.bundle {
+            let mut tier_routes: HashMap<(String, Tier), Vec<TierRouteRow>> = HashMap::new();
+            for row in &bundle.tier_routes {
+                tier_routes
+                    .entry((row.tool.clone(), row.tier))
+                    .or_default()
+                    .push(row.clone());
+            }
+            let mut overrides: HashMap<(String, String), Vec<ModelOverrideRow>> = HashMap::new();
+            for row in &bundle.model_overrides {
+                overrides
+                    .entry((row.tool.clone(), row.client_model.clone()))
+                    .or_default()
+                    .push(row.clone());
+            }
+            overlaid.tier_routes = tier_routes;
+            overlaid.overrides = overrides;
+        }
+        Some(overlaid)
+    }
+
+    /// Resolve a default model alias/selector for bare `combo/<profile>` requests
+    /// that omit `:<model>`. Tier rows return the canonical tier selector
+    /// (`flagship`/`balanced`/`fast`/`aux`) rather than `upstream_model`, so
+    /// re-normalization always preserves the selected tier instead of
+    /// re-classifying a smaller upstream model name into the wrong tier.
+    pub fn default_model_for_profile(
+        &self,
+        name: &str,
+        client_tool: Option<ToolKind>,
+    ) -> Option<String> {
+        let profile = self.profiles.get(name.trim())?;
+        if let Some(first_alias) = profile.mappings.keys().next() {
+            return Some(first_alias.clone());
+        }
+        if let Some(bundle) = &profile.bundle {
+            if let Some(ov) = client_tool
+                .and_then(|t| bundle.model_overrides.iter().find(|r| r.tool == t.as_str()))
+                .or_else(|| bundle.model_overrides.iter().find(|r| r.tool == "*"))
+                .or_else(|| bundle.model_overrides.first())
+            {
+                return Some(ov.client_model.clone());
+            }
+            for tier in [Tier::Flagship, Tier::Balanced, Tier::Fast, Tier::Aux] {
+                let matched = client_tool.is_some_and(|t| {
+                    bundle
+                        .tier_routes
+                        .iter()
+                        .any(|r| r.tool == t.as_str() && r.tier == tier)
+                }) || bundle
+                    .tier_routes
+                    .iter()
+                    .any(|r| r.tool == "*" && r.tier == tier)
+                    || bundle.tier_routes.iter().any(|r| r.tier == tier);
+                if matched {
+                    return Some(tier.as_str().to_string());
+                }
+            }
+        }
+        None
     }
 
     pub fn get_overrides(&self, tool: &str, client_model: &str) -> &[ModelOverrideRow] {

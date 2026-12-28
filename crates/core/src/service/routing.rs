@@ -57,7 +57,19 @@ impl Core {
         raw_model: &str,
         runtime: Option<&RuntimeSnapshot>,
     ) -> Result<crate::router::execution::ExplainResult> {
-        self.explain_route_inner(tool, raw_model, runtime, None)
+        self.explain_route_inner(tool, raw_model, runtime, None, None)
+    }
+
+    /// Evaluate route resolution under a specific saved profile overlay without
+    /// modifying active global tables.
+    pub fn explain_route_with_profile(
+        &self,
+        tool: &str,
+        raw_model: &str,
+        runtime: Option<&RuntimeSnapshot>,
+        profile: &str,
+    ) -> Result<crate::router::execution::ExplainResult> {
+        self.explain_route_inner(tool, raw_model, runtime, None, Some(profile))
     }
 
     /// Evaluate route resolution against an unsaved draft route list and
@@ -80,6 +92,7 @@ impl Core {
                 route_models: draft_route_models,
                 model_override: draft_model_override,
             }),
+            None,
         )
     }
 
@@ -89,10 +102,23 @@ impl Core {
         raw_model: &str,
         runtime: Option<&RuntimeSnapshot>,
         draft: Option<ExplainDraft<'_>>,
+        profile: Option<&str>,
     ) -> Result<crate::router::execution::ExplainResult> {
         let canon = Self::canonical_tool_str(tool);
         let parsed_tool = ToolKind::ALL.into_iter().find(|k| k.as_str() == canon);
-        let state = std::sync::Arc::new(crate::router::state::RoutingState::load(&self.db)?);
+        let base_state = crate::router::state::RoutingState::load(&self.db)?;
+        let state = match profile {
+            Some(name) => {
+                let overlaid = base_state.with_profile_override(name).ok_or_else(|| {
+                    CoreError::ConfigParse {
+                        path: "model_map_profile".into(),
+                        msg: format!("profile '{name}' not found"),
+                    }
+                })?;
+                std::sync::Arc::new(overlaid)
+            }
+            None => std::sync::Arc::new(base_state),
+        };
         let (saved_routes, saved_override, _target_protocol) = state
             .effective_routes_for_tool(parsed_tool)
             .cloned()

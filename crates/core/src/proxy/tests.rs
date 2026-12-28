@@ -3842,3 +3842,414 @@ async fn failover_on_422_budget_exceeded_when_failover_4xx_enabled() {
     assert_eq!(up1.call_count().await, 1);
     assert_eq!(up2.call_count().await, 1);
 }
+
+#[tokio::test]
+async fn proxy_combo_prefix_routes_without_mutating_global_state() {
+    use crate::model_alias::RouteSource;
+
+    let dir = tempfile::tempdir().unwrap();
+    let up_a = MockUpstream::spawn().await;
+    let up_b = MockUpstream::spawn().await;
+    let core = test_core(&dir, &[]);
+    core.add_provider(
+        crate::models::Provider::new("pa", crate::models::ToolKind::Codex, Some(up_a.url())),
+        Some("ka"),
+    )
+    .unwrap();
+    core.add_provider(
+        crate::models::Provider::new("pb", crate::models::ToolKind::Codex, Some(up_b.url())),
+        Some("kb"),
+    )
+    .unwrap();
+    core.db()
+        .set_routes(&["pa".into(), "pb".into()], None, "chat")
+        .unwrap();
+
+    // Save profile "daily" -> alias routes to pa.
+    core.db()
+        .set_model_mapping("alias", "pa", "model-daily")
+        .unwrap();
+    core.db()
+        .upsert_model_override(
+            "*",
+            "alias",
+            "pa",
+            "model-daily",
+            Some(1),
+            RouteSource::Manual,
+        )
+        .unwrap();
+    core.db()
+        .save_model_map_profile("daily", "daily combo", None)
+        .unwrap();
+    // Save profile "heavy" -> alias routes to pb.
+    core.db().clear_model_mappings().unwrap();
+    core.db().delete_model_override("*", "alias", "pa").unwrap();
+    core.db()
+        .set_model_mapping("alias", "pb", "model-heavy")
+        .unwrap();
+    core.db()
+        .upsert_model_override(
+            "*",
+            "alias",
+            "pb",
+            "model-heavy",
+            Some(1),
+            RouteSource::Manual,
+        )
+        .unwrap();
+    core.db()
+        .save_model_map_profile("heavy", "heavy combo", None)
+        .unwrap();
+    // Clear global tables so only profile overlays supply routing rules.
+    core.db().clear_model_mappings().unwrap();
+    core.db().delete_model_override("*", "alias", "pb").unwrap();
+
+    let url = spawn_service(ProxyService::new(core.clone())).await;
+    up_a.respond_with(
+        200,
+        r#"{"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+    );
+    up_b.respond_with(
+        200,
+        r#"{"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+    );
+
+    let (s1, _) = http_post_json(
+        &url,
+        "/v1/chat/completions",
+        r#"{"model":"combo/daily:alias","messages":[{"role":"user","content":"a"}]}"#,
+        "Bearer x",
+    )
+    .await;
+    let (s2, _) = http_post_json(
+        &url,
+        "/v1/chat/completions",
+        r#"{"model":"combo/heavy:alias","messages":[{"role":"user","content":"b"}]}"#,
+        "Bearer x",
+    )
+    .await;
+    assert_eq!(s1, 200);
+    assert_eq!(s2, 200);
+    assert_eq!(up_a.call_count().await, 1);
+    assert_eq!(up_b.call_count().await, 1);
+    assert!(core.db().get_model_mappings().unwrap().is_empty());
+    assert!(core.db().list_model_overrides(None).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn proxy_combo_prefix_overrides_scoped_token_for_single_request() {
+    use crate::model_alias::RouteSource;
+
+    let dir = tempfile::tempdir().unwrap();
+    let up_a = MockUpstream::spawn().await;
+    let up_b = MockUpstream::spawn().await;
+    let core = test_core(&dir, &[]);
+    core.add_provider(
+        crate::models::Provider::new("pa", crate::models::ToolKind::Codex, Some(up_a.url())),
+        Some("ka"),
+    )
+    .unwrap();
+    core.add_provider(
+        crate::models::Provider::new("pb", crate::models::ToolKind::Codex, Some(up_b.url())),
+        Some("kb"),
+    )
+    .unwrap();
+    core.db()
+        .set_routes(&["pa".into(), "pb".into()], None, "chat")
+        .unwrap();
+    core.db()
+        .set_model_mapping("alias", "pa", "model-daily")
+        .unwrap();
+    core.db()
+        .upsert_model_override(
+            "codex",
+            "alias",
+            "pa",
+            "model-daily",
+            Some(1),
+            RouteSource::Manual,
+        )
+        .unwrap();
+    core.db()
+        .save_model_map_profile("daily", "daily combo", None)
+        .unwrap();
+    core.db().clear_model_mappings().unwrap();
+    core.db()
+        .delete_model_override("codex", "alias", "pa")
+        .unwrap();
+    core.db()
+        .set_model_mapping("alias", "pb", "model-heavy")
+        .unwrap();
+    core.db()
+        .upsert_model_override(
+            "codex",
+            "alias",
+            "pb",
+            "model-heavy",
+            Some(1),
+            RouteSource::Manual,
+        )
+        .unwrap();
+    core.db()
+        .save_model_map_profile("heavy", "heavy combo", None)
+        .unwrap();
+    core.db().clear_model_mappings().unwrap();
+    core.db()
+        .delete_model_override("codex", "alias", "pb")
+        .unwrap();
+
+    let svc = ProxyService::new(core.clone());
+    let daily_tok = svc
+        .token_manager
+        .create_profile_token(crate::models::ToolKind::Codex, "daily")
+        .unwrap();
+    let url = spawn_service(svc).await;
+    up_a.respond_with(
+        200,
+        r#"{"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+    );
+    up_b.respond_with(
+        200,
+        r#"{"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+    );
+
+    let auth = format!("Bearer {daily_tok}");
+    let (s1, _) = http_post_json(
+        &url,
+        "/v1/chat/completions",
+        r#"{"model":"combo/heavy:alias","messages":[{"role":"user","content":"1"}]}"#,
+        &auth,
+    )
+    .await;
+    let (s2, _) = http_post_json(
+        &url,
+        "/v1/chat/completions",
+        r#"{"model":"alias","messages":[{"role":"user","content":"2"}]}"#,
+        &auth,
+    )
+    .await;
+    assert_eq!(s1, 200);
+    assert_eq!(s2, 200);
+    assert_eq!(up_b.call_count().await, 1);
+    assert_eq!(up_a.call_count().await, 1);
+}
+
+#[tokio::test]
+async fn proxy_unknown_or_deleted_profile_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let up = MockUpstream::spawn().await;
+    let core = test_core(&dir, &[]);
+    core.add_provider(
+        crate::models::Provider::new("pa", crate::models::ToolKind::Codex, Some(up.url())),
+        Some("ka"),
+    )
+    .unwrap();
+    core.db().set_routes(&["pa".into()], None, "chat").unwrap();
+    core.db().set_model_mapping("alias", "pa", "m1").unwrap();
+    core.db()
+        .save_model_map_profile("gone", "temp", None)
+        .unwrap();
+
+    let svc = ProxyService::new(core.clone());
+    let stale_tok = svc
+        .token_manager
+        .create_profile_token(crate::models::ToolKind::Codex, "gone")
+        .unwrap();
+    // Simulate deleting the profile while a window still holds a stale scoped token.
+    core.db().delete_model_map_profile("gone").unwrap();
+    core.db()
+        .upsert_profile_token(&stale_tok, "codex", "gone", 0)
+        .unwrap();
+    let url = spawn_service(svc).await;
+
+    let (s_unknown, body_unknown) = http_post_json(
+        &url,
+        "/v1/chat/completions",
+        r#"{"model":"combo/missing","messages":[{"role":"user","content":"hi"}]}"#,
+        "Bearer x",
+    )
+    .await;
+    assert_eq!(s_unknown, 400);
+    assert!(body_unknown.contains("unknown_profile"), "{body_unknown}");
+
+    let (s_deleted, body_deleted) = http_post_json(
+        &url,
+        "/v1/chat/completions",
+        r#"{"model":"alias","messages":[{"role":"user","content":"hi"}]}"#,
+        &format!("Bearer {stale_tok}"),
+    )
+    .await;
+    assert_eq!(s_deleted, 404);
+    assert!(body_deleted.contains("profile_not_found"), "{body_deleted}");
+    assert_eq!(up.call_count().await, 0);
+}
+
+#[tokio::test]
+async fn proxy_combo_prefix_strips_prefix_on_passthrough() {
+    let dir = tempfile::tempdir().unwrap();
+    let up = MockUpstream::spawn().await;
+    let core = test_core(&dir, &[]);
+    core.add_provider(
+        crate::models::Provider::new("pa", crate::models::ToolKind::Codex, Some(up.url())),
+        Some("ka"),
+    )
+    .unwrap();
+    core.db().set_routes(&["pa".into()], None, "chat").unwrap();
+    core.db()
+        .save_model_map_profile("empty-pass", "no overrides", None)
+        .unwrap();
+
+    let url = spawn_service(ProxyService::new(core)).await;
+    up.respond_with(
+        200,
+        r#"{"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+    );
+
+    let (status, _) = http_post_json(
+        &url,
+        "/v1/chat/completions",
+        r#"{"model":"combo/empty-pass:plain-model","messages":[{"role":"user","content":"hi"}]}"#,
+        "Bearer x",
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(up.call_count().await, 1);
+    let recorded = up.last_request().await;
+    let req_json: serde_json::Value = serde_json::from_str(&recorded.body).unwrap();
+    assert_eq!(req_json["model"], "plain-model");
+}
+
+#[tokio::test]
+async fn proxy_bare_combo_preserves_tier_when_upstream_model_looks_smaller() {
+    use crate::model_alias::{RouteSource, Tier};
+
+    let dir = tempfile::tempdir().unwrap();
+    let up_a = MockUpstream::spawn().await;
+    let up_b = MockUpstream::spawn().await;
+    let core = test_core(&dir, &[]);
+    core.add_provider(
+        crate::models::Provider::new("pa", crate::models::ToolKind::Codex, Some(up_a.url())),
+        Some("ka"),
+    )
+    .unwrap();
+    core.add_provider(
+        crate::models::Provider::new("pb", crate::models::ToolKind::Codex, Some(up_b.url())),
+        Some("kb"),
+    )
+    .unwrap();
+    core.db()
+        .set_routes(&["pa".into(), "pb".into()], None, "chat")
+        .unwrap();
+    // Flagship tier deliberately points to a model name that heuristics classify as Fast.
+    core.db()
+        .upsert_tier_route(
+            "*",
+            Tier::Flagship,
+            "pb",
+            "gpt-5-mini",
+            Some(1),
+            None,
+            RouteSource::Manual,
+        )
+        .unwrap();
+    core.db()
+        .save_model_map_profile("flagship-mini", "tier test", None)
+        .unwrap();
+    core.db()
+        .delete_tier_route("*", Tier::Flagship, "pb")
+        .unwrap();
+
+    let url = spawn_service(ProxyService::new(core)).await;
+    up_a.respond_with(
+        200,
+        r#"{"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+    );
+    up_b.respond_with(
+        200,
+        r#"{"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+    );
+
+    let (status, _) = http_post_json(
+        &url,
+        "/v1/chat/completions",
+        r#"{"model":"combo/flagship-mini","messages":[{"role":"user","content":"hi"}]}"#,
+        "Bearer x",
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(up_a.call_count().await, 0);
+    assert_eq!(up_b.call_count().await, 1);
+    let recorded = up_b.last_request().await;
+    let req_json: serde_json::Value = serde_json::from_str(&recorded.body).unwrap();
+    assert_eq!(req_json["model"], "gpt-5-mini");
+}
+
+#[tokio::test]
+async fn proxy_gemini_combo_keeps_explicit_model_and_clean_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let up = MockUpstream::spawn().await;
+    let core = test_core(&dir, &[]);
+    let mut gem = crate::models::Provider::new("gem", crate::models::ToolKind::Agy, Some(up.url()));
+    gem.protocol = crate::models::ProviderProtocol::Gemini;
+    core.add_provider(gem, Some("kg")).unwrap();
+    core.db()
+        .set_routes(&["gem".into()], None, "gemini")
+        .unwrap();
+    core.db()
+        .save_model_map_profile("empty", "empty profile", None)
+        .unwrap();
+
+    let url = spawn_service(ProxyService::new(core)).await;
+    up.respond_with(
+        200,
+        r#"{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}"#,
+    );
+
+    let (status, body) = http_post_json(
+        &url,
+        "/v1beta/models/combo/empty:gemini-custom:generateContent",
+        r#"{"contents":[{"parts":[{"text":"hi"}]}]}"#,
+        "Bearer x",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let recorded = up.last_request().await;
+    assert_eq!(
+        recorded.path,
+        "/v1beta/models/gemini-custom:generateContent"
+    );
+    let req_json: serde_json::Value = serde_json::from_str(&recorded.body).unwrap();
+    assert!(req_json.get("model").is_none(), "{req_json}");
+}
+
+#[tokio::test]
+async fn proxy_malformed_combo_fails_closed_locally() {
+    let dir = tempfile::tempdir().unwrap();
+    let up = MockUpstream::spawn().await;
+    let core = test_core(&dir, &[]);
+    core.add_provider(
+        crate::models::Provider::new("pa", crate::models::ToolKind::Codex, Some(up.url())),
+        Some("ka"),
+    )
+    .unwrap();
+    core.db().set_routes(&["pa".into()], None, "chat").unwrap();
+
+    let url = spawn_service(ProxyService::new(core)).await;
+    for bad in ["combo/", "combo/missing:", "combo/:opus"] {
+        let (status, body) = http_post_json(
+            &url,
+            "/v1/chat/completions",
+            &serde_json::json!({
+                "model": bad,
+                "messages": [{"role": "user", "content": "hi"}]
+            })
+            .to_string(),
+            "Bearer x",
+        )
+        .await;
+        assert_eq!(status, 400, "{bad}: {body}");
+        assert!(body.contains("invalid_combo_model"), "{bad}: {body}");
+    }
+    assert_eq!(up.call_count().await, 0);
+}

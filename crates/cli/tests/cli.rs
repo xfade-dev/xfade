@@ -980,6 +980,219 @@ fn opencode_run_and_instant_launch_inject_catalog_limits_without_writing_config(
 }
 
 #[test]
+fn run_with_profile_rejects_unknown_profile() {
+    let home = tempfile::tempdir().unwrap();
+    xfade(home.path())
+        .args([
+            "add",
+            "--tool",
+            "codex",
+            "office",
+            "--base-url",
+            "https://gw.example/v1",
+            "--key",
+            "test",
+        ])
+        .assert()
+        .success();
+
+    xfade(home.path())
+        .args(["run", "--tool", "codex", "office", "--profile", "missing"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("not found"));
+
+    xfade(home.path())
+        .args(["codex", "office", "--direct", "--profile", "missing"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "cannot be combined with --direct",
+        ));
+
+    xfade(home.path())
+        .args([
+            "codex",
+            "office",
+            "--profile",
+            "missing",
+            "--base-url",
+            "https://other.example/v1",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "cannot be combined with --base-url",
+        ));
+
+    xfade(home.path())
+        .args([
+            "codex",
+            "office",
+            "--profile",
+            "missing",
+            "--key",
+            "override",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "cannot be combined with --base-url",
+        ));
+
+    xfade(home.path())
+        .args([
+            "codex",
+            "office",
+            "--profile",
+            "missing",
+            "--key-env",
+            "SOME_KEY",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "cannot be combined with --base-url",
+        ));
+}
+
+#[test]
+fn model_map_profile_ls_shows_bundle_counts() {
+    use xfade_core::{
+        model_alias::{RouteSource, Tier},
+        store::db::Database,
+    };
+
+    let home = tempfile::tempdir().unwrap();
+    let db = Database::open(&home.path().join(".xfade-data/xfade.db")).unwrap();
+    db.set_model_mapping("sonnet", "pa", "model-a").unwrap();
+    db.upsert_tier_route(
+        "codex",
+        Tier::Flagship,
+        "pa",
+        "model-a",
+        Some(1),
+        None,
+        RouteSource::Manual,
+    )
+    .unwrap();
+    db.upsert_tier_route(
+        "codex",
+        Tier::Fast,
+        "pa",
+        "model-fast",
+        Some(1),
+        None,
+        RouteSource::Manual,
+    )
+    .unwrap();
+    db.upsert_model_override(
+        "codex",
+        "opus",
+        "pa",
+        "model-a",
+        Some(1),
+        RouteSource::Manual,
+    )
+    .unwrap();
+    db.save_model_map_profile("heavy", "Full combo", None)
+        .unwrap();
+    drop(db);
+
+    xfade(home.path())
+        .args(["model-map", "profile", "ls"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("RULES (M/T/O)"))
+        .stdout(predicates::str::contains("heavy"))
+        .stdout(predicates::str::contains("1/2/1"));
+}
+
+#[test]
+#[cfg(unix)]
+fn run_with_profile_injects_scoped_gateway_token_and_leaves_config_untouched() {
+    use xfade_core::store::db::Database;
+
+    let home = tempfile::tempdir().unwrap();
+    xfade(home.path())
+        .args([
+            "add",
+            "--tool",
+            "codex",
+            "office",
+            "--base-url",
+            "https://gw.example/v1",
+            "--key",
+            "test",
+            "--set",
+            "model=alias",
+        ])
+        .assert()
+        .success();
+
+    let db = Database::open(&home.path().join(".xfade-data/xfade.db")).unwrap();
+    db.set_model_mapping("alias", "office", "model-heavy")
+        .unwrap();
+    db.save_model_map_profile("heavy", "Heavy combo", None)
+        .unwrap();
+    drop(db);
+
+    // Pre-start a loopback listener on a free port and point daemon config at it
+    // so `ensure_gateway_running` sees it alive without spawning a background daemon.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let data_dir = home.path().join(".xfade-data");
+    fs::write(
+        data_dir.join("daemon.json"),
+        serde_json::json!({
+            "port": port,
+            "pid": std::process::id()
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let config = home.path().join(".codex/config.toml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let original = "model_context_window = 42\n";
+    fs::write(&config, original).unwrap();
+
+    let bin_dir = home.path().join("bin");
+    let dump = home.path().join("codex-env.txt");
+    install_env_capturing_bin(&bin_dir, "codex", &dump);
+
+    for args in [
+        vec!["run", "--tool", "codex", "office", "--profile", "heavy"],
+        vec!["codex", "office", "--profile", "heavy"],
+    ] {
+        let _ = fs::remove_file(&dump);
+        xfade(home.path())
+            .env("PATH", &bin_dir)
+            .env("OPENAI_API_KEY", "parent-openai-secret")
+            .env("ANTHROPIC_API_KEY", "parent-anthropic-secret")
+            .args(args)
+            .assert()
+            .success();
+
+        let env = fs::read_to_string(&dump).unwrap();
+        assert!(
+            env.contains("XFADE_CODEX_KEY=xfade-prof-codex-"),
+            "expected profile-scoped token in child env:\n{env}"
+        );
+        assert!(
+            !env.contains("parent-openai-secret"),
+            "parent OPENAI_API_KEY leaked into child env:\n{env}"
+        );
+        assert!(
+            !env.contains("parent-anthropic-secret"),
+            "parent ANTHROPIC_API_KEY leaked into child env:\n{env}"
+        );
+        assert_eq!(fs::read_to_string(&config).unwrap(), original);
+    }
+    drop(listener);
+}
+
+#[test]
 fn instant_config_file_tool_points_to_use() {
     let home = tempfile::tempdir().unwrap();
     // codex/opencode have a verified injection contract (launch.rs) and pass

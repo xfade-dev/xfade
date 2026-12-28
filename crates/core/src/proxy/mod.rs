@@ -16,7 +16,7 @@ pub mod usage;
 mod auth;
 pub mod status;
 
-pub use auth::ClientIdentity;
+pub use auth::{ClientIdentity, ProfileOverride};
 pub use circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitState};
 pub use pricing_sync::{sync_pricing_catalog, SyncStats, DEFAULT_OPENROUTER_MODELS_URL};
 
@@ -397,6 +397,7 @@ fn pinned_routing_state(provider: &crate::models::Provider) -> crate::router::st
         route_models: BTreeMap::new(),
         legacy_model_mappings: BTreeMap::new(),
         model_routes: BTreeMap::new(),
+        profiles: HashMap::new(),
         smart_enabled: false,
         failover_4xx: false,
         models_merge: false,

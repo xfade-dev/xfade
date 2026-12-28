@@ -72,7 +72,12 @@ pub(crate) fn run(cli: Cli) -> Result<(), CoreError> {
             }
             Ok(())
         }
-        Cmd::Run { name, tool, args } => cmd_run(&name, tool, &args),
+        Cmd::Run {
+            name,
+            tool,
+            profile,
+            args,
+        } => cmd_run(&name, tool, profile.as_deref(), &args),
         Cmd::Claude(o) => cmd_run_instant(ToolKind::ClaudeCode, o),
         Cmd::Codex(o) => cmd_run_instant(ToolKind::Codex, o),
         Cmd::OpenCode(o) => cmd_run_instant(ToolKind::OpenCode, o),

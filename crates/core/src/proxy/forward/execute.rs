@@ -1330,14 +1330,61 @@ pub(super) async fn forward_with_failover(
     headers: &HeaderMap,
     body: &[u8],
     parsed: Option<&serde_json::Value>,
-    model: Option<String>,
+    mut model: Option<String>,
     session_id: Option<&str>,
     client_tool: Option<ToolKind>,
+    profile_override: Option<&str>,
+    profile_from_combo: bool,
 ) -> Response {
     let start = Instant::now();
 
-    // Stage 1: resolve routes and providers from cached RoutingState.
-    let state = svc.routing_state();
+    // Stage 1: resolve routes and providers from cached RoutingState, applying
+    // any request- or token-scoped profile overlay without mutating the cache.
+    let base_state = svc.routing_state();
+    let state = match profile_override {
+        Some(prof_name) => match base_state.with_profile_override(prof_name) {
+            Some(overlaid) => {
+                if profile_from_combo && model.is_none() {
+                    match base_state.default_model_for_profile(prof_name, client_tool) {
+                        Some(default_m) => model = Some(default_m),
+                        None => {
+                            let body_json = serde_json::json!({
+                                "error": {
+                                    "code": "empty_profile",
+                                    "message": format!("profile '{prof_name}' has no rules; pass combo/{prof_name}:<model> or save mappings first"),
+                                }
+                            });
+                            return Response::builder()
+                                .status(StatusCode::BAD_REQUEST)
+                                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                                .body(Body::from(body_json.to_string()))
+                                .unwrap();
+                        }
+                    }
+                }
+                Arc::new(overlaid)
+            }
+            None => {
+                let (status, code) = if profile_from_combo {
+                    (StatusCode::BAD_REQUEST, "unknown_profile")
+                } else {
+                    (StatusCode::NOT_FOUND, "profile_not_found")
+                };
+                let body_json = serde_json::json!({
+                    "error": {
+                        "code": code,
+                        "message": format!("model map profile '{prof_name}' not found"),
+                    }
+                });
+                return Response::builder()
+                    .status(status)
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body_json.to_string()))
+                    .unwrap();
+            }
+        },
+        None => base_state,
+    };
     let ResolvedRoutes {
         routes,
         model_override,
@@ -1352,6 +1399,27 @@ pub(super) async fn forward_with_failover(
             return *resp;
         }
     };
+
+    // When `combo/<profile>[:<model>]` was stripped, rewrite the JSON body's
+    // `model` field only if it was already present (native Gemini bodies carry
+    // the model in the URL and reject an extra `model` field in JSON).
+    let rewritten_body: Option<Vec<u8>> = if profile_from_combo {
+        model.as_deref().and_then(|effective| {
+            let mut val = parsed?.clone();
+            let obj = val.as_object_mut()?;
+            if !obj.contains_key("model") {
+                return None;
+            }
+            if obj.get("model").and_then(|v| v.as_str()) == Some(effective) {
+                return None;
+            }
+            obj.insert("model".to_string(), serde_json::json!(effective));
+            serde_json::to_vec(&val).ok()
+        })
+    } else {
+        None
+    };
+    let effective_body = rewritten_body.as_deref().unwrap_or(body);
 
     // Stage 2: unified ExecutionPlan (Legacy router.plan + v2 matrix/override resolution).
     let router = svc.active_router(state.smart_enabled);
@@ -1432,7 +1500,7 @@ pub(super) async fn forward_with_failover(
         target_protocol: &target_protocol,
         model,
         headers,
-        original_body: body,
+        original_body: effective_body,
         is_stream,
         req_model: &req_model,
         start,

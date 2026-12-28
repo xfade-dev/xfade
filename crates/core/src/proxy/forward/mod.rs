@@ -1,7 +1,7 @@
 //! HTTP forward pipeline: routes resolution → body conversion → upstream
 //! request → streaming/non-streaming response handling → failover.
 
-use super::auth::ClientIdentity;
+use super::auth::{ClientIdentity, ProfileOverride};
 use super::circuit_breaker::CircuitBreaker;
 use super::robustness;
 use super::usage::Usage;
@@ -160,11 +160,13 @@ fn prepare_session(
 pub async fn handle(
     State(svc): State<Arc<ProxyService>>,
     identity: Option<axum::extract::Extension<ClientIdentity>>,
+    profile_ext: Option<axum::extract::Extension<ProfileOverride>>,
     uri: Uri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let client_tool = identity.map(|axum::extract::Extension(ClientIdentity(t))| t);
+    let token_profile = profile_ext.map(|axum::extract::Extension(ProfileOverride(p))| p);
     let endpoint = endpoint_from_path(uri.path());
     let mut body = body;
     // Parse the body once; model extraction and the session engine share it.
@@ -177,7 +179,10 @@ pub async fn handle(
             if endpoint == "gemini" || endpoint == "gemini_stream" {
                 uri.path()
                     .strip_prefix("/v1beta/models/")
-                    .and_then(|rest| rest.split(':').next())
+                    .map(|rest| match rest.rsplit_once(':') {
+                        Some((m, action)) if !action.is_empty() => m,
+                        _ => rest,
+                    })
                     .filter(|s| !s.is_empty())
                     .map(|s| s.to_string())
             } else {
@@ -205,6 +210,33 @@ pub async fn handle(
             }
         }
     };
+    // Precedence: explicit `combo/<profile>[:<model>]` prefix > scoped token
+    // (`ProfileOverride`) > global active state. Malformed `combo/...` inputs
+    // fail closed locally so they never leak to an upstream provider.
+    let (effective_model, profile_override, profile_from_combo) = if model
+        .as_deref()
+        .is_some_and(|m| m.trim().starts_with("combo/"))
+    {
+        let raw = model.as_deref().unwrap_or_default();
+        match crate::router::profile::parse_combo_model(raw) {
+            Some((prof, inner)) => (inner.map(str::to_string), Some(prof.to_string()), true),
+            None => {
+                let body_json = serde_json::json!({
+                    "error": {
+                        "code": "invalid_combo_model",
+                        "message": format!("invalid combo model '{raw}'; expected combo/<profile> or combo/<profile>:<model>"),
+                    }
+                });
+                return Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body_json.to_string()))
+                    .unwrap();
+            }
+        }
+    } else {
+        (model, token_profile, false)
+    };
     let mut resp = forward_with_failover(
         &svc,
         "POST",
@@ -212,9 +244,11 @@ pub async fn handle(
         &headers,
         &body,
         parsed.as_ref(),
-        model,
+        effective_model,
         session_id.as_deref(),
         client_tool,
+        profile_override.as_deref(),
+        profile_from_combo,
     )
     .await;
     if let Some(id) = injected_handover {
@@ -385,6 +419,8 @@ async fn aggregate_models(
             None,
             None,
             client_tool,
+            None,
+            false,
         )
         .await;
     }
@@ -445,6 +481,8 @@ pub async fn handle_get(
         None,
         None,
         client_tool,
+        None,
+        false,
     )
     .await
 }

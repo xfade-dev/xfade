@@ -310,16 +310,21 @@ pub(crate) fn cmd_model_map_profile(core: &Core, cmd: ModelMapProfileCmd) -> Res
                 return Ok(());
             }
             println!(
-                "{:<2} {:<20} {:<6} {:<22} DESCRIPTION",
-                "", "NAME", "RULES", "UPDATED"
+                "{:<2} {:<20} {:<16} {:<22} DESCRIPTION",
+                "", "NAME", "RULES (M/T/O)", "UPDATED"
             );
-            println!("{}", "─".repeat(76));
+            println!("{}", "─".repeat(86));
             for p in profiles {
                 let mark = if p.is_active { "*" } else { " " };
-                let rule_count: usize = p.mappings.values().map(|m| m.len()).sum();
+                let map_count: usize = p.mappings.values().map(|m| m.len()).sum();
+                let (tier_count, ov_count) = match &p.bundle {
+                    Some(b) => (b.tier_routes.len(), b.model_overrides.len()),
+                    None => (0, 0),
+                };
+                let counts = format!("{map_count}/{tier_count}/{ov_count}");
                 println!(
-                    "{:<2} {:<20} {:<6} {:<22} {}",
-                    mark, p.name, rule_count, p.updated_at, p.description
+                    "{:<2} {:<20} {:<16} {:<22} {}",
+                    mark, p.name, counts, p.updated_at, p.description
                 );
             }
             Ok(())

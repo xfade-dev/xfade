@@ -178,9 +178,40 @@ pub(crate) fn cmd_add(
 /// inline `OPENCODE_CONFIG_CONTENT` for opencode; on-disk configs stay
 /// untouched. Official providers launch the tool as-is (no injection).
 /// Tools without a verified injection contract get a `xfade use` hint.
+fn prepare_profile_gateway(
+    core: &Core,
+    tool: ToolKind,
+    p: &xfade_core::models::Provider,
+    profile_name: &str,
+) -> Result<(xfade_core::models::Provider, String), CoreError> {
+    let trimmed = profile_name.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::ConfigParse {
+            path: "model_map_profile".into(),
+            msg: "profile name cannot be empty".into(),
+        });
+    }
+    if core.db().get_model_map_profile(trimmed)?.is_none() {
+        return Err(CoreError::ConfigParse {
+            path: "model_map_profile".into(),
+            msg: format!("profile '{trimmed}' not found"),
+        });
+    }
+    let port = xfade_core::daemon::read(core.data_dir())
+        .map(|cfg| cfg.port)
+        .unwrap_or(24860);
+    xfade_core::daemon_spawner::ensure_gateway_running(core.data_dir(), port)?;
+    let tm = xfade_core::store::tokens::TokenManager::new(std::sync::Arc::new(core.db().clone()));
+    let scoped_token = tm.create_profile_token(tool, trimmed)?;
+    let mut gw_p = p.clone();
+    gw_p.base_url = Some(format!("http://127.0.0.1:{port}"));
+    Ok((gw_p, scoped_token))
+}
+
 pub(crate) fn cmd_run(
     name: &str,
     tool: Option<ToolKind>,
+    profile: Option<&str>,
     args: &[String],
 ) -> Result<(), CoreError> {
     use std::process::Command;
@@ -194,31 +225,48 @@ pub(crate) fn cmd_run(
         .ok_or_else(|| CoreError::ProviderNotFound(name.into()))?;
     let p = core.enrich_model_metadata(p)?;
 
-    let key = if p.is_official() {
-        None
+    let env_profile = std::env::var("XFADE_PROFILE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let effective_profile = profile.or(env_profile.as_deref());
+    let (launch_p, key, scrub_upstream_env) = if let Some(prof) = effective_profile {
+        if p.is_official() {
+            return Err(CoreError::ConfigParse {
+                path: "run".into(),
+                msg: "--profile cannot be used with official providers".into(),
+            });
+        }
+        let (gw_p, tok) = prepare_profile_gateway(&core, tool, &p, prof)?;
+        (gw_p, Some(tok), true)
+    } else if p.is_official() {
+        (p, None, false)
     } else {
-        Some(core.secrets().get(&p.key_ref)?)
+        let k = core.secrets().get(&p.key_ref)?;
+        (p, Some(k), false)
     };
-    let plan = xfade_core::launch::launch_plan(&p, key.as_deref())?;
+    let plan = xfade_core::launch::launch_plan(&launch_p, key.as_deref())?;
     warn_legacy_wire_api(tool);
     warm_project_map(&core);
 
     let bin = xfade_core::run::resolve_command(xfade_core::run::tool_command(tool));
-    let status = Command::new(&bin)
-        .args(plan.args_prefix())
-        .args(args)
-        .envs(plan.env().to_vec())
-        .status()
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                CoreError::Io(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!("'{bin}' not found in PATH; is {} installed?", tool.label()),
-                ))
-            } else {
-                e.into()
-            }
-        })?;
+    let mut cmd = Command::new(&bin);
+    cmd.args(plan.args_prefix()).args(args);
+    if scrub_upstream_env {
+        for var in UPSTREAM_CREDENTIAL_ENVS {
+            cmd.env_remove(var);
+        }
+    }
+    let status = cmd.envs(plan.env().to_vec()).status().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            CoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("'{bin}' not found in PATH; is {} installed?", tool.label()),
+            ))
+        } else {
+            e.into()
+        }
+    })?;
     std::process::exit(status.code().unwrap_or(1));
 }
 
@@ -270,6 +318,26 @@ pub(crate) fn cmd_run_instant(tool: ToolKind, opts: RunOpts) -> Result<(), CoreE
                 tool.label()
             ),
         });
+    }
+    let env_profile = std::env::var("XFADE_PROFILE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let effective_profile = opts.profile.as_deref().or(env_profile.as_deref());
+    if effective_profile.is_some() {
+        if opts.direct {
+            return Err(CoreError::ConfigParse {
+                path: "run".into(),
+                msg: "--profile requires gateway mode (cannot be combined with --direct)".into(),
+            });
+        }
+        if opts.base_url.is_some() || opts.key.is_some() || opts.key_stdin || opts.key_env.is_some()
+        {
+            return Err(CoreError::ConfigParse {
+                path: "run".into(),
+                msg: "--profile routes through the shared local gateway using stored provider credentials; cannot be combined with --base-url, --key, --key-stdin, or --key-env".into(),
+            });
+        }
     }
     let resolved_key = resolve_key_input(opts.key.clone(), opts.key_stdin, opts.key_env.clone())?;
     let core = build_core()?;
@@ -346,7 +414,33 @@ pub(crate) fn cmd_run_instant(tool: ToolKind, opts: RunOpts) -> Result<(), CoreE
     }
 
     let use_gateway = !opts.direct && !p.is_official();
-    let exit_code = if use_gateway {
+    let exit_code = if let Some(prof) = effective_profile {
+        if p.is_official() {
+            return Err(CoreError::ConfigParse {
+                path: "run".into(),
+                msg: "--profile cannot be used with official providers".into(),
+            });
+        }
+        let (gw_p, scoped_token) = prepare_profile_gateway(&core, tool, &p, prof)?;
+        let plan = xfade_core::launch::launch_plan(&gw_p, Some(&scoped_token))?;
+        let bin = xfade_core::run::resolve_command(xfade_core::run::tool_command(tool));
+        let mut cmd = Command::new(&bin);
+        cmd.args(plan.args_prefix()).args(&tool_args);
+        for var in UPSTREAM_CREDENTIAL_ENVS {
+            cmd.env_remove(var);
+        }
+        let status = cmd.envs(plan.env().to_vec()).status().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                CoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("'{bin}' not found in PATH; is {} installed?", tool.label()),
+                ))
+            } else {
+                e.into()
+            }
+        })?;
+        status.code().unwrap_or(1)
+    } else if use_gateway {
         if let (Some(_), Some(url)) = (&opts.base_url, p.base_url.as_deref()) {
             if !matches!(core.is_domain_allowed(url), Ok(true)) {
                 let domain = xfade_core::store::db::normalize_domain(url);

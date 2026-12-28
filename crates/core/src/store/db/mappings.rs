@@ -167,7 +167,7 @@ impl Database {
     pub fn list_model_map_profiles(&self) -> Result<Vec<ModelMapProfile>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT name, description, mappings_json, is_active, updated_at
+            "SELECT name, description, mappings_json, bundle_json, is_active, updated_at
              FROM model_map_profiles ORDER BY name",
         )?;
         let mut rows = stmt.query([])?;
@@ -175,12 +175,18 @@ impl Database {
         while let Some(row) = rows.next()? {
             let mappings_json: String = row.get(2)?;
             let mappings: ModelMappings = serde_json::from_str(&mappings_json)?;
+            let bundle_json: Option<String> = row.get(3)?;
+            let bundle: Option<crate::models::ModelMapProfileBundle> = match bundle_json {
+                Some(ref raw) if !raw.trim().is_empty() => Some(serde_json::from_str(raw)?),
+                _ => None,
+            };
             out.push(ModelMapProfile {
                 name: row.get(0)?,
                 description: row.get(1)?,
                 mappings,
-                is_active: row.get::<_, i64>(3)? != 0,
-                updated_at: row.get(4)?,
+                bundle,
+                is_active: row.get::<_, i64>(4)? != 0,
+                updated_at: row.get(5)?,
             });
         }
         Ok(out)
@@ -190,7 +196,7 @@ impl Database {
     pub fn get_model_map_profile(&self, name: &str) -> Result<Option<ModelMapProfile>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT name, description, mappings_json, is_active, updated_at
+            "SELECT name, description, mappings_json, bundle_json, is_active, updated_at
              FROM model_map_profiles WHERE name = ?1",
         )?;
         let mut rows = stmt.query(params![name.trim()])?;
@@ -198,12 +204,18 @@ impl Database {
             Some(row) => {
                 let mappings_json: String = row.get(2)?;
                 let mappings: ModelMappings = serde_json::from_str(&mappings_json)?;
+                let bundle_json: Option<String> = row.get(3)?;
+                let bundle: Option<crate::models::ModelMapProfileBundle> = match bundle_json {
+                    Some(ref raw) if !raw.trim().is_empty() => Some(serde_json::from_str(raw)?),
+                    _ => None,
+                };
                 Ok(Some(ModelMapProfile {
                     name: row.get(0)?,
                     description: row.get(1)?,
                     mappings,
-                    is_active: row.get::<_, i64>(3)? != 0,
-                    updated_at: row.get(4)?,
+                    bundle,
+                    is_active: row.get::<_, i64>(4)? != 0,
+                    updated_at: row.get(5)?,
                 }))
             }
             None => Ok(None),
@@ -211,7 +223,8 @@ impl Database {
     }
 
     /// Save (or overwrite) a named model map profile.
-    /// When `mappings` is `None`, snapshots the current `model_mappings` table.
+    /// When `mappings` is `None`, snapshots the current `model_mappings`,
+    /// `tier_routes`, and `model_overrides` tables.
     pub fn save_model_map_profile(
         &self,
         name: &str,
@@ -225,9 +238,16 @@ impl Database {
                 msg: "profile name cannot be empty".into(),
             });
         }
-        let snapshot = match mappings {
-            Some(m) => m.clone(),
-            None => self.get_model_mappings()?,
+        let (snapshot, bundle_json) = match mappings {
+            Some(m) => (m.clone(), None),
+            None => {
+                let m = self.get_model_mappings()?;
+                let bundle = crate::models::ModelMapProfileBundle {
+                    tier_routes: self.list_tier_routes(None)?,
+                    model_overrides: self.list_model_overrides(None)?,
+                };
+                (m, Some(serde_json::to_string(&bundle)?))
+            }
         };
         let json = serde_json::to_string(&snapshot)?;
         let now =
@@ -238,19 +258,21 @@ impl Database {
                     msg: e.to_string(),
                 })?;
         self.conn().execute(
-            "INSERT INTO model_map_profiles (name, description, mappings_json, is_active, updated_at)
-             VALUES (?1, ?2, ?3, 0, ?4)
+            "INSERT INTO model_map_profiles (name, description, mappings_json, bundle_json, is_active, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5)
              ON CONFLICT(name) DO UPDATE SET
                 description = excluded.description,
                 mappings_json = excluded.mappings_json,
+                bundle_json = excluded.bundle_json,
                 updated_at = excluded.updated_at",
-            params![trimmed, description.trim(), json, now],
+            params![trimmed, description.trim(), json, bundle_json, now],
         )?;
+        self.bump_routing_gen();
         Ok(())
     }
 
-    /// Switch to a saved model map profile, applying its rules to `model_mappings`
-    /// and marking it active.
+    /// Switch to a saved model map profile, applying its rules (and optional
+    /// `tier_routes` / `model_overrides` bundle) and marking it active.
     pub fn switch_model_map_profile(&self, name: &str, replace: bool) -> Result<usize> {
         let trimmed = name.trim();
         let profile =
@@ -282,6 +304,58 @@ impl Database {
                 count += 1;
             }
         }
+        if let Some(bundle) = &profile.bundle {
+            if replace {
+                tx.execute("DELETE FROM tier_routes", [])?;
+                tx.execute("DELETE FROM model_overrides", [])?;
+            }
+            {
+                let mut tier_stmt = tx.prepare(
+                    "INSERT INTO tier_routes (tool, tier, provider_id, upstream_model, priority, weight, source, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(tool, tier, provider_id) DO UPDATE SET
+                        upstream_model = excluded.upstream_model,
+                        priority = excluded.priority,
+                        weight = excluded.weight,
+                        source = excluded.source,
+                        updated_at = excluded.updated_at",
+                )?;
+                for r in &bundle.tier_routes {
+                    tier_stmt.execute(params![
+                        r.tool,
+                        r.tier.as_str(),
+                        r.provider_id,
+                        r.upstream_model,
+                        r.priority.map(|p| p as i64),
+                        r.weight.map(|w| w as i64),
+                        r.source.as_str(),
+                        r.updated_at,
+                    ])?;
+                }
+            }
+            {
+                let mut ov_stmt = tx.prepare(
+                    "INSERT INTO model_overrides (tool, client_model, provider_id, upstream_model, priority, source, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(tool, client_model, provider_id) DO UPDATE SET
+                        upstream_model = excluded.upstream_model,
+                        priority = excluded.priority,
+                        source = excluded.source,
+                        updated_at = excluded.updated_at",
+                )?;
+                for r in &bundle.model_overrides {
+                    ov_stmt.execute(params![
+                        r.tool,
+                        r.client_model,
+                        r.provider_id,
+                        r.upstream_model,
+                        r.priority.map(|p| p as i64),
+                        r.source.as_str(),
+                        r.updated_at,
+                    ])?;
+                }
+            }
+        }
         tx.execute("UPDATE model_map_profiles SET is_active = 0", [])?;
         tx.execute(
             "UPDATE model_map_profiles SET is_active = 1 WHERE name = ?1",
@@ -292,12 +366,23 @@ impl Database {
         Ok(count)
     }
 
-    /// Delete a saved model map profile by name.
+    /// Delete a saved model map profile by name and revoke any tokens bound to it.
     pub fn delete_model_map_profile(&self, name: &str) -> Result<bool> {
-        let affected = self.conn().execute(
+        let trimmed = name.trim();
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let affected = tx.execute(
             "DELETE FROM model_map_profiles WHERE name = ?1",
-            params![name.trim()],
+            params![trimmed],
         )?;
+        tx.execute(
+            "DELETE FROM profile_tokens WHERE profile = ?1",
+            params![trimmed],
+        )?;
+        tx.commit()?;
+        if affected > 0 {
+            self.bump_routing_gen();
+        }
         Ok(affected > 0)
     }
 }

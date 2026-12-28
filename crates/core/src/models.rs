@@ -140,12 +140,23 @@ pub type ProviderModelMap = std::collections::BTreeMap<String, String>;
 /// Global client model alias mapping dictionary: client_model -> (provider_id -> upstream_model).
 pub type ModelMappings = std::collections::BTreeMap<String, ProviderModelMap>;
 
-/// Named snapshot of [`ModelMappings`] for quick profile switching.
+/// Snapshot of routing v2 tables bundled inside a [`ModelMapProfile`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelMapProfileBundle {
+    #[serde(default)]
+    pub tier_routes: Vec<crate::store::db::TierRouteRow>,
+    #[serde(default)]
+    pub model_overrides: Vec<crate::store::db::ModelOverrideRow>,
+}
+
+/// Named snapshot of [`ModelMappings`] (and optional routing v2 bundle) for quick profile switching.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelMapProfile {
     pub name: String,
     pub description: String,
     pub mappings: ModelMappings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<ModelMapProfileBundle>,
     pub is_active: bool,
     pub updated_at: String,
 }
