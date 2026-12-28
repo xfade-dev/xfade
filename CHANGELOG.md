@@ -2,6 +2,17 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## v0.22.0 — 2026-12-28
+
+### Model Combo Profiles & Multi-Window Isolation
+- **feat(db)**: Extended `model_map_profiles` with an idempotent `bundle_json` column (`ModelMapProfileBundle`) storing `tier_routes` and `model_overrides` alongside `mappings_json`. Legacy profiles with `bundle_json IS NULL` preserve existing `tier_routes` and `model_overrides` on switch.
+- **feat(auth)**: Added `profile_tokens` table, `TokenManager::create_profile_token` (`xfade-prof-<tool>-<hex24>`, reused per `(tool, profile)`), constant-time `validate_scoped`, revocation on profile deletion, and `ProfileOverride` request extension.
+- **feat(router,proxy)**: Added `combo/<profile>[:<model>]` parsing (`parse_combo_model`), request-scoped `RoutingState::with_profile_override` (precedence: `combo/` prefix > `ProfileOverride` token > global active state), and `Core::explain_route_with_profile`.
+- **feat(cli)**: Added `--profile <NAME>` and `XFADE_PROFILE` support on `xfade run` and instant launch (`xfade <tool>`), scrubbing `UPSTREAM_CREDENTIAL_ENVS` before injecting scoped tokens and rejecting incompatible overrides (`--direct`, `--base-url`, `--key`, `--key-stdin`, `--key-env`) up front. Updated `xfade model-map profile ls` to display `RULES (M/T/O)` counts.
+
+### Hardening & Edge Cases
+- **fix(proxy,router)**: Bumped `routing_gen` on profile save/delete; returned canonical tier selectors (`flagship`/`balanced`/`fast`/`aux`) for bare `combo/<profile>` defaults so tier routing is preserved; stripped only the trailing Gemini URL action via `rsplit_once(':')` and avoided inserting `model` into native Gemini JSON bodies; failed closed locally with HTTP `400` (`invalid_combo_model` / `unknown_profile` / `empty_profile`) or `404` (`profile_not_found`).
+
 ## v0.21.0 — 2026-12-28
 
 ### TUI & GUI Model Map Overhaul
