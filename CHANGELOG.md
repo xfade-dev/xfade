@@ -2,6 +2,17 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## v0.21.0 — 2026-12-28
+
+### TUI & GUI Model Map Overhaul
+- **feat(tui)**: Rebuilt the Model Map into a full-width 3-tab shell (`Rules`, `Templates`, `Profiles`) with an actions menu, direct tier matrix editing with unified `ModelPicker` targets, a master-detail Templates tab, Profiles tab wiring, and a reusable inline `ExplainRouteBar` (also reused in Proxy Routes) with draft-state `explain_route` previews.
+- **feat(gui)**: Added `list_model_candidates` IPC and API wrapper, `modelMapHelpers`, a reusable `ModelCombobox` (with portal, blur, Enter, and IME handling), a shared auto-refreshing `ExplainRouteBar`, and a clickable unmatched quick-fix banner and modal in `ModelMapEditor`.
+
+### Core Routing, Failover & Supply Chain
+- **fix(proxy)**: Enabled failover on HTTP `422` `budget_exceeded` responses (e.g. LiteLLM exhausted key budget) while keeping generic `422` validation errors non-retryable.
+- **fix(db)**: Cleared cached `proxy_state.model_routes` inside the `set_tool_routes` transaction so switching active providers cannot be hijacked by stale pins.
+- **chore(deps)**: Updated yanked transitive dependency `field-offset` from `0.3.6` to `0.3.8`.
+
 ## v0.20.2 — 2026-12-27
 
 ### Model Catalog & Adapter Limits
