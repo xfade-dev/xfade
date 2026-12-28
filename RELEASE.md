@@ -16,12 +16,15 @@ Before tagging a release, complete this checklist:
 4. **Standalone Release Notes**: Create `docs/release-notes/vX.Y.Z.md`.
 5. **Quality & Security Gates**:
    ```bash
+   just sync-check            # verifies Cargo.toml, Cargo.lock, tauri.conf.json, Tauri npm minor sync, CHANGELOG, release notes
    cargo fmt --check
    cargo clippy --workspace --all-targets --exclude xfade-desktop -- -D warnings
    cargo test --workspace --exclude xfade-desktop
    cargo deny check
    bash scripts/e2e-test.sh   # needs jq + python3; builds target/debug/xfade
    ```
+
+> **Tauri Dependency Note:** Upgrading `tauri` in `Cargo.lock` must keep `@tauri-apps/api` and `@tauri-apps/cli` in `crates/gui/package-lock.json` on the same `MAJOR.MINOR` release, otherwise `npx tauri build` fails. Both `just sync-check` and CI (`frontend` job) enforce this.
 
 ---
 
@@ -52,7 +55,8 @@ Pushing a tag `v*` initiates the automated release pipeline:
 - **SHA256 Manifest**: Aggregates all release assets into `SHA256SUMS`.
 - **Sigstore Keyless Signing**: Keylessly signs `SHA256SUMS` using GitHub OIDC; writes `SHA256SUMS.sigstore.json`.
 - **Build Provenance**: Generates GitHub provenance attestations for all release artifacts.
-- **GitHub Release**: Publishes the official GitHub release with generated release notes.
+- **GitHub Release**: Publishes the official GitHub release with generated release notes. The `release` job runs whenever all CLI matrix targets succeed (`if: ${{ always() && needs.cli.result == 'success' }}`), so a failed or queue-cancelled best-effort GUI job cannot block signed CLI assets or Homebrew tap updates.
+- Never force-move a pushed release tag if a run partially fails; fix forward and cut a new patch tag (`vX.Y.(Z+1)`).
 
 ---
 
@@ -116,6 +120,21 @@ cosign verify-blob SHA256SUMS \
   --certificate-identity "https://github.com/xfade-dev/xfade/.github/workflows/release.yml@refs/tags/vX.Y.Z" \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
 ```
+
+### 3.5 Official Website (`https://xfade.dev`)
+
+`xfade-dev/website`'s `site.yml` rebuilds every 6 hours (`17 */6 * * *`) and automatically runs `scripts/sync-release.mjs` + `scripts/gen-cli-reference.mjs` against `releases/latest` (updating downloads, checksums, Sigstore/SBOM links, and `docs/reference/cli.md`).
+
+Trigger an immediate rebuild right after the GitHub Release is published:
+
+```bash
+gh workflow run site.yml --repo xfade-dev/website --ref main
+```
+
+Also update manual docs in `xfade-dev/website` when applicable:
+- `src/content/docs/docs/reference/http-api.md` (example `"version"` string)
+- `src/data/claims.ts` (new public capabilities)
+- `worker/static/install.sh` (only when `scripts/install.sh` changed between releases; pushes to `worker/**` auto-deploy `xfade.sh`)
 
 ---
 
@@ -186,7 +205,8 @@ launchctl kickstart -k gui/$(id -u)/ai.xfade.serve
 | 3 | Run tests & clippy | `cargo test && cargo clippy` | [ ] |
 | 4 | Git commit & tag push | `git tag -a vX.Y.Z && git push --tags` | [ ] |
 | 5 | Wait for GitHub Actions build | Check GitHub Actions tab | [ ] |
-| 6 | **Sync Homebrew Tap** | `bash scripts/update-homebrew-formula.sh vX.Y.Z` | [ ] |
-| 7 | Verify `xfade.sh` install | `curl -fsSL https://xfade.sh \| sh` | [ ] |
-| 8 | Verify `xfade self-update` | `xfade self-update` | [ ] |
-| 9 | Verify Sigstore signature | `scripts/verify-release.sh vX.Y.Z` | [ ] |
+| 6 | **Sync Homebrew Tap** | Auto-run in `release.yml` (fallback: `bash scripts/update-homebrew-formula.sh vX.Y.Z`) | [ ] |
+| 7 | **Sync Website (`xfade.dev`)** | `gh workflow run site.yml --repo xfade-dev/website --ref main` | [ ] |
+| 8 | Verify `xfade.sh` install | `curl -fsSL https://xfade.sh \| sh` | [ ] |
+| 9 | Verify `xfade self-update` | `xfade self-update` | [ ] |
+| 10 | Verify Sigstore signature | `scripts/verify-release.sh vX.Y.Z` | [ ] |

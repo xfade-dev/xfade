@@ -40,7 +40,10 @@ check-win:
 clean:
     cargo clean
 
+# Release version, Tauri crate/npm alignment, and changelog/release-note sync
+sync-check:
+    python3 scripts/ci/check-release-sync.py
+
 # Pre-release verification
-preflight: check
+preflight: check sync-check
     @test -z "$(git status --porcelain)" || (echo "ERROR: working tree is dirty" && exit 1)
-    @python3 -c 'import json, tomllib; c = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"]; g = json.load(open("crates/gui/src-tauri/tauri.conf.json"))["version"]; assert c == g, f"Version mismatch: Cargo.toml={c} vs tauri.conf.json={g}"; print(f"Version sync OK: {c}")'

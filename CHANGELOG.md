@@ -2,6 +2,42 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## v0.20.2 — 2026-12-27
+
+### Model Catalog & Adapter Limits
+- **fix(catalog,db)**: Persisted `context_window` and `max_output_tokens` in `provider_catalog`, scoped by `(tool, provider_id, base_url, protocol, model_id)` with lossless migration from legacy rows, and deduplicated probe targets by `(tool, id, base_url, protocol)`.
+- **fix(adapters,cli)**: Removed Oh My Pi's hardcoded `128000` fallback, shared `merge_pi_style_model_entries` across Pi, Oh My Pi, and OpenClaw so non-limit metadata is preserved without leaking stale limits across providers, and injected scoped catalog limits in `use_provider` and `xfade run`/instant launch for Pi, Oh My Pi, OpenClaw, OpenCode, Cline (including blank `model` fallback), and Codex.
+
+### Proxy Streaming & CI
+- **fix(proxy)**: Checked both `reasoning_content` and `reasoning` independently in `SemanticDetector`, committed on protocol terminal events (`finish_reason`, `message_stop`, `message_delta.delta.stop_reason`, `response.completed` / `response.incomplete`, `finishReason`), and polled queued upstream data before firing idle timeout when the deadline has elapsed.
+- **ci(release,security)**: Supported Python `<3.11` in `scripts/ci/check-release-sync.py`, and ignored the upstream-blocked Linux-only GUI advisory `RUSTSEC-2026-0724` (`zbus <6.9.0` via `tauri-plugin-single-instance`) in `deny.toml`.
+
+## v0.20.1 — 2026-12-25
+
+### Release & Desktop Packaging
+- **fix(release,gui)**: Aligned `@tauri-apps/api` (`2.12.5`) and `@tauri-apps/cli` (`2.12.6`) with `tauri` (`2.12.7`) in `Cargo.lock` so desktop bundling (`tauri build`) passes major/minor version checks.
+- **ci(release)**: Added `scripts/ci/check-release-sync.py` (enforced in CI `frontend` job and `just sync-check` / `just preflight`) to verify version, `Cargo.lock`, Tauri crate/npm major/minor, `CHANGELOG.md`, and release notes alignment.
+- **ci(release)**: Hardened `.github/workflows/release.yml` so `release` runs whenever all CLI targets succeed (`if: ${{ always() && needs.cli.result == 'success' }}`) and added `timeout-minutes: 30` on best-effort GUI packaging jobs.
+
+### Docs
+- **docs(release)**: Documented the Tauri alignment requirement, tag immutability rule, and post-release `xfade.dev` website sync steps in `RELEASE.md`.
+
+## v0.20.0 — 2026-12-25
+
+### Features
+- **feat(import)**: Added `xfade import cc-switch [--path <PATH>] [--dry-run]` to migrate providers and API keys from a CC Switch SQLite database into xfade.
+- **feat(cli)**: Added `--key-stdin` and `--key-env <VAR>` (mutually exclusive with `--key`) for safer API key input without shell history or process-list exposure, and scrubbed inline key examples from public docs.
+
+### Routing & Desktop Reliability
+- **fix(router)**: Enforced the `tool_routes` boundary (R3) consistently on tool-specific `tier_routes` and `model_overrides` via `ExcludeReason::OutsideToolRoutes`, preventing stale matrix rows from hijacking single-route switches. Added `Core::matrix_switch_notice` and CLI `warning:` / `note:` output on `xfade use` when matrix rows shadow or ignore providers, and synced `"outside_tool_routes"` in desktop TypeScript types.
+- **fix(gui)**: Reported the expected sidecar path on missing/spawn errors and guarded macOS LaunchAgent relinking against nonexistent target binaries (`should_relink_launch_agent`).
+
+### Security, Testing & Governance
+- **chore(security)**: Updated `Cargo.lock` dependencies (`tauri 2.11.5 -> 2.12.7`, `tauri-runtime-wry 2.11.4 -> 2.12.5`, `tao 0.35.3 -> 0.37.3`) to resolve `RUSTSEC-2026-0717`, keeping `cargo deny check` green.
+- **chore(security)**: Added `scripts/ci/outbound-guard.sh` (wired into CI and `just outbound-check`) and an offline zero-telemetry test, and documented outbound network guarantees in READMEs.
+- **test(cli)**: Used current UTC timestamps in cost estimation tests and wrote a `.cmd` shim on Windows in `install_env_capturing_bin`.
+- **docs(agent)**: Standardized repository instructions on `AGENTS.md`, added `crates/gui/AGENTS.md`, updated `AGENT.md`/`CLAUDE.md`, and added `clean` to `justfile`.
+
 ## v0.19.3 — 2026-12-17
 
 ### Security & Reliability

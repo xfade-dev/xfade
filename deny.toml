@@ -29,6 +29,9 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "zvariant unmaintained: merged into zbus 6.0.0, blocked on tauri-plugin-single-instance (GUI only)" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names unmaintained: merged into zbus 6.0.0, blocked on tauri-plugin-single-instance (GUI only)" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive unmaintained: merged into zbus 6.0.0, blocked on tauri-plugin-single-instance (GUI only)" },
+    # GUI Linux-only transitive dep (tauri-plugin-single-instance 2.4.5/2.5.5 -> zbus ^5.9); fixed only in zbus >=6.9.0.
+    # Not in the signed CLI binary or shipped macOS/Windows desktop builds.
+    { id = "RUSTSEC-2026-0724", reason = "zbus <6.9.0 D-Bus header DoS: Linux-only via tauri-plugin-single-instance (^5.9), blocked upstream (GUI only; not shipped)" },
 ]
 
 [licenses]

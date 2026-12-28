@@ -28,6 +28,7 @@ pub enum ExcludeReason {
     NotRegistered,
     CircuitOpen,
     GlobalRowOutsideToolRoutes,
+    OutsideToolRoutes,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -369,14 +370,29 @@ pub fn build(input: ExecutionInput<'_>) -> ExecutionPlan {
 
         had_any_candidate = true;
 
-        // R3: global '*' rows only apply to providers present in the tool's routes
-        if cand.from_global_tool && !tool_routes_set.contains(cand.provider_id.as_str()) {
-            all_exclusions_are_circuit = false;
-            excluded.push(ExcludedRoute {
-                provider_id: cand.provider_id.clone(),
-                reason: ExcludeReason::GlobalRowOutsideToolRoutes,
-            });
-            continue;
+        // R3: matrix rows only apply to providers present in the tool's routes.
+        // tool_routes defines the allowed provider set; tier_routes / model_overrides
+        // only map models and refine priority within that set.
+        // When no tool_routes/global routes are configured at all (e.g. fresh setup
+        // after `xfade add` + `xfade route apply` before `xfade use`), tool-specific
+        // rows still resolve so `route explain` reflects the configured matrix.
+        if !tool_routes_set.contains(cand.provider_id.as_str()) {
+            if cand.from_global_tool {
+                all_exclusions_are_circuit = false;
+                excluded.push(ExcludedRoute {
+                    provider_id: cand.provider_id.clone(),
+                    reason: ExcludeReason::GlobalRowOutsideToolRoutes,
+                });
+                continue;
+            }
+            if !input.routes.is_empty() {
+                all_exclusions_are_circuit = false;
+                excluded.push(ExcludedRoute {
+                    provider_id: cand.provider_id.clone(),
+                    reason: ExcludeReason::OutsideToolRoutes,
+                });
+                continue;
+            }
         }
 
         let Some(p) = resolve_provider(

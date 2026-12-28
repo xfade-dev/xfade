@@ -117,6 +117,8 @@ jobs:
           node-version: "24"
           cache: "npm"
           cache-dependency-path: crates/gui/package-lock.json
+      - name: release & Tauri version sync
+        run: python3 scripts/ci/check-release-sync.py
       - name: install
         working-directory: crates/gui
         run: npm ci

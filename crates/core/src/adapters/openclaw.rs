@@ -124,13 +124,19 @@ impl ToolAdapter for OpenClawAdapter {
                         provider.id
                     ),
                 })?;
-            let existing_api = doc
+            let existing_entry = doc
                 .get("models")
                 .and_then(|m| m.get("providers"))
-                .and_then(|p| p.get(XFADE_PROVIDER_ID))
+                .and_then(|p| p.get(XFADE_PROVIDER_ID));
+            let existing_api = existing_entry
                 .and_then(|e| e.get("api"))
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
+            let existing_models = existing_entry
+                .and_then(|e| e.get("models"))
+                .and_then(|v| v.as_array())
+                .filter(|a| !a.is_empty())
+                .cloned();
             let base_url = provider
                 .base_url
                 .as_deref()
@@ -144,10 +150,20 @@ impl ToolAdapter for OpenClawAdapter {
 
             // Every configured model is registered so OpenClaw's own picker
             // can switch between them; `extra.model` stays the primary.
-            let models: Vec<Value> = model_ids(&provider.extra)
-                .iter()
-                .map(|id| json!({ "id": id, "name": id }))
-                .collect();
+            // Existing non-limit fields are preserved while `extra.models`
+            // (including catalog-discovered limits) overlays matching keys.
+            let native = provider.extra.get("models").and_then(|v| v.as_array());
+            let extra_cw = super::positive_extra_u32(&provider.extra, "context_window");
+            let extra_max_tokens = super::positive_extra_u32(&provider.extra, "max_tokens");
+            let ids = model_ids(&provider.extra);
+            let models: Vec<Value> = super::merge_pi_style_model_entries(
+                &ids,
+                native,
+                existing_models.as_ref(),
+                extra_cw,
+                extra_max_tokens,
+                true,
+            );
             let provider_meta = json!({
                 "baseUrl": base_url,
                 "apiKey": api_key.unwrap_or_default(),
@@ -490,5 +506,69 @@ mod tests {
             read_doc(&dir)["models"]["providers"]["xfade"]["api"],
             "openai-responses"
         );
+    }
+
+    #[test]
+    fn apply_preserves_existing_model_fields_and_writes_limits() {
+        let (dir, ad) = setup();
+        let path = dir.path().join(".openclaw/openclaw.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            json!({
+                "models": {
+                    "providers": {
+                        "xfade": {
+                            "baseUrl": "http://127.0.0.1:24860/v1",
+                            "api": "openai-completions",
+                            "apiKey": "old",
+                            "models": [{
+                                "id": "claude-sonnet-5-5",
+                                "name": "Sonnet",
+                                "reasoning": true,
+                                "contextWindow": 200000
+                            }]
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let p = provider(
+            "https://gw.example/v1",
+            json!({
+                "model": "claude-sonnet-5-5",
+                "model_list": ["gemini-4-hydrogen"],
+                "context_window": 1000000,
+                "max_tokens": 64000,
+                "models": [
+                    {"id": "claude-sonnet-5-5", "contextWindow": 1000000, "maxTokens": 128000}
+                ]
+            }),
+        );
+        ad.apply(&p, Some("k")).unwrap();
+
+        let entries = read_doc(&dir)["models"]["providers"]["xfade"]["models"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let claude = entries
+            .iter()
+            .find(|m| m["id"] == "claude-sonnet-5-5")
+            .unwrap();
+        assert_eq!(claude["name"], "Sonnet");
+        assert_eq!(claude["reasoning"], true);
+        assert_eq!(claude["contextWindow"], 1000000);
+        assert_eq!(claude["maxTokens"], 128000);
+
+        let gemini = entries
+            .iter()
+            .find(|m| m["id"] == "gemini-4-hydrogen")
+            .unwrap();
+        assert_eq!(gemini["name"], "gemini-4-hydrogen");
+        assert_eq!(gemini["contextWindow"], 1000000);
+        assert_eq!(gemini["maxTokens"], 64000);
     }
 }

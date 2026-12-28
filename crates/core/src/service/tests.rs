@@ -393,6 +393,394 @@ fn pi_switch_between_two_customs_preserves_original_default() {
 }
 
 #[test]
+fn catalog_limits_do_not_cross_provider_scope() {
+    use crate::store::db::ModelCatalogEntry;
+    let (_dir, core) = setup();
+    let mut pi = Provider::new("office", ToolKind::Pi, Some("https://a.example/v1".into()));
+    pi.extra = json!({"model": "shared"});
+    let mut codex = Provider::new(
+        "office",
+        ToolKind::Codex,
+        Some("https://b.example/v1".into()),
+    );
+    codex.extra = json!({"model": "shared"});
+    for (provider, limit) in [(&pi, 1_000_000), (&codex, 128_000)] {
+        core.db()
+            .upsert_provider_catalog_entries(
+                provider,
+                &[ModelCatalogEntry {
+                    id: "shared".into(),
+                    context_window: Some(limit),
+                    max_output_tokens: Some(32_000),
+                }],
+            )
+            .unwrap();
+    }
+    let enriched = core.enrich_model_metadata(pi.clone()).unwrap();
+    assert_eq!(enriched.extra["models"][0]["contextWindow"], 1_000_000);
+    let enriched = core.enrich_model_metadata(codex.clone()).unwrap();
+    assert_eq!(enriched.extra["context_window"], 128_000);
+    let mut other_endpoint = pi.clone();
+    other_endpoint.base_url = codex.base_url.clone();
+    let mut other_tool = pi.clone();
+    other_tool.tool = ToolKind::Codex;
+    let mut other_protocol = pi.clone();
+    other_protocol.protocol = ProviderProtocol::Messages;
+    let mut other_id = pi.clone();
+    other_id.id = "other".into();
+    for provider in [other_endpoint, other_tool, other_protocol, other_id] {
+        let original = provider.extra.clone();
+        assert_eq!(
+            core.enrich_model_metadata(provider).unwrap().extra,
+            original
+        );
+    }
+    pi.extra = json!({"model": "shared", "models": [{"id": "shared", "contextWindow": 200_000, "maxTokens": 16_000}]});
+    let explicit = core.enrich_model_metadata(pi).unwrap();
+    assert_eq!(explicit.extra["models"][0]["contextWindow"], 200_000);
+    assert_eq!(explicit.extra["models"][0]["maxTokens"], 16_000);
+}
+
+#[tokio::test]
+async fn catalog_refresh_persists_every_tool_and_endpoint_scope() {
+    let (_dir, core) = setup();
+    let mut endpoints = Vec::new();
+    let mut servers = Vec::new();
+    for limit in [1_000_000_u32, 128_000] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new().route("/v1/models", axum::routing::get(move || async move {
+            axum::Json(json!({"data": [{"id": "shared", "context_window": limit, "max_output_tokens": 32_000}]}))
+        }));
+        servers.push(tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        }));
+        endpoints.push(format!("http://{address}/v1"));
+    }
+    let mut providers = Vec::new();
+    for (tool, index) in [
+        (ToolKind::Pi, 0),
+        (ToolKind::Codex, 1),
+        (ToolKind::OpenCode, 0),
+    ] {
+        let p = Provider::new("office", tool, Some(endpoints[index].clone()));
+        core.add_provider(p.clone(), Some("test")).unwrap();
+        providers.push((p, if index == 0 { 1_000_000 } else { 128_000 }));
+    }
+    let report = core.refresh_provider_catalog(Some("office")).await.unwrap();
+    assert_eq!(report.total_models, 1);
+    assert_eq!(report.providers.len(), 1);
+    assert!(report.providers[0].error.is_none(), "{report:?}");
+    for (provider, expected) in providers {
+        let rows = core.db().list_provider_model_catalog(&provider).unwrap();
+        assert_eq!(rows.len(), 1, "{}", provider.tool);
+        assert_eq!(rows[0].context_window, Some(expected));
+        assert_eq!(rows[0].max_output_tokens, Some(32_000));
+    }
+    for server in servers {
+        server.abort();
+    }
+}
+
+#[test]
+fn model_limits_do_not_survive_switch_to_another_provider() {
+    for (tool, with_model) in [
+        (ToolKind::Pi, true),
+        (ToolKind::Pi, false),
+        (ToolKind::OhMyPi, true),
+        (ToolKind::OhMyPi, false),
+        (ToolKind::OpenClaw, true),
+    ] {
+        let (dir, core) = setup();
+        let mut a = Provider::new("a", tool, Some("https://a.example/v1".into()));
+        a.extra = json!({
+            "model": "shared",
+            "models": [{"id": "shared", "name": "Friendly", "reasoning": true}],
+            "context_window": 1_000_000,
+            "max_tokens": 128_000
+        });
+        core.add_provider(a, Some("test")).unwrap();
+        core.use_provider(tool, "a", true).unwrap();
+        let mut b = Provider::new("b", tool, Some("https://b.example/v1".into()));
+        b.extra = if with_model {
+            json!({"model": "shared"})
+        } else {
+            json!({})
+        };
+        core.add_provider(b, Some("test")).unwrap();
+        core.use_provider(tool, "b", true).unwrap();
+        core.use_provider(tool, "b", true).unwrap();
+        let (path, pointer) = match tool {
+            ToolKind::Pi => ("home/.pi/agent/models.json", "/providers/xfade/models/0"),
+            ToolKind::OhMyPi => ("home/.omp/agent/models.yml", "/providers/xfade/models/0"),
+            ToolKind::OpenClaw => (
+                "home/.openclaw/openclaw.json",
+                "/models/providers/xfade/models/0",
+            ),
+            _ => unreachable!(),
+        };
+        let raw = std::fs::read_to_string(dir.path().join(path)).unwrap();
+        let doc: serde_json::Value = if tool == ToolKind::OhMyPi {
+            serde_yaml::from_str(&raw).unwrap()
+        } else {
+            serde_json::from_str(&raw).unwrap()
+        };
+        let model = doc.pointer(pointer).unwrap();
+        assert!(model.get("contextWindow").is_none(), "{tool}: {model}");
+        assert!(model.get("maxTokens").is_none(), "{tool}: {model}");
+        assert_eq!(model["name"], "Friendly");
+        assert_eq!(model["reasoning"], true);
+    }
+}
+
+#[test]
+fn cline_active_limits_match_explicit_model_limits() {
+    use crate::store::db::ModelCatalogEntry;
+    for catalog in [false, true] {
+        let (dir, core) = setup();
+        let mut p = Provider::new(
+            "office",
+            ToolKind::Cline,
+            Some("https://gw.example/v1".into()),
+        );
+        p.extra = json!({
+            "model": "shared",
+            "model_list": ["plain"],
+            "models": [{"id": "shared", "contextWindow": 200_000, "maxTokens": 32_000}]
+        });
+        core.add_provider(p.clone(), Some("test")).unwrap();
+        if catalog {
+            core.db()
+                .upsert_provider_catalog_entries(
+                    &p,
+                    &[ModelCatalogEntry {
+                        id: "shared".into(),
+                        context_window: Some(1_000_000),
+                        max_output_tokens: Some(128_000),
+                    }],
+                )
+                .unwrap();
+        }
+        core.use_provider(ToolKind::Cline, "office", true).unwrap();
+        let settings: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("home/.cline/data/settings/providers.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        let models: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("home/.cline/data/settings/models.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        let active = &settings["providers"]["openai-compatible"]["settings"];
+        let entry = &models["providers"]["openai-compatible"]["models"]["shared"];
+        assert_eq!(active["contextWindow"], 200_000);
+        assert_eq!(active["maxTokens"], 32_000);
+        assert_eq!(active["contextWindow"], entry["contextWindow"]);
+        assert_eq!(active["maxTokens"], entry["maxTokens"]);
+        let plain = &models["providers"]["openai-compatible"]["models"]["plain"];
+        assert!(plain.get("contextWindow").is_none());
+        assert!(plain.get("maxTokens").is_none());
+    }
+}
+
+#[test]
+fn pi_use_provider_writes_catalog_limits_into_models_json() {
+    use crate::store::db::ModelCatalogEntry;
+
+    let (dir, core) = setup();
+    write_initial_pi(&dir);
+    let mut p = Provider::new("office", ToolKind::Pi, Some("https://gw.example/v1".into()));
+    p.extra = json!({
+        "model": "claude-sonnet-5-5",
+        "model_list": ["gemini-4-hydrogen", "claude-sonnet-5-5"]
+    });
+    core.add_provider(p.clone(), Some("sk-test")).unwrap();
+    core.db()
+        .upsert_provider_catalog_entries(
+            &p,
+            &[
+                ModelCatalogEntry {
+                    id: "claude-sonnet-5-5".into(),
+                    context_window: Some(1_000_000),
+                    max_output_tokens: Some(128_000),
+                },
+                ModelCatalogEntry {
+                    id: "gemini-4-hydrogen".into(),
+                    context_window: Some(1_000_000),
+                    max_output_tokens: Some(64_000),
+                },
+            ],
+        )
+        .unwrap();
+
+    core.use_provider(ToolKind::Pi, "office", true).unwrap();
+
+    let raw = std::fs::read_to_string(dir.path().join("home/.pi/agent/models.json")).unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let models = doc["providers"]["xfade"]["models"].as_array().unwrap();
+    assert_eq!(models[0]["id"], "claude-sonnet-5-5");
+    assert_eq!(models[0]["contextWindow"], 1_000_000);
+    assert_eq!(models[0]["maxTokens"], 128_000);
+    assert_eq!(models[1]["id"], "gemini-4-hydrogen");
+    assert_eq!(models[1]["contextWindow"], 1_000_000);
+    assert_eq!(models[1]["maxTokens"], 64_000);
+}
+
+#[test]
+fn use_provider_writes_catalog_limits_for_omp_openclaw_opencode_cline_and_codex() {
+    use crate::store::db::ModelCatalogEntry;
+
+    let (dir, core) = setup();
+    let entries = vec![
+        ModelCatalogEntry {
+            id: "claude-sonnet-5-5".into(),
+            context_window: Some(1_000_000),
+            max_output_tokens: Some(128_000),
+        },
+        ModelCatalogEntry {
+            id: "gemini-4-hydrogen".into(),
+            context_window: Some(512_000),
+            max_output_tokens: Some(64_000),
+        },
+    ];
+    for tool in [
+        ToolKind::OhMyPi,
+        ToolKind::OpenClaw,
+        ToolKind::OpenCode,
+        ToolKind::Cline,
+        ToolKind::Codex,
+    ] {
+        let p = Provider::new("office", tool, Some("https://gw.example/v1".into()));
+        core.db()
+            .upsert_provider_catalog_entries(&p, &entries)
+            .unwrap();
+    }
+
+    // OMP
+    let mut omp_p = Provider::new(
+        "office",
+        ToolKind::OhMyPi,
+        Some("https://gw.example/v1".into()),
+    );
+    omp_p.extra = json!({
+        "model": "claude-sonnet-5-5",
+        "model_list": ["gemini-4-hydrogen"]
+    });
+    core.add_provider(omp_p, Some("sk-test")).unwrap();
+    core.use_provider(ToolKind::OhMyPi, "office", true).unwrap();
+    let omp_raw = std::fs::read_to_string(dir.path().join("home/.omp/agent/models.yml")).unwrap();
+    let omp_doc: serde_json::Value = serde_yaml::from_str(&omp_raw).unwrap();
+    let omp_models = omp_doc["providers"]["xfade"]["models"].as_array().unwrap();
+    assert_eq!(omp_models[0]["contextWindow"], 1_000_000);
+    assert_eq!(omp_models[0]["maxTokens"], 128_000);
+    assert_eq!(omp_models[1]["contextWindow"], 512_000);
+    assert_eq!(omp_models[1]["maxTokens"], 64_000);
+
+    // OpenClaw
+    let mut claw_p = Provider::new(
+        "office",
+        ToolKind::OpenClaw,
+        Some("https://gw.example/v1".into()),
+    );
+    claw_p.extra = json!({
+        "model": "claude-sonnet-5-5",
+        "model_list": ["gemini-4-hydrogen"]
+    });
+    core.add_provider(claw_p, Some("sk-test")).unwrap();
+    core.use_provider(ToolKind::OpenClaw, "office", true)
+        .unwrap();
+    let claw_raw =
+        std::fs::read_to_string(dir.path().join("home/.openclaw/openclaw.json")).unwrap();
+    let claw_doc: serde_json::Value = serde_json::from_str(&claw_raw).unwrap();
+    let claw_models = claw_doc["models"]["providers"]["xfade"]["models"]
+        .as_array()
+        .unwrap();
+    assert_eq!(claw_models[0]["contextWindow"], 1_000_000);
+    assert_eq!(claw_models[0]["maxTokens"], 128_000);
+    assert_eq!(claw_models[1]["contextWindow"], 512_000);
+    assert_eq!(claw_models[1]["maxTokens"], 64_000);
+
+    // OpenCode
+    let mut oc_p = Provider::new(
+        "office",
+        ToolKind::OpenCode,
+        Some("https://gw.example/v1".into()),
+    );
+    oc_p.extra = json!({
+        "model": "claude-sonnet-5-5",
+        "model_list": ["gemini-4-hydrogen"]
+    });
+    core.add_provider(oc_p, Some("sk-test")).unwrap();
+    core.use_provider(ToolKind::OpenCode, "office", true)
+        .unwrap();
+    let oc_raw =
+        std::fs::read_to_string(dir.path().join("home/.config/opencode/opencode.json")).unwrap();
+    let oc_doc: serde_json::Value = serde_json::from_str(&oc_raw).unwrap();
+    let oc_models = &oc_doc["provider"]["office"]["models"];
+    assert_eq!(
+        oc_models["claude-sonnet-5-5"]["limit"]["context"],
+        1_000_000
+    );
+    assert_eq!(oc_models["claude-sonnet-5-5"]["limit"]["output"], 128_000);
+    assert_eq!(oc_models["gemini-4-hydrogen"]["limit"]["context"], 512_000);
+    assert_eq!(oc_models["gemini-4-hydrogen"]["limit"]["output"], 64_000);
+
+    // Cline
+    let mut cline_p = Provider::new(
+        "office",
+        ToolKind::Cline,
+        Some("https://gw.example/v1".into()),
+    );
+    cline_p.extra = json!({
+        "model": "claude-sonnet-5-5",
+        "model_list": ["gemini-4-hydrogen"]
+    });
+    core.add_provider(cline_p, Some("sk-test")).unwrap();
+    core.use_provider(ToolKind::Cline, "office", true).unwrap();
+    let cline_settings_raw =
+        std::fs::read_to_string(dir.path().join("home/.cline/data/settings/providers.json"))
+            .unwrap();
+    let cline_settings: serde_json::Value = serde_json::from_str(&cline_settings_raw).unwrap();
+    assert_eq!(
+        cline_settings["providers"]["openai-compatible"]["settings"]["contextWindow"],
+        1_000_000
+    );
+    assert_eq!(
+        cline_settings["providers"]["openai-compatible"]["settings"]["maxTokens"],
+        128_000
+    );
+    let cline_models_raw =
+        std::fs::read_to_string(dir.path().join("home/.cline/data/settings/models.json")).unwrap();
+    let cline_models: serde_json::Value = serde_json::from_str(&cline_models_raw).unwrap();
+    assert_eq!(
+        cline_models["providers"]["openai-compatible"]["models"]["gemini-4-hydrogen"]
+            ["contextWindow"],
+        512_000
+    );
+    assert_eq!(
+        cline_models["providers"]["openai-compatible"]["models"]["gemini-4-hydrogen"]["maxTokens"],
+        64_000
+    );
+
+    // Codex
+    let mut codex_p = Provider::new(
+        "office",
+        ToolKind::Codex,
+        Some("https://gw.example/v1".into()),
+    );
+    codex_p.extra = json!({ "model": "claude-sonnet-5-5" });
+    core.add_provider(codex_p, Some("sk-test")).unwrap();
+    core.use_provider(ToolKind::Codex, "office", true).unwrap();
+    let codex_raw = std::fs::read_to_string(dir.path().join("home/.codex/config.toml")).unwrap();
+    let codex_cfg: toml::Value = toml::from_str(&codex_raw).unwrap();
+    assert_eq!(
+        codex_cfg["model_context_window"].as_integer(),
+        Some(1_000_000)
+    );
+}
+
+#[test]
 fn omp_switch_to_custom_then_official_restores_default_provider() {
     let (dir, core) = setup();
     std::fs::create_dir_all(dir.path().join("home/.omp/agent")).unwrap();
@@ -660,6 +1048,81 @@ fn parse_models_response_supports_data_models_and_array_shapes() {
 }
 
 #[test]
+fn parse_models_catalog_response_extracts_context_and_output_limits() {
+    use crate::store::db::ModelCatalogEntry;
+
+    let body = br#"{"object":"list","data":[
+        {"id":"claude-sonnet-5-5","max_input_tokens":1000000,"max_output_tokens":128000},
+        {"id":"local","context_length":224000,"top_provider":{"max_completion_tokens":32000}},
+        {"id":"plain"},
+        {"id":"zero","max_input_tokens":0,"max_output_tokens":null}
+    ]}"#;
+    assert_eq!(
+        parse_models_catalog_response(body).unwrap(),
+        vec![
+            ModelCatalogEntry {
+                id: "claude-sonnet-5-5".into(),
+                context_window: Some(1_000_000),
+                max_output_tokens: Some(128_000),
+            },
+            ModelCatalogEntry {
+                id: "local".into(),
+                context_window: Some(224_000),
+                max_output_tokens: Some(32_000),
+            },
+            ModelCatalogEntry {
+                id: "plain".into(),
+                context_window: None,
+                max_output_tokens: None,
+            },
+            ModelCatalogEntry {
+                id: "zero".into(),
+                context_window: None,
+                max_output_tokens: None,
+            },
+        ]
+    );
+}
+
+#[test]
+fn provider_catalog_entries_persist_context_and_max_output_tokens() {
+    use crate::store::db::ModelCatalogEntry;
+
+    let (_dir, core) = setup();
+    let p = Provider::new("office", ToolKind::Pi, Some("https://gw.example/v1".into()));
+    let n = core
+        .db()
+        .upsert_provider_catalog_entries(
+            &p,
+            &[
+                ModelCatalogEntry {
+                    id: "claude-sonnet-5-5".into(),
+                    context_window: Some(1_000_000),
+                    max_output_tokens: Some(128_000),
+                },
+                ModelCatalogEntry {
+                    id: "plain".into(),
+                    context_window: None,
+                    max_output_tokens: None,
+                },
+            ],
+        )
+        .unwrap();
+    assert_eq!(n, 2);
+    let rows = core.db().list_provider_catalog(Some("office")).unwrap();
+    assert_eq!(rows.len(), 2);
+    let claude = rows
+        .iter()
+        .find(|r| r.model_id == "claude-sonnet-5-5")
+        .unwrap();
+    assert_eq!(claude.context_window, Some(1_000_000));
+    assert_eq!(claude.max_output_tokens, Some(128_000));
+    let plain = rows.iter().find(|r| r.model_id == "plain").unwrap();
+    assert_eq!(plain.context_window, None);
+    assert_eq!(plain.max_output_tokens, None);
+}
+
+#[test]
 fn resolve_probe_params_rejects_official_and_returns_key_for_custom() {
     let dir = tempfile::tempdir().unwrap();
     let core = Core::with_paths(
@@ -738,22 +1201,22 @@ fn probe_target_parses_http_https_and_explicit_port() {
 }
 
 #[test]
-fn unique_probe_targets_dedups_by_id_url_and_protocol() {
+fn unique_probe_targets_dedups_by_tool_id_url_and_protocol() {
     let mut p1 = Provider::new("devops", ToolKind::ClaudeCode, Some("https://gw/a".into()));
     p1.protocol = ProviderProtocol::Messages;
     let mut p2 = Provider::new("devops", ToolKind::Codex, Some("https://gw/a".into()));
-    p2.protocol = ProviderProtocol::Messages; // exact duplicate (id, url, protocol)
+    p2.protocol = ProviderProtocol::Messages;
     let mut p3 = Provider::new("devops", ToolKind::Codex, Some("https://gw/v1".into()));
     p3.protocol = ProviderProtocol::Responses; // different url + protocol
     let p4 = Provider::new("office", ToolKind::OpenCode, Some("https://gw/a".into()));
 
-    let list = vec![p1, p2, p3, p4];
+    let list = vec![p1, p2.clone(), p2, p3, p4];
     let targets = Core::unique_probe_targets(&list);
-    assert_eq!(targets.len(), 3);
-    assert_eq!(targets[0].id, "devops");
-    assert_eq!(targets[1].id, "devops");
-    assert_eq!(targets[1].protocol, ProviderProtocol::Responses);
-    assert_eq!(targets[2].id, "office");
+    assert_eq!(targets.len(), 4);
+    assert_eq!(targets[0].tool, ToolKind::ClaudeCode);
+    assert_eq!(targets[1].tool, ToolKind::Codex);
+    assert_eq!(targets[2].protocol, ProviderProtocol::Responses);
+    assert_eq!(targets[3].id, "office");
 }
 
 #[test]

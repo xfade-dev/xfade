@@ -230,34 +230,28 @@ impl ToolAdapter for OmpAdapter {
             let base_url = client_base_url(base_url, &api_type);
 
             // Every configured model is registered so OMP's own picker can
-            // switch between them; `extra.model` leads as the default. An
-            // entry the tool already wrote keeps its own fields.
+            // switch between them; `extra.model` leads as the default. Existing
+            // non-limit fields are preserved while `extra.models` (including
+            // catalog-discovered limits) overlays matching keys. Never inject a
+            // hardcoded 128k fallback — OMP treats `contextWindow` as optional.
             let native = provider.extra.get("models").and_then(|v| v.as_array());
-            let ids = model_ids(&provider.extra);
-            let models_val = if ids.is_empty() {
-                match existing_models {
-                    Some(models) => Value::Array(models),
-                    None => json!([{
-                        "id": "gpt-4o",
-                        "name": "gpt-4o",
-                        "contextWindow": 128000
-                    }]),
+            let extra_cw = super::positive_extra_u32(&provider.extra, "context_window");
+            let extra_max_tokens = super::positive_extra_u32(&provider.extra, "max_tokens");
+            let mut ids = model_ids(&provider.extra);
+            if ids.is_empty() {
+                ids = model_ids(&json!({ "models": existing_models }));
+                if ids.is_empty() {
+                    ids.push("gpt-4o".to_string());
                 }
-            } else {
-                Value::Array(
-                    ids.iter()
-                        .map(|id| {
-                            super::native_model_entry(native, id).unwrap_or_else(|| {
-                                json!({
-                                    "id": id,
-                                    "name": id,
-                                    "contextWindow": 128000
-                                })
-                            })
-                        })
-                        .collect(),
-                )
-            };
+            }
+            let models_val = Value::Array(super::merge_pi_style_model_entries(
+                &ids,
+                native,
+                existing_models.as_ref(),
+                extra_cw,
+                extra_max_tokens,
+                true,
+            ));
 
             let mut entry = existing.cloned().unwrap_or_default();
             entry.insert("baseUrl".to_string(), json!(base_url));
@@ -562,5 +556,67 @@ mod tests {
             "openai-codex/gpt-5.6-luna"
         );
         assert!(cfg_restored["modelRoles"].get("smol").is_none());
+    }
+
+    #[test]
+    fn apply_omits_hardcoded_128k_preserves_fields_and_writes_limits() {
+        let (dir, ad) = setup();
+        std::fs::create_dir_all(dir.path().join(".omp/agent")).unwrap();
+        std::fs::write(
+            dir.path().join(".omp/agent/models.yml"),
+            serde_yaml::to_string(&json!({
+                "providers": {
+                    "xfade": {
+                        "baseUrl": "http://127.0.0.1:24860/v1",
+                        "api": "openai-completions",
+                        "apiKey": "old",
+                        "models": [{
+                            "id": "claude-sonnet-5-5",
+                            "name": "Sonnet",
+                            "reasoning": true,
+                            "contextWindow": 200000,
+                            "maxTokens": 64000
+                        }]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut p = Provider::new(
+            "office",
+            ToolKind::OhMyPi,
+            Some("https://gw.example/v1".into()),
+        );
+        p.extra = json!({
+            "model": "claude-sonnet-5-5",
+            "model_list": ["fresh-model", "zero-limit"],
+            "models": [
+                {"id": "claude-sonnet-5-5", "contextWindow": 1000000, "maxTokens": 0},
+                {"id": "zero-limit", "contextWindow": 0, "maxTokens": 0}
+            ]
+        });
+        ad.apply(&p, Some("k")).unwrap();
+
+        let raw = std::fs::read_to_string(dir.path().join(".omp/agent/models.yml")).unwrap();
+        let doc: Value = serde_yaml::from_str(&raw).unwrap();
+        let entries = doc["providers"]["xfade"]["models"].as_array().unwrap();
+        let claude = entries
+            .iter()
+            .find(|m| m["id"] == "claude-sonnet-5-5")
+            .unwrap();
+        assert_eq!(claude["name"], "Sonnet");
+        assert_eq!(claude["reasoning"], true);
+        assert_eq!(claude["contextWindow"], 1000000);
+        assert!(claude.get("maxTokens").is_none());
+
+        let fresh = entries.iter().find(|m| m["id"] == "fresh-model").unwrap();
+        assert_eq!(fresh["name"], "fresh-model");
+        assert!(fresh.get("contextWindow").is_none());
+
+        let zero = entries.iter().find(|m| m["id"] == "zero-limit").unwrap();
+        assert!(zero.get("contextWindow").is_none());
+        assert!(zero.get("maxTokens").is_none());
     }
 }

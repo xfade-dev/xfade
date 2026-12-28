@@ -101,12 +101,21 @@ pub struct ModelOverrideRow {
     pub updated_at: i64,
 }
 
+/// Model metadata discovered from a provider's `/v1/models` catalog.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ModelCatalogEntry {
+    pub id: String,
+    pub context_window: Option<u32>,
+    pub max_output_tokens: Option<u32>,
+}
+
 /// Row in `provider_catalog`: persisted `/v1/models` probe entry.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct ProviderCatalogRow {
     pub provider_id: String,
     pub model_id: String,
     pub context_window: Option<u32>,
+    pub max_output_tokens: Option<u32>,
     pub capabilities: Option<String>,
     pub fetched_at: i64,
 }

@@ -157,6 +157,45 @@ pub(crate) fn run(cli: Cli) -> Result<(), CoreError> {
             }
             core.use_provider(tool, &name, direct)?;
             println!("switched {tool} -> {name}");
+            if !direct {
+                let is_official = core
+                    .current(tool)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|p| p.is_official());
+                if !is_official {
+                    if let Ok(notice) = core.matrix_switch_notice(tool, &name) {
+                        if !notice.shadowed_tiers.is_empty() {
+                            let summary = notice
+                                .shadowed_tiers
+                                .iter()
+                                .map(|(t, pids)| format!("{}->{}", t.as_str(), pids.join("/")))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            eprintln!(
+                                "warning: tier matrix routes {summary} instead of {name} ({name} is NotInMatrix). Check with `xfade route matrix --tool {tool}` or remove stale rows with `xfade route remove`."
+                            );
+                        }
+                        if !notice.shadowed_overrides.is_empty() {
+                            let summary = notice
+                                .shadowed_overrides
+                                .iter()
+                                .map(|(m, pids)| format!("{m}->{}", pids.join("/")))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            eprintln!(
+                                "warning: model overrides route {summary} instead of {name} ({name} is NotInMatrix). Check with `xfade route explain {tool} <model>`."
+                            );
+                        }
+                        if !notice.ignored_outside_providers.is_empty() {
+                            println!(
+                                "note: ignored matrix rows outside tool routes ({}); requests follow {tool} routes starting with {name}",
+                                notice.ignored_outside_providers.join(", ")
+                            );
+                        }
+                    }
+                }
+            }
             if tool == ToolKind::Agy {
                 if let Ok(Some(cur)) = core.current(ToolKind::Agy) {
                     if !cur.is_official() {
