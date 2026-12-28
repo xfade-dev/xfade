@@ -9,6 +9,7 @@ pub mod classifier;
 pub mod decision;
 pub mod execution;
 pub mod plan;
+pub mod profile;
 pub mod resolver;
 pub mod state;
 
