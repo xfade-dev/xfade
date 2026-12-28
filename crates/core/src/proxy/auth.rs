@@ -13,6 +13,9 @@ use crate::models::ToolKind;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClientIdentity(pub ToolKind);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileOverride(pub String);
+
 /// True for `localhost` and any loopback IP literal (`127.0.0.0/8`, `::1`),
 /// with or without IPv6 brackets.
 pub(crate) fn is_loopback_host(host: &str) -> bool {
@@ -168,10 +171,12 @@ pub async fn auth_guard(
     let presented = header_tok.as_deref().or(query_tok.as_deref());
 
     let mut identity: Option<ClientIdentity> = None;
+    let mut profile_override: Option<ProfileOverride> = None;
     if let Some(tok) = presented {
-        if let Some(tool) = svc.token_manager.validate(tok) {
+        if let Some((tool, profile)) = svc.token_manager.validate_scoped(tok) {
             identity = Some(ClientIdentity(tool));
-        } else if tok.starts_with("xfade-local-") {
+            profile_override = profile.map(ProfileOverride);
+        } else if tok.starts_with("xfade-local-") || tok.starts_with("xfade-prof-") {
             // Invalid virtual tokens must not fall back to a query key.
             return (
                 StatusCode::UNAUTHORIZED,
@@ -198,6 +203,9 @@ pub async fn auth_guard(
 
     if let Some(id) = identity {
         req.extensions_mut().insert(id);
+    }
+    if let Some(profile) = profile_override {
+        req.extensions_mut().insert(profile);
     }
     strip_client_credentials(&mut req);
     next.run(req).await
@@ -370,6 +378,54 @@ mod tests {
         let (status, identity) = test_auth_call_with_token(tm.clone(), &token).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(identity, Some(ClientIdentity(ToolKind::ClaudeCode)));
+    }
+
+    #[tokio::test]
+    async fn auth_middleware_attaches_profile_override_extension() {
+        use axum::middleware::from_fn_with_state;
+        use axum::routing::post;
+        use axum::Router;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(crate::store::Db::open_in_dir(dir.path()).unwrap());
+        let tm = Arc::new(crate::store::tokens::TokenManager::new(db));
+        let normal = tm.get_or_create(ToolKind::Codex).unwrap();
+        let scoped = tm.create_profile_token(ToolKind::Codex, "heavy").unwrap();
+
+        for (tok, expected_profile) in [
+            (normal.as_str(), None),
+            (scoped.as_str(), Some(ProfileOverride("heavy".into()))),
+        ] {
+            let core = crate::proxy::testsupport::test_core(&dir, &[]);
+            let mut svc = ProxyService::new(core);
+            svc.token_manager = tm.clone();
+            let svc = Arc::new(svc);
+            let captured = Arc::new(std::sync::Mutex::new((None, None)));
+            let cap = captured.clone();
+            let app = Router::new()
+                .route(
+                    "/test",
+                    post(|req: axum::extract::Request| async move {
+                        let id = req.extensions().get::<ClientIdentity>().copied();
+                        let prof = req.extensions().get::<ProfileOverride>().cloned();
+                        *cap.lock().unwrap() = (id, prof);
+                        StatusCode::OK
+                    }),
+                )
+                .layer(from_fn_with_state(svc, auth_guard));
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri("/test")
+                .header("Authorization", format!("Bearer {tok}"))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let (id, prof) = captured.lock().unwrap().clone();
+            assert_eq!(id, Some(ClientIdentity(ToolKind::Codex)));
+            assert_eq!(prof, expected_profile);
+        }
     }
 
     #[tokio::test]

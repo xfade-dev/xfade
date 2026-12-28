@@ -267,6 +267,7 @@ impl Database {
                 updated_at = excluded.updated_at",
             params![trimmed, description.trim(), json, bundle_json, now],
         )?;
+        self.bump_routing_gen();
         Ok(())
     }
 
@@ -365,12 +366,23 @@ impl Database {
         Ok(count)
     }
 
-    /// Delete a saved model map profile by name.
+    /// Delete a saved model map profile by name and revoke any tokens bound to it.
     pub fn delete_model_map_profile(&self, name: &str) -> Result<bool> {
-        let affected = self.conn().execute(
+        let trimmed = name.trim();
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let affected = tx.execute(
             "DELETE FROM model_map_profiles WHERE name = ?1",
-            params![name.trim()],
+            params![trimmed],
         )?;
+        tx.execute(
+            "DELETE FROM profile_tokens WHERE profile = ?1",
+            params![trimmed],
+        )?;
+        tx.commit()?;
+        if affected > 0 {
+            self.bump_routing_gen();
+        }
         Ok(affected > 0)
     }
 }

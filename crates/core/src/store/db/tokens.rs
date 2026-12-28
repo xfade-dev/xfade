@@ -59,4 +59,45 @@ impl Database {
         )?;
         Ok(())
     }
+
+    /// Persist a profile-scoped loopback token.
+    pub fn upsert_profile_token(
+        &self,
+        token: &str,
+        tool: &str,
+        profile: &str,
+        created_at_secs: u64,
+    ) -> Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO profile_tokens (token, tool, profile, created_at_secs)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(token) DO UPDATE SET
+                tool = excluded.tool,
+                profile = excluded.profile,
+                created_at_secs = excluded.created_at_secs",
+            params![token, tool, profile.trim(), created_at_secs as i64],
+        )?;
+        Ok(())
+    }
+
+    /// List all persisted profile-scoped tokens as `(token, tool, profile)`.
+    pub fn list_profile_tokens(&self) -> Result<Vec<(String, String, String)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT token, tool, profile FROM profile_tokens ORDER BY tool, profile, token",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    /// Delete all profile-scoped tokens bound to `profile`.
+    pub fn delete_profile_tokens_for_profile(&self, profile: &str) -> Result<usize> {
+        let affected = self.conn().execute(
+            "DELETE FROM profile_tokens WHERE profile = ?1",
+            params![profile.trim()],
+        )?;
+        Ok(affected)
+    }
 }

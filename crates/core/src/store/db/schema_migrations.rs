@@ -96,6 +96,14 @@ impl Database {
                 created_at_secs INTEGER NOT NULL,
                 last_used_secs INTEGER
             );
+            CREATE TABLE IF NOT EXISTS profile_tokens (
+                token TEXT PRIMARY KEY,
+                tool TEXT NOT NULL,
+                profile TEXT NOT NULL,
+                created_at_secs INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_profile_tokens_profile
+                ON profile_tokens (profile);
             CREATE TABLE IF NOT EXISTS tool_routes (
                 tool TEXT PRIMARY KEY,
                 routes TEXT NOT NULL,

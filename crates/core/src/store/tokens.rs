@@ -60,18 +60,18 @@ const MISS_RELOAD_MIN_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 struct TokenCache {
-    map: HashMap<String, ToolKind>,
+    map: HashMap<String, (ToolKind, Option<String>)>,
     /// When `map` was last loaded from the database (`None`: never).
     loaded_at: Option<Instant>,
 }
 
 impl TokenCache {
     /// Constant-time lookup (compares against every entry).
-    fn find(&self, presented: &str) -> Option<ToolKind> {
+    fn find(&self, presented: &str) -> Option<(ToolKind, Option<String>)> {
         let mut found = None;
-        for (token, tool) in &self.map {
+        for (token, scope) in &self.map {
             if token_matches(token, presented) {
-                found = Some(*tool);
+                found = Some(scope.clone());
             }
         }
         found
@@ -105,7 +105,7 @@ impl TokenManager {
     pub fn get_or_create(&self, tool: ToolKind) -> Result<String> {
         if let Some((existing_token, _, _)) = self.db.get_client_token(tool.as_str())? {
             if let Ok(mut cache) = self.cache.write() {
-                cache.map.insert(existing_token.clone(), tool);
+                cache.map.insert(existing_token.clone(), (tool, None));
             }
             return Ok(existing_token);
         }
@@ -118,7 +118,41 @@ impl TokenManager {
             .upsert_client_token(tool.as_str(), &token, created_at)?;
 
         if let Ok(mut cache) = self.cache.write() {
-            cache.map.insert(token.clone(), tool);
+            cache.map.insert(token.clone(), (tool, None));
+        }
+
+        Ok(token)
+    }
+
+    /// Retrieve an existing profile-scoped loopback token for `(tool, profile)`,
+    /// or generate and persist a new one (`xfade-prof-<tool>-<hex24>`).
+    pub fn create_profile_token(&self, tool: ToolKind, profile: &str) -> Result<String> {
+        let trimmed = profile.trim();
+        if let Ok(rows) = self.db.list_profile_tokens() {
+            if let Some((existing, _, _)) = rows
+                .into_iter()
+                .find(|(_, t, p)| t == tool.as_str() && p == trimmed)
+            {
+                if let Ok(mut cache) = self.cache.write() {
+                    cache
+                        .map
+                        .insert(existing.clone(), (tool, Some(trimmed.to_string())));
+                }
+                return Ok(existing);
+            }
+        }
+
+        let hex = generate_random_hex24();
+        let token = format!("xfade-prof-{}-{}", tool.as_str(), hex);
+        let created_at = now_secs();
+
+        self.db
+            .upsert_profile_token(&token, tool.as_str(), trimmed, created_at)?;
+
+        if let Ok(mut cache) = self.cache.write() {
+            cache
+                .map
+                .insert(token.clone(), (tool, Some(trimmed.to_string())));
         }
 
         Ok(token)
@@ -147,6 +181,11 @@ impl TokenManager {
     /// or a miss on a table older than `MISS_RELOAD_MIN_INTERVAL` (e.g. a token
     /// just created by another process), reloads all tokens from SQLite.
     pub fn validate(&self, token: &str) -> Option<ToolKind> {
+        self.validate_scoped(token).map(|(tool, _)| tool)
+    }
+
+    /// Validate a client or profile-scoped token, returning `(tool, profile_override)`.
+    pub fn validate_scoped(&self, token: &str) -> Option<(ToolKind, Option<String>)> {
         let clean = token.trim();
         if clean.is_empty() {
             return None;
@@ -156,10 +195,10 @@ impl TokenManager {
             let cache = self.cache.read().ok()?;
             let age = cache.loaded_at.map(|t| t.elapsed());
             if age.is_some_and(|a| a < self.cache_ttl) {
-                if let Some(tool) = cache.find(clean) {
+                if let Some((tool, profile)) = cache.find(clean) {
                     drop(cache);
                     self.touch_last_used(tool);
-                    return Some(tool);
+                    return Some((tool, profile));
                 }
             }
             age
@@ -172,21 +211,27 @@ impl TokenManager {
         }
 
         let rows = self.db.list_client_tokens().ok()?;
+        let prof_rows = self.db.list_profile_tokens().unwrap_or_default();
         let mut fresh = TokenCache {
-            map: HashMap::with_capacity(rows.len()),
+            map: HashMap::with_capacity(rows.len() + prof_rows.len()),
             loaded_at: Some(Instant::now()),
         };
         for (tool_str, tok, _, _) in rows {
             if let Ok(tool) = ToolKind::from_str(&tool_str) {
-                fresh.map.insert(tok, tool);
+                fresh.map.insert(tok, (tool, None));
+            }
+        }
+        for (tok, tool_str, profile) in prof_rows {
+            if let Ok(tool) = ToolKind::from_str(&tool_str) {
+                fresh.map.insert(tok, (tool, Some(profile)));
             }
         }
         let matched = fresh.find(clean);
         if let Ok(mut cache) = self.cache.write() {
             *cache = fresh;
         }
-        if let Some(tool) = matched {
-            self.touch_last_used(tool);
+        if let Some((tool, _)) = &matched {
+            self.touch_last_used(*tool);
         }
         matched
     }
@@ -201,8 +246,10 @@ impl TokenManager {
             .upsert_client_token(tool.as_str(), &new_token, created_at)?;
 
         if let Ok(mut cache) = self.cache.write() {
-            cache.map.retain(|_, v| *v != tool);
-            cache.map.insert(new_token.clone(), tool);
+            cache
+                .map
+                .retain(|_, (v, profile)| !(*v == tool && profile.is_none()));
+            cache.map.insert(new_token.clone(), (tool, None));
         }
 
         Ok(new_token)
@@ -344,5 +391,43 @@ mod tests {
         assert!(list
             .iter()
             .any(|e| e.tool == ToolKind::Codex && e.token == t_codex));
+    }
+
+    #[test]
+    fn profile_token_roundtrip_and_isolation() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Db::open_in_dir(dir.path()).unwrap());
+        let tm = TokenManager::new(db.clone()).with_cache_ttl(Duration::from_millis(20));
+
+        let t_daily = tm.create_profile_token(ToolKind::Codex, "daily").unwrap();
+        let t_heavy = tm.create_profile_token(ToolKind::Codex, "heavy").unwrap();
+        assert!(t_daily.starts_with("xfade-prof-codex-"));
+        assert!(t_heavy.starts_with("xfade-prof-codex-"));
+        assert_ne!(t_daily, t_heavy);
+
+        // Calling again for same (tool, profile) reuses the token.
+        assert_eq!(
+            tm.create_profile_token(ToolKind::Codex, "daily").unwrap(),
+            t_daily
+        );
+
+        assert_eq!(
+            tm.validate_scoped(&t_daily),
+            Some((ToolKind::Codex, Some("daily".into())))
+        );
+        assert_eq!(
+            tm.validate_scoped(&t_heavy),
+            Some((ToolKind::Codex, Some("heavy".into())))
+        );
+        assert_eq!(tm.validate(&t_heavy), Some(ToolKind::Codex));
+
+        // Deleting profile tokens invalidates them after cache TTL reload.
+        assert_eq!(db.delete_profile_tokens_for_profile("heavy").unwrap(), 1);
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(tm.validate_scoped(&t_heavy), None);
+        assert_eq!(
+            tm.validate_scoped(&t_daily),
+            Some((ToolKind::Codex, Some("daily".into())))
+        );
     }
 }
