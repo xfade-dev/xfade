@@ -179,7 +179,10 @@ pub async fn handle(
             if endpoint == "gemini" || endpoint == "gemini_stream" {
                 uri.path()
                     .strip_prefix("/v1beta/models/")
-                    .and_then(|rest| rest.split(':').next())
+                    .map(|rest| match rest.rsplit_once(':') {
+                        Some((m, action)) if !action.is_empty() => m,
+                        _ => rest,
+                    })
                     .filter(|s| !s.is_empty())
                     .map(|s| s.to_string())
             } else {
@@ -208,13 +211,31 @@ pub async fn handle(
         }
     };
     // Precedence: explicit `combo/<profile>[:<model>]` prefix > scoped token
-    // (`ProfileOverride`) > global active state.
-    let (effective_model, profile_override, profile_from_combo) = match model
+    // (`ProfileOverride`) > global active state. Malformed `combo/...` inputs
+    // fail closed locally so they never leak to an upstream provider.
+    let (effective_model, profile_override, profile_from_combo) = if model
         .as_deref()
-        .and_then(crate::router::profile::parse_combo_model)
+        .is_some_and(|m| m.trim().starts_with("combo/"))
     {
-        Some((prof, inner)) => (inner.map(str::to_string), Some(prof.to_string()), true),
-        None => (model, token_profile, false),
+        let raw = model.as_deref().unwrap_or_default();
+        match crate::router::profile::parse_combo_model(raw) {
+            Some((prof, inner)) => (inner.map(str::to_string), Some(prof.to_string()), true),
+            None => {
+                let body_json = serde_json::json!({
+                    "error": {
+                        "code": "invalid_combo_model",
+                        "message": format!("invalid combo model '{raw}'; expected combo/<profile> or combo/<profile>:<model>"),
+                    }
+                });
+                return Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body_json.to_string()))
+                    .unwrap();
+            }
+        }
+    } else {
+        (model, token_profile, false)
     };
     let mut resp = forward_with_failover(
         &svc,

@@ -1009,6 +1009,51 @@ fn run_with_profile_rejects_unknown_profile() {
         .stderr(predicates::str::contains(
             "cannot be combined with --direct",
         ));
+
+    xfade(home.path())
+        .args([
+            "codex",
+            "office",
+            "--profile",
+            "missing",
+            "--base-url",
+            "https://other.example/v1",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "cannot be combined with --base-url",
+        ));
+
+    xfade(home.path())
+        .args([
+            "codex",
+            "office",
+            "--profile",
+            "missing",
+            "--key",
+            "override",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "cannot be combined with --base-url",
+        ));
+
+    xfade(home.path())
+        .args([
+            "codex",
+            "office",
+            "--profile",
+            "missing",
+            "--key-env",
+            "SOME_KEY",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "cannot be combined with --base-url",
+        ));
 }
 
 #[test]
@@ -1116,18 +1161,34 @@ fn run_with_profile_injects_scoped_gateway_token_and_leaves_config_untouched() {
     let dump = home.path().join("codex-env.txt");
     install_env_capturing_bin(&bin_dir, "codex", &dump);
 
-    xfade(home.path())
-        .env("PATH", &bin_dir)
-        .args(["run", "--tool", "codex", "office", "--profile", "heavy"])
-        .assert()
-        .success();
+    for args in [
+        vec!["run", "--tool", "codex", "office", "--profile", "heavy"],
+        vec!["codex", "office", "--profile", "heavy"],
+    ] {
+        let _ = fs::remove_file(&dump);
+        xfade(home.path())
+            .env("PATH", &bin_dir)
+            .env("OPENAI_API_KEY", "parent-openai-secret")
+            .env("ANTHROPIC_API_KEY", "parent-anthropic-secret")
+            .args(args)
+            .assert()
+            .success();
 
-    let env = fs::read_to_string(&dump).unwrap();
-    assert!(
-        env.contains("XFADE_CODEX_KEY=xfade-prof-codex-"),
-        "expected profile-scoped token in child env:\n{env}"
-    );
-    assert_eq!(fs::read_to_string(&config).unwrap(), original);
+        let env = fs::read_to_string(&dump).unwrap();
+        assert!(
+            env.contains("XFADE_CODEX_KEY=xfade-prof-codex-"),
+            "expected profile-scoped token in child env:\n{env}"
+        );
+        assert!(
+            !env.contains("parent-openai-secret"),
+            "parent OPENAI_API_KEY leaked into child env:\n{env}"
+        );
+        assert!(
+            !env.contains("parent-anthropic-secret"),
+            "parent ANTHROPIC_API_KEY leaked into child env:\n{env}"
+        );
+        assert_eq!(fs::read_to_string(&config).unwrap(), original);
+    }
     drop(listener);
 }
 

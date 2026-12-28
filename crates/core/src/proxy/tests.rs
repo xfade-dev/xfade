@@ -4119,3 +4119,137 @@ async fn proxy_combo_prefix_strips_prefix_on_passthrough() {
     let req_json: serde_json::Value = serde_json::from_str(&recorded.body).unwrap();
     assert_eq!(req_json["model"], "plain-model");
 }
+
+#[tokio::test]
+async fn proxy_bare_combo_preserves_tier_when_upstream_model_looks_smaller() {
+    use crate::model_alias::{RouteSource, Tier};
+
+    let dir = tempfile::tempdir().unwrap();
+    let up_a = MockUpstream::spawn().await;
+    let up_b = MockUpstream::spawn().await;
+    let core = test_core(&dir, &[]);
+    core.add_provider(
+        crate::models::Provider::new("pa", crate::models::ToolKind::Codex, Some(up_a.url())),
+        Some("ka"),
+    )
+    .unwrap();
+    core.add_provider(
+        crate::models::Provider::new("pb", crate::models::ToolKind::Codex, Some(up_b.url())),
+        Some("kb"),
+    )
+    .unwrap();
+    core.db()
+        .set_routes(&["pa".into(), "pb".into()], None, "chat")
+        .unwrap();
+    // Flagship tier deliberately points to a model name that heuristics classify as Fast.
+    core.db()
+        .upsert_tier_route(
+            "*",
+            Tier::Flagship,
+            "pb",
+            "gpt-5-mini",
+            Some(1),
+            None,
+            RouteSource::Manual,
+        )
+        .unwrap();
+    core.db()
+        .save_model_map_profile("flagship-mini", "tier test", None)
+        .unwrap();
+    core.db()
+        .delete_tier_route("*", Tier::Flagship, "pb")
+        .unwrap();
+
+    let url = spawn_service(ProxyService::new(core)).await;
+    up_a.respond_with(
+        200,
+        r#"{"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+    );
+    up_b.respond_with(
+        200,
+        r#"{"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+    );
+
+    let (status, _) = http_post_json(
+        &url,
+        "/v1/chat/completions",
+        r#"{"model":"combo/flagship-mini","messages":[{"role":"user","content":"hi"}]}"#,
+        "Bearer x",
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(up_a.call_count().await, 0);
+    assert_eq!(up_b.call_count().await, 1);
+    let recorded = up_b.last_request().await;
+    let req_json: serde_json::Value = serde_json::from_str(&recorded.body).unwrap();
+    assert_eq!(req_json["model"], "gpt-5-mini");
+}
+
+#[tokio::test]
+async fn proxy_gemini_combo_keeps_explicit_model_and_clean_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let up = MockUpstream::spawn().await;
+    let core = test_core(&dir, &[]);
+    let mut gem = crate::models::Provider::new("gem", crate::models::ToolKind::Agy, Some(up.url()));
+    gem.protocol = crate::models::ProviderProtocol::Gemini;
+    core.add_provider(gem, Some("kg")).unwrap();
+    core.db()
+        .set_routes(&["gem".into()], None, "gemini")
+        .unwrap();
+    core.db()
+        .save_model_map_profile("empty", "empty profile", None)
+        .unwrap();
+
+    let url = spawn_service(ProxyService::new(core)).await;
+    up.respond_with(
+        200,
+        r#"{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}"#,
+    );
+
+    let (status, body) = http_post_json(
+        &url,
+        "/v1beta/models/combo/empty:gemini-custom:generateContent",
+        r#"{"contents":[{"parts":[{"text":"hi"}]}]}"#,
+        "Bearer x",
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let recorded = up.last_request().await;
+    assert_eq!(
+        recorded.path,
+        "/v1beta/models/gemini-custom:generateContent"
+    );
+    let req_json: serde_json::Value = serde_json::from_str(&recorded.body).unwrap();
+    assert!(req_json.get("model").is_none(), "{req_json}");
+}
+
+#[tokio::test]
+async fn proxy_malformed_combo_fails_closed_locally() {
+    let dir = tempfile::tempdir().unwrap();
+    let up = MockUpstream::spawn().await;
+    let core = test_core(&dir, &[]);
+    core.add_provider(
+        crate::models::Provider::new("pa", crate::models::ToolKind::Codex, Some(up.url())),
+        Some("ka"),
+    )
+    .unwrap();
+    core.db().set_routes(&["pa".into()], None, "chat").unwrap();
+
+    let url = spawn_service(ProxyService::new(core)).await;
+    for bad in ["combo/", "combo/missing:", "combo/:opus"] {
+        let (status, body) = http_post_json(
+            &url,
+            "/v1/chat/completions",
+            &serde_json::json!({
+                "model": bad,
+                "messages": [{"role": "user", "content": "hi"}]
+            })
+            .to_string(),
+            "Bearer x",
+        )
+        .await;
+        assert_eq!(status, 400, "{bad}: {body}");
+        assert!(body.contains("invalid_combo_model"), "{bad}: {body}");
+    }
+    assert_eq!(up.call_count().await, 0);
+}

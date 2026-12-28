@@ -1345,7 +1345,7 @@ pub(super) async fn forward_with_failover(
         Some(prof_name) => match base_state.with_profile_override(prof_name) {
             Some(overlaid) => {
                 if profile_from_combo && model.is_none() {
-                    match base_state.default_model_for_profile(prof_name) {
+                    match base_state.default_model_for_profile(prof_name, client_tool) {
                         Some(default_m) => model = Some(default_m),
                         None => {
                             let body_json = serde_json::json!({
@@ -1401,11 +1401,15 @@ pub(super) async fn forward_with_failover(
     };
 
     // When `combo/<profile>[:<model>]` was stripped, rewrite the JSON body's
-    // `model` field so passthrough routes never leak `combo/...` upstream.
+    // `model` field only if it was already present (native Gemini bodies carry
+    // the model in the URL and reject an extra `model` field in JSON).
     let rewritten_body: Option<Vec<u8>> = if profile_from_combo {
         model.as_deref().and_then(|effective| {
             let mut val = parsed?.clone();
             let obj = val.as_object_mut()?;
+            if !obj.contains_key("model") {
+                return None;
+            }
             if obj.get("model").and_then(|v| v.as_str()) == Some(effective) {
                 return None;
             }

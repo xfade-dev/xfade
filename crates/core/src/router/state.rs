@@ -152,20 +152,41 @@ impl RoutingState {
         Some(overlaid)
     }
 
-    /// Resolve a default model alias/target for bare `combo/<profile>` requests
-    /// that omit `:<model>`.
-    pub fn default_model_for_profile(&self, name: &str) -> Option<String> {
+    /// Resolve a default model alias/selector for bare `combo/<profile>` requests
+    /// that omit `:<model>`. Tier rows return the canonical tier selector
+    /// (`flagship`/`balanced`/`fast`/`aux`) rather than `upstream_model`, so
+    /// re-normalization always preserves the selected tier instead of
+    /// re-classifying a smaller upstream model name into the wrong tier.
+    pub fn default_model_for_profile(
+        &self,
+        name: &str,
+        client_tool: Option<ToolKind>,
+    ) -> Option<String> {
         let profile = self.profiles.get(name.trim())?;
         if let Some(first_alias) = profile.mappings.keys().next() {
             return Some(first_alias.clone());
         }
         if let Some(bundle) = &profile.bundle {
-            if let Some(ov) = bundle.model_overrides.first() {
+            if let Some(ov) = client_tool
+                .and_then(|t| bundle.model_overrides.iter().find(|r| r.tool == t.as_str()))
+                .or_else(|| bundle.model_overrides.iter().find(|r| r.tool == "*"))
+                .or_else(|| bundle.model_overrides.first())
+            {
                 return Some(ov.client_model.clone());
             }
             for tier in [Tier::Flagship, Tier::Balanced, Tier::Fast, Tier::Aux] {
-                if let Some(row) = bundle.tier_routes.iter().find(|r| r.tier == tier) {
-                    return Some(row.upstream_model.clone());
+                let matched = client_tool.is_some_and(|t| {
+                    bundle
+                        .tier_routes
+                        .iter()
+                        .any(|r| r.tool == t.as_str() && r.tier == tier)
+                }) || bundle
+                    .tier_routes
+                    .iter()
+                    .any(|r| r.tool == "*" && r.tier == tier)
+                    || bundle.tier_routes.iter().any(|r| r.tier == tier);
+                if matched {
+                    return Some(tier.as_str().to_string());
                 }
             }
         }
