@@ -10,6 +10,8 @@ import {
 } from "../api";
 import { createRequestGate } from "../requestGuard";
 import { useConfirm } from "./ConfirmDialog";
+import ExplainRouteBar from "./ExplainRouteBar";
+import ModelCombobox from "./ModelCombobox";
 import { useToast } from "./Toast";
 import { ArrowDownIcon, ArrowUpIcon } from "./Icons";
 import { Badge, Switch } from "./ui";
@@ -38,6 +40,7 @@ export default function RoutesEditor() {
   const [modelOverride, setModelOverride] = useState("");
   const [targetProtocol, setTargetProtocol] = useState("chat");
   const [saving, setSaving] = useState(false);
+  const [explainVersion, setExplainVersion] = useState(0);
   const loadGate = useRef(createRequestGate());
 
   const load = useCallback(() => {
@@ -111,6 +114,7 @@ export default function RoutesEditor() {
           setRouteModels({});
           setModelOverride("");
           setTargetProtocol("chat");
+          setExplainVersion((v) => v + 1);
           showToast("Global routes cleared", "success");
           return;
         }
@@ -133,6 +137,7 @@ export default function RoutesEditor() {
           targetProtocol
         );
       }
+      setExplainVersion((v) => v + 1);
       showToast("Routes saved (takes effect immediately)", "success");
     } catch (e) {
       showToast(String(e), "error");
@@ -162,6 +167,7 @@ export default function RoutesEditor() {
       setRouteModels({});
       setModelOverride("");
       setTargetProtocol("chat");
+      setExplainVersion((v) => v + 1);
       showToast(`Cleared ${scopeLabel}`, "success");
     } catch (e) {
       showToast(String(e), "error");
@@ -299,20 +305,31 @@ export default function RoutesEditor() {
                       {id}
                     </td>
                     <td className="py-2.5 pr-3">
-                      <input
-                        className="console-input w-full py-1 text-xs font-mono"
-                        value={routeModels[id] ?? ""}
-                        disabled={!enabled || selectedTool !== "__global__"}
-                        title={
-                          selectedTool === "__global__"
-                            ? undefined
-                            : "Per-route upstream model is configured under Global (fallback)"
-                        }
-                        onChange={(e) => setUpstreamModel(id, e.target.value)}
-                        placeholder={
-                          selectedTool === "__global__" ? "(default)" : "(global only)"
-                        }
-                      />
+                      {enabled && selectedTool === "__global__" ? (
+                        <ModelCombobox
+                          providerId={id}
+                          value={routeModels[id] ?? ""}
+                          ariaLabel={`Upstream model for ${id}`}
+                          className="py-1 text-xs"
+                          placeholder="(default)"
+                          onChange={(val) => setUpstreamModel(id, val)}
+                        />
+                      ) : (
+                        <input
+                          className="console-input w-full py-1 text-xs font-mono"
+                          value={routeModels[id] ?? ""}
+                          disabled={!enabled || selectedTool !== "__global__"}
+                          title={
+                            selectedTool === "__global__"
+                              ? undefined
+                              : "Per-route upstream model is configured under Global (fallback)"
+                          }
+                          onChange={(e) => setUpstreamModel(id, e.target.value)}
+                          placeholder={
+                            selectedTool === "__global__" ? "(default)" : "(global only)"
+                          }
+                        />
+                      )}
                     </td>
                     <td className="py-2.5 pl-2 pr-4 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1">
@@ -343,6 +360,14 @@ export default function RoutesEditor() {
           </table>
         </div>
       )}
+
+      <div className="p-4 border-t border-[var(--border)]">
+        <ExplainRouteBar
+          tool={selectedTool === "__global__" ? "*" : selectedTool}
+          refreshKey={explainVersion}
+          savedNote="reflects saved config"
+        />
+      </div>
     </div>
   );
 }

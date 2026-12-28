@@ -61,7 +61,9 @@ fn draw_content(f: &mut Frame, app: &App, stats: &[StatsRow], mode: GradientMode
 
     draw_fader(f, app, stats, chunks[0], mode);
 
-    if area.width >= DUAL_PANE_MIN_WIDTH && area.height >= DUAL_PANE_MIN_HEIGHT {
+    if app.is_model_mapping() {
+        draw_model_map(f, app, chunks[1], area.height);
+    } else if area.width >= DUAL_PANE_MIN_WIDTH && area.height >= DUAL_PANE_MIN_HEIGHT {
         let cols = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
@@ -105,6 +107,10 @@ fn draw_content(f: &mut Frame, app: &App, stats: &[StatsRow], mode: GradientMode
 
     if app.tool_picker.is_some() {
         draw_tool_picker(f, app, area);
+    }
+
+    if app.explain_overlay.is_some() {
+        draw_explain_overlay(f, app, area);
     }
 
     if app.show_help {
@@ -176,6 +182,7 @@ fn tool_tabs(app: &App, width: u16) -> Line<'static> {
 }
 
 mod dashboard;
+mod explain_bar;
 mod fader;
 mod forms;
 mod model_list;
@@ -185,6 +192,7 @@ mod theme;
 mod tool_picker;
 
 use dashboard::*;
+use explain_bar::*;
 use fader::*;
 use forms::*;
 use model_list::*;
@@ -192,6 +200,10 @@ use picker::*;
 use routing::*;
 use theme::*;
 use tool_picker::*;
+
+pub(crate) fn explain_bar_min_height() -> u16 {
+    explain_bar::EXPLAIN_BAR_MIN_HEIGHT
+}
 
 fn keycap_item_spans(key: &str, desc: &str) -> Vec<Span<'static>> {
     let dim_style = Style::default().fg(Color::DarkGray);
@@ -352,8 +364,14 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         } else {
             &[("j/k", "move"), ("Enter", "restore"), ("Esc/q", "close")]
         }
+    } else if app.explain_overlay.is_some() {
+        &[("type", "model"), ("Backspace", "del"), ("Esc", "back")]
     } else if let Some(mm) = app.model_map.as_ref() {
-        if mm.editing.is_some() {
+        if mm.actions_menu.is_some() {
+            &[("↑/↓", "move"), ("Enter", "run"), ("Esc/x", "close")]
+        } else if mm.explain_bar.focused {
+            &[("type", "model"), ("Enter", "detail"), ("Esc", "done")]
+        } else if mm.editing.is_some() {
             &[
                 ("Tab", "field"),
                 ("←/→", "choose"),
@@ -361,71 +379,83 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 ("Enter", "save"),
                 ("Esc", "back"),
             ]
-        } else if let Some(tp) = mm.template_picker.as_ref() {
-            if tp.selected_row.is_some() {
-                &[
-                    ("↑/↓", "row"),
-                    ("←/→", "model"),
-                    ("v", "prov"),
-                    ("x", "clr"),
-                    ("Space", "mode"),
-                    ("Enter", "apply"),
-                    ("Tab", "hdr"),
-                ]
-            } else {
-                &[
-                    ("↑/↓", "tpl"),
-                    ("←/→", "prov"),
-                    ("Tab", "edit"),
-                    ("p", "prb"),
-                    ("s", "sync"),
-                    ("Space", "mode"),
-                    ("Enter", "ok"),
-                    ("Esc", "back"),
-                ]
-            }
         } else if mm.unmatched_overlay.is_some() {
             &[
                 ("j/k", "row"),
-                ("←/→", "model"),
+                ("Enter", "pick"),
                 ("Tab", "prov"),
                 ("Space", "tier/ov"),
-                ("Enter", "apply"),
+                ("a", "apply"),
                 ("Esc", "back"),
             ]
-        } else if let Some(pp) = mm.profile_picker.as_ref() {
-            if pp.saving_name.is_some() {
-                &[("type", "name"), ("Enter", "save"), ("Esc", "cancel")]
-            } else {
-                &[
-                    ("j/k", "move"),
-                    ("Enter", "switch"),
-                    ("s", "save"),
-                    ("d", "del"),
-                    ("Space", "mode"),
-                    ("Esc", "back"),
-                ]
-            }
-        } else if mm.explain_overlay.is_some() {
-            &[("type", "model"), ("Backspace", "del"), ("Esc", "back")]
         } else if mm.suggest_overlay.is_some() {
             &[("Space", "strategy"), ("Enter", "commit"), ("Esc", "back")]
         } else {
-            &[
-                ("j/k", "mv"),
-                ("a/e/d", "rule"),
-                ("t", "tpl"),
-                ("f", "fix"),
-                ("p", "prof"),
-                ("?", "exp"),
-                ("g", "ai"),
-                ("u", "undo"),
-                ("c", "cat"),
-                ("Esc", "back"),
-            ]
+            match mm.tab {
+                crate::tui::app::ModelMapTab::Rules => &[
+                    ("↑↓←→", "move"),
+                    ("Enter", "pick"),
+                    ("a", "add"),
+                    ("d", "clear"),
+                    ("/", "explain"),
+                    ("f", "fix"),
+                    ("Tab", "view"),
+                    ("x", "actions"),
+                    ("Esc", "back"),
+                ],
+                crate::tui::app::ModelMapTab::Templates => {
+                    if mm
+                        .template_picker
+                        .as_ref()
+                        .is_some_and(|tp| tp.focus == crate::tui::app::TemplateFocus::Rows)
+                    {
+                        &[
+                            ("↑/↓", "row"),
+                            ("Enter", "pick"),
+                            ("←/→", "prov"),
+                            ("d", "clr"),
+                            ("Tab", "view"),
+                            ("x", "actions"),
+                            ("Esc", "back"),
+                        ]
+                    } else {
+                        &[
+                            ("↑/↓", "tpl"),
+                            ("←/→", "prov"),
+                            ("e", "edit"),
+                            ("Enter", "apply"),
+                            ("p", "probe"),
+                            ("Tab", "view"),
+                            ("x", "actions"),
+                            ("Esc", "back"),
+                        ]
+                    }
+                }
+                crate::tui::app::ModelMapTab::Profiles => {
+                    if mm
+                        .profile_picker
+                        .as_ref()
+                        .is_some_and(|pp| pp.saving_name.is_some())
+                    {
+                        &[("type", "name"), ("Enter", "save"), ("Esc", "cancel")]
+                    } else {
+                        &[
+                            ("↑/↓", "move"),
+                            ("Enter", "switch"),
+                            ("s", "save"),
+                            ("d", "del"),
+                            ("Tab", "view"),
+                            ("x", "actions"),
+                            ("Esc", "back"),
+                        ]
+                    }
+                }
+            }
         }
     } else if let Some(r) = app.routes_edit.as_ref() {
-        if r.editing_model {
+        if r.explain_bar.focused {
+            &[("type", "model"), ("Enter", "detail"), ("Esc", "done")]
+        } else if r.editing_model {
             &[
                 ("←/→", "probed"),
                 ("Ctrl+P", "models"),
@@ -438,6 +468,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 ("Space", "toggle"),
                 ("+/-", "order"),
                 ("e", "model"),
+                ("/", "explain"),
                 ("Enter", "save"),
                 ("Esc", "cancel"),
             ]
@@ -580,6 +611,7 @@ fn draw_help_overlay(f: &mut Frame, app: &App, area: Rect) {
             row("Space", "Enable / disable provider in route"),
             row("+/K, -/J", "Move provider up / down in failover order"),
             row("e / m", "Edit per-route upstream model override"),
+            row("/", "Focus live Explain bar (Enter for detail)"),
             row("Enter / Esc", "Save routes / Cancel"),
         ],
         crate::tui::app::ActiveScreen::Backups => vec![
@@ -588,14 +620,19 @@ fn draw_help_overlay(f: &mut Frame, app: &App, area: Rect) {
             row("Enter", "Prompt to restore selected backup"),
             row("Esc / q", "Close backups overlay"),
         ],
-        crate::tui::app::ActiveScreen::ModelMap => vec![
-            sec("Model Map & Tier Matrix"),
-            row("j/k, ↑/↓", "Select model alias rule"),
-            row("a / e / d", "Add / Edit / Delete alias mapping"),
-            row("Space", "Toggle models-merge"),
-            row("t / f / p", "Templates / Unmatched fix / Profiles"),
-            row("g / u / c", "Suggest / Undo / Refresh catalog"),
-            row("Esc / q", "Return to providers"),
+        crate::tui::app::ActiveScreen::ModelMap
+        | crate::tui::app::ActiveScreen::TemplatePicker
+        | crate::tui::app::ActiveScreen::ProfilePicker
+        | crate::tui::app::ActiveScreen::ActionsMenu => vec![
+            sec("Model Map"),
+            row("Tab / Shift+Tab", "Switch Rules / Templates / Profiles"),
+            row("↑↓←→ / hjkl", "Navigate matrix cells, rows, or lists"),
+            row("Enter", "Pick model / Apply template / Switch profile"),
+            row("a / d", "Add override / Clear cell or delete item"),
+            row("/ / f", "Focus live Explain bar / Fix unmatched (Rules)"),
+            row("p", "Probe /v1/models catalog"),
+            row("x", "Open Actions menu (explain, suggest, merge, undo…)"),
+            row("? / Esc", "Toggle this help / Back"),
         ],
         _ => vec![
             sec("Navigation"),

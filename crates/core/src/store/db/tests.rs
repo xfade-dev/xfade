@@ -435,6 +435,37 @@ fn legacy_set_routes_clears_model_routes_map() {
 }
 
 #[test]
+fn set_tool_routes_clears_stale_model_routes_map_and_preserves_proxy_state() {
+    let db = Database::open_memory().unwrap();
+    db.set_routes(&["p1".into(), "p2".into()], None, "chat")
+        .unwrap();
+    db.set_model_routes(&sample_model_routes()).unwrap();
+    db.set_models_merge_enabled(true).unwrap();
+    db.set_failover_4xx(true).unwrap();
+    db.set_smart_enabled(true).unwrap();
+
+    db.set_tool_routes("pi", &["p2".into(), "p1".into()], None, "chat")
+        .unwrap();
+
+    assert!(db.get_model_routes().unwrap().is_empty());
+    assert_eq!(
+        db.get_routes().unwrap().unwrap().0,
+        vec!["p1".to_string(), "p2".to_string()]
+    );
+    assert!(db.models_merge_enabled().unwrap());
+    assert!(db.get_failover_4xx().unwrap());
+    assert!(db.smart_enabled().unwrap());
+
+    // Safe when proxy_state row does not exist yet.
+    let fresh = Database::open_memory().unwrap();
+    fresh
+        .set_tool_routes("pi", &["p2".into()], None, "chat")
+        .unwrap();
+    assert!(fresh.get_model_routes().unwrap().is_empty());
+    assert!(fresh.get_routes().unwrap().is_none());
+}
+
+#[test]
 fn repo_maps_upsert_and_get() {
     let db = Database::open_memory().unwrap();
     assert!(db.get_repo_map("/proj").unwrap().is_none());

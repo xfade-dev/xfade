@@ -47,6 +47,7 @@ import {
   undoRouteChange,
   refreshProviderCatalog,
   listModelOverrides,
+  listModelCandidates,
   stats,
 } from "./api";
 
@@ -177,6 +178,21 @@ describe("api", () => {
     expect(await undoRouteChange("claude")).toBe("undo_route_change");
     expect(await refreshProviderCatalog()).toBe("refresh_provider_catalog");
     expect(await listModelOverrides("claude")).toBe("list_model_overrides");
+    expect(await listModelCandidates("p1")).toBe("list_model_candidates");
+    expect(invoke).toHaveBeenLastCalledWith("list_model_candidates", {
+      providerId: "p1",
+      tool: null,
+    });
+    expect(await listModelCandidates("p1", "claude")).toBe("list_model_candidates");
+    expect(invoke).toHaveBeenLastCalledWith("list_model_candidates", {
+      providerId: "p1",
+      tool: "claude",
+    });
+    expect(await listModelCandidates()).toBe("list_model_candidates");
+    expect(invoke).toHaveBeenLastCalledWith("list_model_candidates", {
+      providerId: null,
+      tool: null,
+    });
     const dummyPlan = {
       plan_version: 1,
       tool: "claude",

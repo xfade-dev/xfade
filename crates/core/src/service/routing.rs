@@ -2,6 +2,12 @@
 
 use super::*;
 
+struct ExplainDraft<'a> {
+    routes: &'a [String],
+    route_models: &'a std::collections::BTreeMap<String, String>,
+    model_override: Option<&'a str>,
+}
+
 impl Core {
     pub(super) fn canonical_tool_str(tool: &str) -> &str {
         ToolKind::canonical_str(tool)
@@ -51,13 +57,54 @@ impl Core {
         raw_model: &str,
         runtime: Option<&RuntimeSnapshot>,
     ) -> Result<crate::router::execution::ExplainResult> {
+        self.explain_route_inner(tool, raw_model, runtime, None)
+    }
+
+    /// Evaluate route resolution against an unsaved draft route list and
+    /// per-route model map (used by the TUI Proxy Routes inline Explain bar).
+    pub fn explain_route_with_draft(
+        &self,
+        tool: &str,
+        raw_model: &str,
+        runtime: Option<&RuntimeSnapshot>,
+        draft_routes: &[String],
+        draft_route_models: &std::collections::BTreeMap<String, String>,
+        draft_model_override: Option<&str>,
+    ) -> Result<crate::router::execution::ExplainResult> {
+        self.explain_route_inner(
+            tool,
+            raw_model,
+            runtime,
+            Some(ExplainDraft {
+                routes: draft_routes,
+                route_models: draft_route_models,
+                model_override: draft_model_override,
+            }),
+        )
+    }
+
+    fn explain_route_inner(
+        &self,
+        tool: &str,
+        raw_model: &str,
+        runtime: Option<&RuntimeSnapshot>,
+        draft: Option<ExplainDraft<'_>>,
+    ) -> Result<crate::router::execution::ExplainResult> {
         let canon = Self::canonical_tool_str(tool);
         let parsed_tool = ToolKind::ALL.into_iter().find(|k| k.as_str() == canon);
         let state = std::sync::Arc::new(crate::router::state::RoutingState::load(&self.db)?);
-        let (routes, model_override, _target_protocol) = state
+        let (saved_routes, saved_override, _target_protocol) = state
             .effective_routes_for_tool(parsed_tool)
             .cloned()
             .unwrap_or_default();
+        let (routes, route_models, model_override) = match draft {
+            Some(d) => (d.routes, d.route_models, d.model_override),
+            None => (
+                saved_routes.as_slice(),
+                &state.route_models,
+                saved_override.as_deref(),
+            ),
+        };
         let mut provider_map: std::collections::HashMap<(ToolKind, String), &Provider> =
             std::collections::HashMap::new();
         for p in &state.providers {
@@ -83,9 +130,9 @@ impl Core {
             raw_model: Some(raw_model),
             session_id: None,
             prompt_text: "",
-            routes: &routes,
-            route_models: &state.route_models,
-            model_override: model_override.as_deref(),
+            routes,
+            route_models,
+            model_override,
             providers: &state.providers,
             provider_map: &provider_map,
             router: &*router,

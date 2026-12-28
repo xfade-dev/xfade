@@ -321,7 +321,7 @@ fn visual_profiles_cover_responsive_screens_without_color_leaks() {
         GradientMode::NoColor,
     ] {
         for (width, height) in [(30, 13), (60, 20), (80, 15), (80, 24), (120, 32), (160, 40)] {
-            for screen in 0..6 {
+            for screen in 0..9 {
                 let mut app = App::new(ToolKind::ClaudeCode, &core);
                 match screen {
                     1 => app.show_help = true,
@@ -329,6 +329,18 @@ fn visual_profiles_cover_responsive_screens_without_color_leaks() {
                     3 => app.start_config(&core),
                     4 => app.start_routes(&core),
                     5 => app.start_model_map(&core),
+                    6 => {
+                        app.start_model_map(&core);
+                        app.model_map_switch_tab(&core, crate::tui::app::ModelMapTab::Templates);
+                    }
+                    7 => {
+                        app.start_model_map(&core);
+                        app.model_map_switch_tab(&core, crate::tui::app::ModelMapTab::Profiles);
+                    }
+                    8 => {
+                        app.start_model_map(&core);
+                        app.model_map_open_actions();
+                    }
                     _ => {}
                 }
                 let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -1115,15 +1127,18 @@ fn model_map_view_renders_rules_and_merge_toggle() {
     let mut terminal = Terminal::new(backend).unwrap();
     terminal.draw(|f| draw(f, &app, &[])).unwrap();
     let text = buffer_text(&terminal);
-    assert!(text.contains("Model Map (1 rule)"));
-    assert!(text.contains("ON (aggregated /v1/models)"));
-    assert!(text.contains("sonnet  ->  glm=glm-4"));
+    assert!(text.contains("Model Map · claude (1 rule)"), "got:\n{text}");
+    assert!(text.contains("models-merge: ON"), "got:\n{text}");
+    assert!(text.contains("sonnet  ->  glm=glm-4"), "got:\n{text}");
 
     app.model_map_open_template();
     terminal.draw(|f| draw(f, &app, &[])).unwrap();
     let tpl_text = buffer_text(&terminal);
-    assert!(tpl_text.contains("Model Map · Apply Template"));
-    assert!(tpl_text.contains("Claude Code Best Practice"));
+    assert!(tpl_text.contains("Provider:"), "got:\n{tpl_text}");
+    assert!(
+        tpl_text.contains("Claude Code Best Practice"),
+        "got:\n{tpl_text}"
+    );
 }
 
 #[test]
@@ -1234,7 +1249,10 @@ fn model_map_template_long_alias_recommended_and_diff_fit_in_90x24() {
     let mut terminal = Terminal::new(backend).unwrap();
     terminal.draw(|f| draw(f, &app, &[])).unwrap();
     let text = buffer_text(&terminal);
-    assert!(text.contains("[recommended]"), "missing badge:\n{text}");
+    assert!(
+        text.contains("★ recommended") || text.contains("★"),
+        "missing badge:\n{text}"
+    );
     assert!(text.contains("Diff (v2):"), "missing diff summary:\n{text}");
     assert!(
         text.contains("[probe]") || text.contains("[tier]"),
@@ -1817,5 +1835,399 @@ fn footer_stays_one_line_at_80_and_never_splits_t_tools_at_60() {
     assert!(
         text30.contains("? help") && text30.contains("q quit"),
         "critical hints dropped at 30x13:\n{text30}"
+    );
+}
+
+#[test]
+fn model_map_renders_full_width_and_hides_provider_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("glm", ToolKind::ClaudeCode, Some("http://gw:3000".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
+    terminal.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(
+        !text.contains("Providers (claude)"),
+        "Model Map must hide left Providers list:\n{text}"
+    );
+    assert!(text.contains("Rules"), "missing Rules tab:\n{text}");
+    assert!(text.contains("Templates"), "missing Templates tab:\n{text}");
+    assert!(text.contains("Profiles"), "missing Profiles tab:\n{text}");
+    assert!(
+        text.contains("models-merge:"),
+        "missing models-merge status:\n{text}"
+    );
+}
+
+#[test]
+fn model_map_footer_copy_fits_in_80_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("glm", ToolKind::ClaudeCode, Some("http://gw:3000".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+
+    for tab in crate::tui::app::ModelMapTab::ALL {
+        app.model_map_switch_tab(&core, tab);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| draw(f, &app, &[])).unwrap();
+        let text = buffer_text(&terminal);
+        assert!(
+            text.contains("Tab view") && text.contains("x actions") && text.contains("Esc back"),
+            "tab {tab:?} footer missing required hints at 80 cols:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn rules_matrix_degrades_below_88_cols_and_windows_over_4_providers() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    for id in [
+        "中文-provider-with-a-very-long-id",
+        "prov-2",
+        "prov-3",
+        "prov-4",
+        "prov-5",
+    ] {
+        core.add_provider(
+            Provider::new(id, ToolKind::ClaudeCode, Some("http://gw:3000".into())),
+            Some("sk-test"),
+        )
+        .unwrap();
+    }
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+
+    // Narrow (< 88 cols): compact grouped-by-tier list with cursor marker.
+    let mut term80 = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    term80.draw(|f| draw(f, &app, &[])).unwrap();
+    let text80 = buffer_text(&term80);
+    assert!(
+        text80.contains("▸"),
+        "compact view missing cursor:\n{text80}"
+    );
+    assert!(
+        text80.contains("flagship") || text80.contains("opus"),
+        "compact view missing tier labels:\n{text80}"
+    );
+
+    // Wide (>= 88 cols) with > 4 providers: shows scroll indicator and hides the 5th column.
+    let hidden_pid = app.model_map.as_ref().unwrap().matrix_providers[4].clone();
+    let mut term110 = Terminal::new(TestBackend::new(110, 26)).unwrap();
+    term110.draw(|f| draw(f, &app, &[])).unwrap();
+    let text110 = buffer_text(&term110);
+    assert!(
+        text110.contains("›"),
+        "expected right scroll indicator for >4 providers:\n{text110}"
+    );
+    assert!(
+        !text110.contains(&hidden_pid),
+        "5th provider ({hidden_pid}) should be outside initial 4-col window:\n{text110}"
+    );
+}
+
+#[test]
+fn rules_explain_bar_visible_at_24_rows_and_hidden_at_20_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("glm", ToolKind::ClaudeCode, Some("http://gw:3000".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+
+    let mut term24 = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    term24.draw(|f| draw(f, &app, &[])).unwrap();
+    let text24 = buffer_text(&term24);
+    assert!(
+        text24.contains("Explain:") && text24.contains("→"),
+        "expected inline Explain bar at 24 rows:\n{text24}"
+    );
+
+    let mut term20 = Terminal::new(TestBackend::new(100, 20)).unwrap();
+    term20.draw(|f| draw(f, &app, &[])).unwrap();
+    let text20 = buffer_text(&term20);
+    assert!(
+        !text20.contains("Explain:"),
+        "inline Explain bar must collapse below 22 rows:\n{text20}"
+    );
+    assert!(
+        text20.contains("/ explain"),
+        "collapsed terminal must still advertise / explain in footer:\n{text20}"
+    );
+}
+
+#[test]
+fn templates_tab_renders_master_detail_split_and_narrow_stack() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("glm", ToolKind::ClaudeCode, Some("http://gw:3000".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    core.db()
+        .upsert_provider_catalog_batch("glm", &["glm-4.6".into()])
+        .unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    app.model_map_switch_tab(&core, crate::tui::app::ModelMapTab::Templates);
+
+    let mut term110 = Terminal::new(TestBackend::new(110, 28)).unwrap();
+    term110.draw(|f| draw(f, &app, &[])).unwrap();
+    let text110 = buffer_text(&term110);
+    assert!(
+        text110.contains("★"),
+        "missing recommended star:\n{text110}"
+    );
+    assert!(
+        text110.contains("Provider:") && text110.contains("Mode:") && text110.contains("Force:"),
+        "missing right-pane explicit controls:\n{text110}"
+    );
+    assert!(
+        text110.contains("Diff (v2):"),
+        "missing diff bar:\n{text110}"
+    );
+
+    let mut term72 = Terminal::new(TestBackend::new(72, 22)).unwrap();
+    term72.draw(|f| draw(f, &app, &[])).unwrap();
+    let text72 = buffer_text(&term72);
+    assert!(
+        text72.contains("Diff (v2):"),
+        "narrow stacked template view must preserve Diff (v2):\n{text72}"
+    );
+}
+
+#[test]
+fn profiles_tab_and_actions_overlay_render_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("glm", ToolKind::ClaudeCode, Some("http://gw:3000".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    core.db()
+        .save_model_map_profile("prod", "Production rules", None)
+        .unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    app.model_map_switch_tab(&core, crate::tui::app::ModelMapTab::Profiles);
+
+    let mut term_p = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    term_p.draw(|f| draw(f, &app, &[])).unwrap();
+    let text_p = buffer_text(&term_p);
+    assert!(text_p.contains("prod"), "missing profile row:\n{text_p}");
+    assert!(
+        text_p.contains("Switch mode:"),
+        "missing profile mode header:\n{text_p}"
+    );
+
+    app.model_map_open_actions();
+    let mut term_a = Terminal::new(TestBackend::new(100, 26)).unwrap();
+    term_a.draw(|f| draw(f, &app, &[])).unwrap();
+    let text_a = buffer_text(&term_a);
+    for expected in [
+        "Actions (x)",
+        "Fix unmatched models",
+        "Explain route resolution",
+        "Auto-suggest routing plan",
+        "Refresh provider catalog",
+        "Sync templates online",
+        "Toggle models-merge",
+        "Undo last change",
+    ] {
+        assert!(
+            text_a.contains(expected),
+            "missing action '{expected}' in:\n{text_a}"
+        );
+    }
+}
+
+#[test]
+fn routes_view_renders_inline_explain_bar_and_collapses_when_short() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("glm", ToolKind::ClaudeCode, Some("http://gw:3000".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_routes(&core);
+
+    let mut term24 = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    term24.draw(|f| draw(f, &app, &[])).unwrap();
+    let text24 = buffer_text(&term24);
+    assert!(
+        text24.contains("Proxy Routes") && text24.contains("Explain:"),
+        "expected inline Explain bar inside Routes at 24 rows:\n{text24}"
+    );
+
+    let mut term20 = Terminal::new(TestBackend::new(100, 20)).unwrap();
+    term20.draw(|f| draw(f, &app, &[])).unwrap();
+    let text20 = buffer_text(&term20);
+    assert!(
+        !text20.contains("Explain:"),
+        "inline Explain bar must collapse below 22 rows in Routes:\n{text20}"
+    );
+    assert!(
+        text20.contains("/ explain"),
+        "Routes footer must show / explain:\n{text20}"
+    );
+}
+
+#[test]
+fn review_fix_rules_scrolls_to_focused_override_and_templates_footer_matches_focus() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("glm", ToolKind::ClaudeCode, Some("http://gw:3000".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    for i in 0..8 {
+        core.db()
+            .set_model_mapping(&format!("ov-{i}"), "glm", &format!("m-{i}"))
+            .unwrap();
+    }
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    app.model_map.as_mut().unwrap().rules_cursor = crate::tui::app::RulesCursor::Override(7);
+
+    let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    term.draw(|f| draw(f, &app, &[])).unwrap();
+    let text = buffer_text(&term);
+    assert!(
+        text.contains("ov-7") && text.contains("▸"),
+        "focused override ov-7 must scroll into view at 24 rows:\n{text}"
+    );
+
+    // Templates footer must reflect Rows focus vs List focus.
+    app.model_map_switch_tab(&core, crate::tui::app::ModelMapTab::Templates);
+    app.model_map_template_enter_row_focus();
+    term.draw(|f| draw(f, &app, &[])).unwrap();
+    let row_text = buffer_text(&term);
+    assert!(
+        row_text.contains("Enter pick") && row_text.contains("d clr"),
+        "Templates Rows footer must match active keybinds:\n{row_text}"
+    );
+}
+
+#[test]
+fn audit_fix_explain_bar_unfocused_hint_and_narrow_cursor_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("glm", ToolKind::ClaudeCode, Some("http://gw:3000".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+
+    let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    term.draw(|f| draw(f, &app, &[])).unwrap();
+    let unfocused = buffer_text(&term);
+    assert!(
+        unfocused.contains("[/ explain]") && !unfocused.contains("Enter detail"),
+        "unfocused Explain bar must not claim Enter opens detail:\n{unfocused}"
+    );
+
+    // In 80x24 dual-pane Routes, focusing Explain bar with a long query must keep
+    // the caret and typed suffix visible rather than truncating at 8 columns.
+    app.cancel_edit();
+    app.start_routes(&core);
+    app.focus_explain_bar(&core, false);
+    app.edit_clear_field();
+    app.edit_paste("claude-sonnet-5-5-very-long-suffix-xyz");
+    app.refresh_explain_bar(&core);
+
+    let mut term80 = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    term80.draw(|f| draw(f, &app, &[])).unwrap();
+    let narrow = buffer_text(&term80);
+    assert!(
+        narrow.contains("suffix-xyz|"),
+        "focused Explain bar in 80-col dual-pane Routes must keep caret and typed suffix visible:\n{narrow}"
+    );
+}
+
+#[test]
+fn audit_fix_short_rules_matrix_scroll_routes_scroll_help_and_title_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    for i in 0..12 {
+        core.add_provider(
+            Provider::new(
+                format!("p{i:02}"),
+                ToolKind::ClaudeCode,
+                Some(format!("http://gw:30{i:02}")),
+            ),
+            Some("sk-test"),
+        )
+        .unwrap();
+    }
+    // Commit one v2 matrix cell (0 legacy overrides) and confirm title counts it.
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    app.model_map_commit_matrix_cell(
+        &core,
+        xfade_core::model_alias::Tier::Aux,
+        "p00",
+        "fast-aux-model",
+    );
+    app.model_map.as_mut().unwrap().rules_cursor = crate::tui::app::RulesCursor::Matrix {
+        tier_idx: 3,
+        provider_idx: 0,
+    };
+
+    // Short 15-row terminal: Matrix row 3 (`aux`) must scroll into view and title shows 1 rule.
+    let mut short_term = Terminal::new(TestBackend::new(100, 15)).unwrap();
+    short_term.draw(|f| draw(f, &app, &[])).unwrap();
+    let short_txt = buffer_text(&short_term);
+    assert!(
+        short_txt.contains("Model Map · claude (1 rule)"),
+        "Model Map title must count v2 matrix cells:\n{short_txt}"
+    );
+    assert!(
+        short_txt.contains("fast-aux-model"),
+        "selected bottom Matrix row (aux) must scroll into view on short terminals:\n{short_txt}"
+    );
+
+    // Proxy Routes with 12 providers at 100x24: selecting p11 must scroll it into view.
+    app.cancel_edit();
+    app.start_routes(&core);
+    app.routes_edit.as_mut().unwrap().selected_row = 11;
+    let mut routes_term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    routes_term.draw(|f| draw(f, &app, &[])).unwrap();
+    let routes_txt = buffer_text(&routes_term);
+    assert!(
+        routes_txt.contains("▸") && routes_txt.contains("p11"),
+        "selected route p11 must scroll into view above Explain bar:\n{routes_txt}"
+    );
+
+    // Routes help overlay must document `/` live Explain bar shortcut.
+    app.open_help();
+    routes_term.draw(|f| draw(f, &app, &[])).unwrap();
+    let help_txt = buffer_text(&routes_term);
+    assert!(
+        help_txt.contains("Focus live Explain bar"),
+        "Routes help overlay must list `/` Explain shortcut:\n{help_txt}"
     );
 }

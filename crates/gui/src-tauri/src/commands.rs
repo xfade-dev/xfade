@@ -1,10 +1,11 @@
 use crate::dto::{
-    AddProviderInput, ConfigDto, ConfigInput, ModelMapDto, ModelMapProfileDto, ModelMapTemplateDto,
-    ModelMappingDto, PresetDto, ProxyFlagsDto, ProxyFlagsInput, ProxyStatus, RoutesDto,
-    TemplatePreviewDto, TemplateSyncDto, ToolTabsDto, UpdateProviderInput,
+    AddProviderInput, ConfigDto, ConfigInput, ModelCandidateDto, ModelCandidateSource, ModelMapDto,
+    ModelMapProfileDto, ModelMapTemplateDto, ModelMappingDto, PresetDto, ProxyFlagsDto,
+    ProxyFlagsInput, ProxyStatus, RoutesDto, TemplatePreviewDto, TemplateSyncDto, ToolTabsDto,
+    UpdateProviderInput,
 };
 use crate::state::AppState;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 use tauri::State;
 use xfade_core::models::{Provider, ProviderProtocol, ToolKind};
@@ -1066,6 +1067,127 @@ pub async fn refresh_provider_catalog(
         .map_err(err)
 }
 
+fn push_candidate(
+    out: &mut Vec<ModelCandidateDto>,
+    index: &mut std::collections::HashMap<String, usize>,
+    id: &str,
+    source: ModelCandidateSource,
+    context_window: Option<u32>,
+) {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Some(&i) = index.get(trimmed) {
+        if out[i].context_window.is_none() {
+            out[i].context_window = context_window;
+        }
+        return;
+    }
+    index.insert(trimmed.to_string(), out.len());
+    out.push(ModelCandidateDto {
+        id: trimmed.to_string(),
+        source,
+        context_window,
+    });
+}
+
+fn parse_candidate_tool(tool: Option<&str>) -> Option<ToolKind> {
+    let raw = tool.map(str::trim).filter(|s| !s.is_empty() && *s != "*")?;
+    let canon = ToolKind::canonical_str(raw);
+    ToolKind::ALL.into_iter().find(|k| k.as_str() == canon)
+}
+
+fn build_model_candidates(
+    core: &Core,
+    provider_id: Option<&str>,
+    tool: Option<&str>,
+) -> CmdResult<Vec<ModelCandidateDto>> {
+    let scope = provider_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "*");
+    let tool_filter = parse_candidate_tool(tool);
+    let providers = core.list(tool_filter).map_err(err)?;
+    let allowed_providers: Option<HashSet<&str>> = if tool_filter.is_some() && scope.is_none() {
+        Some(providers.iter().map(|p| p.id.as_str()).collect())
+    } else {
+        None
+    };
+
+    let mut out = Vec::new();
+    let mut index = std::collections::HashMap::new();
+
+    let rows = core.db().list_provider_catalog(scope).map_err(err)?;
+    for row in rows {
+        if allowed_providers
+            .as_ref()
+            .is_some_and(|set| !set.contains(row.provider_id.as_str()))
+        {
+            continue;
+        }
+        push_candidate(
+            &mut out,
+            &mut index,
+            &row.model_id,
+            ModelCandidateSource::Catalog,
+            row.context_window,
+        );
+    }
+
+    let history = core.db().list_successful_provider_models(30).map_err(err)?;
+    match scope {
+        Some(pid) => {
+            for m in history.get(pid).into_iter().flatten() {
+                push_candidate(&mut out, &mut index, m, ModelCandidateSource::History, None);
+            }
+        }
+        None => {
+            for (pid, models) in &history {
+                if allowed_providers
+                    .as_ref()
+                    .is_some_and(|set| !set.contains(pid.as_str()))
+                {
+                    continue;
+                }
+                for m in models {
+                    push_candidate(&mut out, &mut index, m, ModelCandidateSource::History, None);
+                }
+            }
+        }
+    }
+
+    for p in &providers {
+        if scope.is_some_and(|pid| p.id != pid) {
+            continue;
+        }
+        for id in xfade_core::adapters::model_ids(&p.extra) {
+            push_candidate(
+                &mut out,
+                &mut index,
+                &id,
+                ModelCandidateSource::Configured,
+                None,
+            );
+        }
+    }
+
+    Ok(out)
+}
+
+#[tauri::command]
+pub async fn list_model_candidates(
+    state: State<'_, AppState>,
+    provider_id: Option<String>,
+    tool: Option<String>,
+) -> CmdResult<Vec<ModelCandidateDto>> {
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        build_model_candidates(&core, provider_id.as_deref(), tool.as_deref())
+    })
+    .await
+    .map_err(err)?
+}
+
 #[tauri::command]
 pub async fn list_model_overrides(
     state: State<'_, AppState>,
@@ -1323,5 +1445,114 @@ mod tests {
             after_reset.resolved_visible_tools,
             vec![ToolKind::ClaudeCode, ToolKind::Codex]
         );
+    }
+
+    #[test]
+    fn list_model_candidates_dedupes_and_orders_catalog_history_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = test_core(&dir);
+        let mut p1 = Provider::new("p1", ToolKind::ClaudeCode, Some("http://p1".into()));
+        p1.extra = serde_json::json!({
+            "model": "cfg-m",
+            "model_list": ["cat-m"]
+        });
+        core.add_provider(p1, Some("sk-test")).unwrap();
+        core.add_provider(
+            Provider::new("other", ToolKind::ClaudeCode, Some("http://other".into())),
+            Some("sk-other"),
+        )
+        .unwrap();
+
+        core.db()
+            .upsert_provider_catalog_batch("p1", &["cat-m".to_string(), "only-cat".to_string()])
+            .unwrap();
+        core.db()
+            .upsert_provider_catalog_batch("other", &["other-only".to_string()])
+            .unwrap();
+
+        for model in ["hist-m", "cat-m"] {
+            core.db()
+                .insert_request_log(&xfade_core::store::db::RequestLog {
+                    ts: "2099-01-01T00:00:00Z".to_string(),
+                    endpoint: "/v1/messages".into(),
+                    model: Some(model.into()),
+                    provider_id: "p1".into(),
+                    tool: "claude".into(),
+                    status: 200,
+                    prompt_tokens: 10,
+                    completion_tokens: 5,
+                    cached_prompt_tokens: 0,
+                    cache_write_tokens: 0,
+                    duration_ms: 10,
+                    error: None,
+                    session_id: None,
+                    cost_usd_micros: 0,
+                    route_match_status: None,
+                    matched_tier: None,
+                    match_layer: None,
+                })
+                .unwrap();
+        }
+
+        let mut codex_p1 = Provider::new("p1", ToolKind::Codex, Some("http://codex-p1".into()));
+        codex_p1.extra = serde_json::json!({ "model": "codex-only-cfg" });
+        core.add_provider(codex_p1, Some("sk-codex")).unwrap();
+
+        let got = build_model_candidates(&core, Some("p1"), Some("claude")).unwrap();
+        let summary: Vec<(&str, ModelCandidateSource, Option<u32>)> = got
+            .iter()
+            .map(|c| (c.id.as_str(), c.source, c.context_window))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("cat-m", ModelCandidateSource::Catalog, None),
+                ("only-cat", ModelCandidateSource::Catalog, None),
+                ("hist-m", ModelCandidateSource::History, None),
+                ("cfg-m", ModelCandidateSource::Configured, None),
+            ]
+        );
+
+        let codex_got = build_model_candidates(&core, Some("p1"), Some("codex")).unwrap();
+        assert!(codex_got.iter().any(|c| c.id == "codex-only-cfg"));
+        assert!(!codex_got.iter().any(|c| c.id == "cfg-m"));
+
+        let codex_all = build_model_candidates(&core, None, Some("codex")).unwrap();
+        assert!(!codex_all.iter().any(|c| c.id == "other-only"));
+
+        let other = build_model_candidates(&core, Some("other"), Some("claude")).unwrap();
+        assert_eq!(other.len(), 1);
+        assert_eq!(other[0].id, "other-only");
+    }
+
+    #[test]
+    fn push_candidate_keeps_first_source_and_backfills_context_window() {
+        let mut out = Vec::new();
+        let mut index = std::collections::HashMap::new();
+        push_candidate(
+            &mut out,
+            &mut index,
+            "  shared-m  ",
+            ModelCandidateSource::Catalog,
+            None,
+        );
+        push_candidate(
+            &mut out,
+            &mut index,
+            "shared-m",
+            ModelCandidateSource::History,
+            Some(200_000),
+        );
+        push_candidate(
+            &mut out,
+            &mut index,
+            "   ",
+            ModelCandidateSource::Configured,
+            Some(128_000),
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].id, "shared-m");
+        assert_eq!(out[0].source, ModelCandidateSource::Catalog);
+        assert_eq!(out[0].context_window, Some(200_000));
     }
 }

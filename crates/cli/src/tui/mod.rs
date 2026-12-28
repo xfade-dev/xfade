@@ -17,7 +17,7 @@ use std::time::Duration;
 use xfade_core::store::db::{StatsGroupBy, StatsRow};
 use xfade_core::{Core, CoreError, Result, ToolKind};
 
-use app::{probe_latency, probe_target, App, ModelProbeResult};
+use app::{probe_latency, probe_target, App, ModelMapKeyEffect, ModelMapTab, ModelProbeResult};
 
 /// Run the interactive TUI for a given tool.
 ///
@@ -175,6 +175,9 @@ fn event_loop(
     shutdown: &AtomicBool,
 ) -> Result<()> {
     let mut app = App::new(tool, core);
+    if let Ok((_, h)) = crossterm::terminal::size() {
+        app.last_term_height = h;
+    }
     let mut stats = load_stats(core, &app.tool);
 
     // Latency probes run in worker threads; results arrive over this channel.
@@ -270,8 +273,9 @@ fn event_loop(
         if model_drained {
             if app.model_map.is_some() {
                 app.model_map_refresh_matrix(core);
-                app.model_map_template_refresh_preview();
+                app.model_map_template_refresh_preview_preserve_manual();
                 app.model_map_template_refresh_plan(core);
+                app.refresh_explain_bar(core);
             }
             dirty = true;
             if app.model_probing.is_empty() {
@@ -334,7 +338,8 @@ fn event_loop(
         }
         let key = match event::read().map_err(|e| CoreError::Proxy(format!("read event: {e}")))? {
             Event::Key(key) => key,
-            Event::Resize(_, _) => {
+            Event::Resize(_, h) => {
+                app.handle_terminal_resize(h);
                 dirty = true;
                 continue;
             }
@@ -346,6 +351,17 @@ fn event_loop(
                 } else {
                     app.edit_paste(&text);
                     app.model_map_refresh_explain(core);
+                    if app
+                        .model_map
+                        .as_ref()
+                        .is_some_and(|mm| mm.explain_bar.focused)
+                        || app
+                            .routes_edit
+                            .as_ref()
+                            .is_some_and(|r| r.explain_bar.focused)
+                    {
+                        app.refresh_explain_bar(core);
+                    }
                 }
                 app.user_interacted = true;
                 dirty = true;
@@ -491,7 +507,7 @@ fn event_loop(
         if app.is_model_picking() {
             match key.code {
                 KeyCode::Esc => app.model_picker_close(),
-                KeyCode::Enter => app.model_picker_commit(),
+                KeyCode::Enter => app.model_picker_commit(core),
                 KeyCode::Up => app.model_picker_step(false),
                 KeyCode::Down => app.model_picker_step(true),
                 KeyCode::PageUp => app.model_picker_page(false),
@@ -513,298 +529,42 @@ fn event_loop(
         }
 
         if app.is_model_mapping() {
-            let is_editing = app
+            let prev_tpl_prov = app
                 .model_map
                 .as_ref()
-                .is_some_and(|mm| mm.editing.is_some());
-            let in_template = app
-                .model_map
-                .as_ref()
-                .is_some_and(|mm| mm.template_picker.is_some());
-            let in_profile = app
-                .model_map
-                .as_ref()
-                .is_some_and(|mm| mm.profile_picker.is_some());
-            let in_explain = app
-                .model_map
-                .as_ref()
-                .is_some_and(|mm| mm.explain_overlay.is_some());
-            let in_suggest = app
-                .model_map
-                .as_ref()
-                .is_some_and(|mm| mm.suggest_overlay.is_some());
-            let in_unmatched = app
-                .model_map
-                .as_ref()
-                .is_some_and(|mm| mm.unmatched_overlay.is_some());
-            if is_editing {
-                match key.code {
-                    KeyCode::Esc => app.cancel_edit(),
-                    KeyCode::Enter => app.submit_input(core),
-                    KeyCode::Tab | KeyCode::Down => app.edit_next_field(),
-                    KeyCode::BackTab | KeyCode::Up => app.edit_prev_field(),
-                    KeyCode::Left => app.edit_left(),
-                    KeyCode::Right => app.edit_right(),
-                    KeyCode::Home => app.edit_cursor_home(),
-                    KeyCode::End => app.edit_cursor_end(),
-                    KeyCode::Delete => app.edit_delete_forward(),
-                    KeyCode::Backspace => app.edit_backspace(),
-                    KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        app.edit_cursor_home()
-                    }
-                    KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        app.edit_cursor_end()
-                    }
-                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        app.edit_clear_field()
-                    }
-                    KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        app.open_model_picker(core);
-                    }
-                    KeyCode::Char(c) => app.edit_char(c),
-                    _ => {}
-                }
-            } else if in_template {
-                let row_focused = app
-                    .model_map
-                    .as_ref()
-                    .and_then(|mm| mm.template_picker.as_ref())
-                    .is_some_and(|tp| tp.selected_row.is_some());
-                if row_focused {
-                    match key.code {
-                        KeyCode::Esc => app.model_map_template_exit_row_focus(),
-                        KeyCode::Char('q') => app.model_map_close_template(),
-                        KeyCode::Tab => app.model_map_template_toggle_focus(),
-                        KeyCode::Char('j') | KeyCode::Down => app.model_map_template_row_step(true),
-                        KeyCode::Char('k') | KeyCode::Up => app.model_map_template_row_step(false),
-                        KeyCode::Left => {
-                            app.model_map_template_row_cycle_model(Some(core), false);
-                        }
-                        KeyCode::Right => {
-                            app.model_map_template_row_cycle_model(Some(core), true);
-                        }
-                        KeyCode::Char('v') | KeyCode::Char('[') => {
-                            app.model_map_template_row_cycle_provider(Some(core), false);
-                        }
-                        KeyCode::Char(']') => {
-                            app.model_map_template_row_cycle_provider(Some(core), true);
-                        }
-                        KeyCode::Char('x') | KeyCode::Backspace => {
-                            app.model_map_template_row_clear(Some(core));
-                        }
-                        KeyCode::Char(' ') => {
-                            app.model_map_template_toggle_mode();
-                            app.model_map_template_refresh_plan(core);
-                        }
-                        KeyCode::Char('f') => {
-                            app.model_map_template_toggle_force(Some(core));
-                        }
-                        KeyCode::Char('p') => {
-                            probe_template_target(core, &mut app, &model_probe_tx);
-                        }
-                        KeyCode::Enter => app.model_map_template_apply(core),
-                        _ => {}
-                    }
-                } else {
-                    match key.code {
-                        KeyCode::Esc | KeyCode::Char('q') => app.model_map_close_template(),
-                        KeyCode::Tab => app.model_map_template_toggle_focus(),
-                        KeyCode::Char('j') | KeyCode::Down => {
-                            app.model_map_template_step_tpl(true);
-                            app.model_map_template_refresh_plan(core);
-                        }
-                        KeyCode::Char('k') | KeyCode::Up => {
-                            app.model_map_template_step_tpl(false);
-                            app.model_map_template_refresh_plan(core);
-                        }
-                        KeyCode::Left => {
-                            app.model_map_template_cycle_provider(false);
-                            app.model_map_template_refresh_plan(core);
-                            maybe_auto_probe_template_provider(core, &mut app, &model_probe_tx);
-                        }
-                        KeyCode::Right => {
-                            app.model_map_template_cycle_provider(true);
-                            app.model_map_template_refresh_plan(core);
-                            maybe_auto_probe_template_provider(core, &mut app, &model_probe_tx);
-                        }
-                        KeyCode::Char(' ') => {
-                            app.model_map_template_toggle_mode();
-                            app.model_map_template_refresh_plan(core);
-                        }
-                        KeyCode::Char('f') => {
-                            app.model_map_template_toggle_force(Some(core));
-                        }
-                        KeyCode::Char('p') => {
-                            probe_template_target(core, &mut app, &model_probe_tx);
-                        }
-                        KeyCode::Char('s') if app.begin_template_sync() => {
-                            let _ = bg_job_tx.send(BgJob::SyncTemplates);
-                        }
-                        KeyCode::Enter => app.model_map_template_apply(core),
-                        _ => {}
-                    }
-                }
-            } else if in_profile {
-                let saving = app
-                    .model_map
-                    .as_ref()
-                    .and_then(|mm| mm.profile_picker.as_ref())
-                    .is_some_and(|pp| pp.saving_name.is_some());
-                if saving {
-                    match key.code {
-                        KeyCode::Esc => app.model_map_profile_cancel_save(),
-                        KeyCode::Enter => app.model_map_profile_commit_save(core),
-                        KeyCode::Left => app.edit_cursor_left(),
-                        KeyCode::Right => app.edit_cursor_right(),
-                        KeyCode::Home => app.edit_cursor_home(),
-                        KeyCode::End => app.edit_cursor_end(),
-                        KeyCode::Delete => app.edit_delete_forward(),
-                        KeyCode::Backspace => app.model_map_profile_save_backspace(),
-                        KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                            app.edit_cursor_home()
-                        }
-                        KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                            app.edit_cursor_end()
-                        }
-                        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                            app.edit_clear_field()
-                        }
-                        KeyCode::Char(c)
-                            if !key
-                                .modifiers
-                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                        {
-                            app.model_map_profile_save_char(c)
-                        }
-                        _ => {}
-                    }
-                } else {
-                    match key.code {
-                        KeyCode::Esc | KeyCode::Char('q') => app.model_map_close_profile(),
-                        KeyCode::Char('j') | KeyCode::Down => app.model_map_profile_step(true),
-                        KeyCode::Char('k') | KeyCode::Up => app.model_map_profile_step(false),
-                        KeyCode::Char(' ') => app.model_map_profile_toggle_mode(),
-                        KeyCode::Enter => app.model_map_profile_switch(core),
-                        KeyCode::Char('s') => app.model_map_profile_start_save(),
-                        KeyCode::Char('d') => app.model_map_profile_delete(core),
-                        _ => {}
-                    }
-                }
-            } else if in_explain {
-                match key.code {
-                    KeyCode::Esc => app.model_map_close_explain(),
-                    KeyCode::Left => app.edit_cursor_left(),
-                    KeyCode::Right => app.edit_cursor_right(),
-                    KeyCode::Home => app.edit_cursor_home(),
-                    KeyCode::End => app.edit_cursor_end(),
-                    KeyCode::Delete => app.model_map_explain_delete(core),
-                    KeyCode::Backspace => app.model_map_explain_backspace(core),
-                    KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        app.edit_cursor_home()
-                    }
-                    KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        app.edit_cursor_end()
-                    }
-                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        app.model_map_explain_clear(core)
-                    }
-                    KeyCode::Char(c)
-                        if !key
-                            .modifiers
-                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                    {
-                        app.model_map_explain_char(core, c)
-                    }
-                    _ => {}
-                }
-            } else if in_suggest {
-                match key.code {
-                    KeyCode::Esc | KeyCode::Char('q') => app.model_map_close_suggest(),
-                    KeyCode::Char(' ') => app.model_map_suggest_cycle_strategy(core),
-                    KeyCode::Enter => app.model_map_suggest_commit(core),
-                    _ => {}
-                }
-            } else if in_unmatched {
-                match key.code {
-                    KeyCode::Esc | KeyCode::Char('q') => app.model_map_close_unmatched_fix(),
-                    KeyCode::Char('j') | KeyCode::Down => app.model_map_unmatched_step(true),
-                    KeyCode::Char('k') | KeyCode::Up => app.model_map_unmatched_step(false),
-                    KeyCode::Left => app.model_map_unmatched_cycle_model(false),
-                    KeyCode::Right => app.model_map_unmatched_cycle_model(true),
-                    KeyCode::Tab => app.model_map_unmatched_cycle_provider(true),
-                    KeyCode::BackTab => app.model_map_unmatched_cycle_provider(false),
-                    KeyCode::Char(' ') => app.model_map_unmatched_toggle_mode(),
-                    KeyCode::Enter => app.model_map_unmatched_commit(core),
-                    _ => {}
-                }
-            } else {
-                match key.code {
-                    KeyCode::Esc | KeyCode::Char('q') => app.cancel_edit(),
-                    KeyCode::Char('j') | KeyCode::Down => app.model_map_next(),
-                    KeyCode::Char('k') | KeyCode::Up => app.model_map_prev(),
-                    KeyCode::Char('a') => app.model_map_start_add(),
-                    KeyCode::Char('e') | KeyCode::Enter => app.model_map_start_edit(),
-                    KeyCode::Char('d') => app.model_map_delete(core),
-                    KeyCode::Char(' ') => app.model_map_toggle_merge(core),
-                    KeyCode::Char('t') => {
-                        app.model_map_open_template();
-                        app.model_map_template_refresh_plan(core);
+                .and_then(|mm| mm.template_picker.as_ref().map(|tp| tp.provider_idx));
+            match handle_model_map_key(core, &mut app, key) {
+                ModelMapKeyEffect::None => {
+                    let cur_tpl_prov = app
+                        .model_map
+                        .as_ref()
+                        .and_then(|mm| mm.template_picker.as_ref().map(|tp| tp.provider_idx));
+                    if cur_tpl_prov.is_some() && cur_tpl_prov != prev_tpl_prov {
                         maybe_auto_probe_template_provider(core, &mut app, &model_probe_tx);
                     }
-                    KeyCode::Char('f') => app.model_map_open_unmatched_fix(core),
-                    KeyCode::Char('p') => app.model_map_open_profile(core),
-                    KeyCode::Char('?') => app.model_map_open_explain(core),
-                    KeyCode::Char('g') => app.model_map_open_suggest(core),
-                    KeyCode::Char('u') => app.model_map_undo(core),
-                    KeyCode::Char('c') if app.begin_catalog_refresh() => {
-                        let _ = bg_job_tx.send(BgJob::RefreshCatalog);
+                }
+                ModelMapKeyEffect::ProbeAll => {
+                    if !app.model_probing.is_empty() {
+                        app.message = Some("model probe already running…".into());
+                    } else {
+                        start_model_probes(core, &mut app, &model_probe_tx);
                     }
-                    _ => {}
+                }
+                ModelMapKeyEffect::ProbeTemplate => {
+                    probe_template_target(core, &mut app, &model_probe_tx);
+                }
+                ModelMapKeyEffect::RefreshCatalog => {
+                    let _ = bg_job_tx.send(BgJob::RefreshCatalog);
+                }
+                ModelMapKeyEffect::SyncTemplates => {
+                    let _ = bg_job_tx.send(BgJob::SyncTemplates);
                 }
             }
             continue;
         }
 
         if app.is_routing() {
-            let editing_model = app.routes_edit.as_ref().is_some_and(|r| r.editing_model);
-            if editing_model {
-                match key.code {
-                    KeyCode::Esc | KeyCode::Enter => app.routes_finish_edit_model(),
-                    KeyCode::Left => app.edit_left(),
-                    KeyCode::Right => app.edit_right(),
-                    KeyCode::Home => app.edit_cursor_home(),
-                    KeyCode::End => app.edit_cursor_end(),
-                    KeyCode::Delete => app.edit_delete_forward(),
-                    KeyCode::Backspace => app.edit_backspace(),
-                    KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        app.edit_cursor_home()
-                    }
-                    KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        app.edit_cursor_end()
-                    }
-                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        app.edit_clear_field()
-                    }
-                    KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        app.open_model_picker(core);
-                    }
-                    KeyCode::Char(c) => app.edit_char(c),
-                    _ => {}
-                }
-            } else {
-                match key.code {
-                    KeyCode::Esc | KeyCode::Char('q') => app.cancel_edit(),
-                    KeyCode::Char('?') => app.open_help(),
-                    KeyCode::Enter => app.submit_input(core),
-                    KeyCode::Char('j') | KeyCode::Down => app.routes_next(),
-                    KeyCode::Char('k') | KeyCode::Up => app.routes_prev(),
-                    KeyCode::Char(' ') => app.routes_toggle_selected(),
-                    KeyCode::Char('K') | KeyCode::Char('+') => app.routes_move_up(),
-                    KeyCode::Char('J') | KeyCode::Char('-') => app.routes_move_down(),
-                    KeyCode::Char('e') | KeyCode::Char('m') => app.routes_start_edit_model(),
-                    _ => {}
-                }
-            }
+            handle_routes_key(core, &mut app, key);
             continue;
         }
 
@@ -956,6 +716,433 @@ fn event_loop(
     Ok(())
 }
 
+pub(crate) fn handle_model_map_key(
+    core: &Core,
+    app: &mut App,
+    key: event::KeyEvent,
+) -> ModelMapKeyEffect {
+    let Some(mm) = app.model_map.as_ref() else {
+        return ModelMapKeyEffect::None;
+    };
+    let in_actions = mm.actions_menu.is_some();
+    let is_editing = mm.editing.is_some();
+    let in_explain = app.explain_overlay.is_some();
+    let in_explain_bar = mm.explain_bar.focused;
+    let in_suggest = mm.suggest_overlay.is_some();
+    let in_unmatched = mm.unmatched_overlay.is_some();
+    let tab = mm.tab;
+
+    if in_actions {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('x') | KeyCode::Char('q') => app.model_map_close_actions(),
+            KeyCode::Char('j') | KeyCode::Down => app.model_map_actions_step(true),
+            KeyCode::Char('k') | KeyCode::Up => app.model_map_actions_step(false),
+            KeyCode::Enter => return app.model_map_actions_run(core),
+            _ => {}
+        }
+        return ModelMapKeyEffect::None;
+    }
+
+    if is_editing {
+        match key.code {
+            KeyCode::Esc => app.cancel_edit(),
+            KeyCode::Enter => app.submit_input(core),
+            KeyCode::Tab | KeyCode::Down => app.edit_next_field(),
+            KeyCode::BackTab | KeyCode::Up => app.edit_prev_field(),
+            KeyCode::Left => app.edit_left(),
+            KeyCode::Right => app.edit_right(),
+            KeyCode::Home => app.edit_cursor_home(),
+            KeyCode::End => app.edit_cursor_end(),
+            KeyCode::Delete => app.edit_delete_forward(),
+            KeyCode::Backspace => app.edit_backspace(),
+            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.edit_cursor_home()
+            }
+            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.edit_cursor_end()
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.edit_clear_field()
+            }
+            KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.open_model_picker(core);
+            }
+            KeyCode::Char(c) => app.edit_char(c),
+            _ => {}
+        }
+        return ModelMapKeyEffect::None;
+    }
+
+    if in_explain {
+        match key.code {
+            KeyCode::Esc => app.model_map_close_explain(),
+            KeyCode::Left => app.edit_cursor_left(),
+            KeyCode::Right => app.edit_cursor_right(),
+            KeyCode::Home => app.edit_cursor_home(),
+            KeyCode::End => app.edit_cursor_end(),
+            KeyCode::Delete => app.model_map_explain_delete(core),
+            KeyCode::Backspace => app.model_map_explain_backspace(core),
+            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.edit_cursor_home()
+            }
+            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.edit_cursor_end()
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.model_map_explain_clear(core)
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                app.model_map_explain_char(core, c)
+            }
+            _ => {}
+        }
+        return ModelMapKeyEffect::None;
+    }
+
+    if in_explain_bar {
+        match key.code {
+            KeyCode::Esc => app.cancel_edit(),
+            KeyCode::Enter => app.expand_explain_bar_to_overlay(core),
+            KeyCode::Left => app.edit_cursor_left(),
+            KeyCode::Right => app.edit_cursor_right(),
+            KeyCode::Home => app.edit_cursor_home(),
+            KeyCode::End => app.edit_cursor_end(),
+            KeyCode::Delete => app.explain_bar_delete(core),
+            KeyCode::Backspace => app.explain_bar_backspace(core),
+            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.edit_cursor_home()
+            }
+            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.edit_cursor_end()
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.explain_bar_clear(core)
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                app.explain_bar_char(core, c)
+            }
+            _ => {}
+        }
+        return ModelMapKeyEffect::None;
+    }
+
+    if in_suggest {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => app.model_map_close_suggest(),
+            KeyCode::Char(' ') => app.model_map_suggest_cycle_strategy(core),
+            KeyCode::Enter => app.model_map_suggest_commit(core),
+            _ => {}
+        }
+        return ModelMapKeyEffect::None;
+    }
+
+    if in_unmatched {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => app.model_map_close_unmatched_fix(),
+            KeyCode::Char('j') | KeyCode::Down => app.model_map_unmatched_step(true),
+            KeyCode::Char('k') | KeyCode::Up => app.model_map_unmatched_step(false),
+            KeyCode::Left => app.model_map_unmatched_cycle_model(false),
+            KeyCode::Right => app.model_map_unmatched_cycle_model(true),
+            KeyCode::Tab => app.model_map_unmatched_cycle_provider(true),
+            KeyCode::BackTab => app.model_map_unmatched_cycle_provider(false),
+            KeyCode::Char(' ') => app.model_map_unmatched_toggle_mode(),
+            KeyCode::Enter => {
+                app.model_map_open_unmatched_picker(core);
+            }
+            KeyCode::Char('a') | KeyCode::Char('c') => app.model_map_unmatched_commit(core),
+            _ => {}
+        }
+        return ModelMapKeyEffect::None;
+    }
+
+    // Saving a profile name swallows global keys.
+    let saving_profile = tab == ModelMapTab::Profiles
+        && app
+            .model_map
+            .as_ref()
+            .and_then(|mm| mm.profile_picker.as_ref())
+            .is_some_and(|pp| pp.saving_name.is_some());
+    if saving_profile {
+        match key.code {
+            KeyCode::Esc => app.model_map_profile_cancel_save(),
+            KeyCode::Enter => app.model_map_profile_commit_save(core),
+            KeyCode::Left => app.edit_cursor_left(),
+            KeyCode::Right => app.edit_cursor_right(),
+            KeyCode::Home => app.edit_cursor_home(),
+            KeyCode::End => app.edit_cursor_end(),
+            KeyCode::Delete => app.edit_delete_forward(),
+            KeyCode::Backspace => app.model_map_profile_save_backspace(),
+            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.edit_cursor_home()
+            }
+            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.edit_cursor_end()
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.edit_clear_field()
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                app.model_map_profile_save_char(c)
+            }
+            _ => {}
+        }
+        return ModelMapKeyEffect::None;
+    }
+
+    // Global conflict-free Model Map bindings across all 3 tabs.
+    match key.code {
+        KeyCode::Char('?') => {
+            app.open_help();
+            return ModelMapKeyEffect::None;
+        }
+        KeyCode::Tab => {
+            app.model_map_next_tab(core);
+            return ModelMapKeyEffect::None;
+        }
+        KeyCode::BackTab => {
+            app.model_map_prev_tab(core);
+            return ModelMapKeyEffect::None;
+        }
+        KeyCode::Char('x') => {
+            app.model_map_open_actions();
+            return ModelMapKeyEffect::None;
+        }
+        KeyCode::Char('p') => {
+            return if tab == ModelMapTab::Templates {
+                ModelMapKeyEffect::ProbeTemplate
+            } else {
+                ModelMapKeyEffect::ProbeAll
+            };
+        }
+        _ => {}
+    }
+
+    match tab {
+        ModelMapTab::Rules => match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => app.cancel_edit(),
+            KeyCode::Char('j') | KeyCode::Down => app.model_map_rules_move_vert(true),
+            KeyCode::Char('k') | KeyCode::Up => app.model_map_rules_move_vert(false),
+            KeyCode::Char('h') | KeyCode::Left => app.model_map_rules_move_horiz(false),
+            KeyCode::Char('l') | KeyCode::Right => app.model_map_rules_move_horiz(true),
+            KeyCode::Char('a') => app.model_map_start_add(),
+            KeyCode::Char('e') | KeyCode::Enter => app.model_map_rules_enter(core),
+            KeyCode::Char('d') => app.model_map_rules_delete(core),
+            KeyCode::Char('/') => {
+                app.focus_explain_bar(core, app.last_term_height < ui::explain_bar_min_height())
+            }
+            KeyCode::Char('f') => app.model_map_open_unmatched_fix(core),
+            KeyCode::Char('u') => app.model_map_undo(core),
+            _ => {}
+        },
+        ModelMapTab::Templates => {
+            let row_focused = app
+                .model_map
+                .as_ref()
+                .and_then(|mm| mm.template_picker.as_ref())
+                .is_some_and(|tp| tp.focus == app::TemplateFocus::Rows);
+            if row_focused {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('e') => app.model_map_template_exit_row_focus(),
+                    KeyCode::Char('q') => app.cancel_edit(),
+                    KeyCode::Char('j') | KeyCode::Down => app.model_map_template_row_step(true),
+                    KeyCode::Char('k') | KeyCode::Up => app.model_map_template_row_step(false),
+                    KeyCode::Char('h') | KeyCode::Left => {
+                        app.model_map_template_row_cycle_provider(Some(core), false);
+                    }
+                    KeyCode::Char('l') | KeyCode::Right => {
+                        app.model_map_template_row_cycle_provider(Some(core), true);
+                    }
+                    KeyCode::Char('d') => {
+                        app.model_map_template_row_clear(Some(core));
+                    }
+                    KeyCode::Char(' ') => {
+                        app.model_map_template_toggle_mode();
+                        app.model_map_template_refresh_plan(core);
+                    }
+                    KeyCode::Char('F') => {
+                        app.model_map_template_toggle_force(Some(core));
+                    }
+                    KeyCode::Enter => {
+                        app.model_map_template_open_row_picker(core);
+                    }
+                    _ => {}
+                }
+            } else {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => app.cancel_edit(),
+                    KeyCode::Char('j') | KeyCode::Down => {
+                        app.model_map_template_step_tpl(true);
+                        app.model_map_template_refresh_plan(core);
+                    }
+                    KeyCode::Char('k') | KeyCode::Up => {
+                        app.model_map_template_step_tpl(false);
+                        app.model_map_template_refresh_plan(core);
+                    }
+                    KeyCode::Char('h') | KeyCode::Left => {
+                        app.model_map_template_cycle_provider(false);
+                        app.model_map_template_refresh_plan(core);
+                    }
+                    KeyCode::Char('l') | KeyCode::Right => {
+                        app.model_map_template_cycle_provider(true);
+                        app.model_map_template_refresh_plan(core);
+                    }
+                    KeyCode::Char('e') => app.model_map_template_enter_row_focus(),
+                    KeyCode::Char(' ') => {
+                        app.model_map_template_toggle_mode();
+                        app.model_map_template_refresh_plan(core);
+                    }
+                    KeyCode::Char('F') => {
+                        app.model_map_template_toggle_force(Some(core));
+                    }
+                    KeyCode::Enter => app.model_map_template_apply(core),
+                    _ => {}
+                }
+            }
+        }
+        ModelMapTab::Profiles => match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => app.cancel_edit(),
+            KeyCode::Char('j') | KeyCode::Down => app.model_map_profile_step(true),
+            KeyCode::Char('k') | KeyCode::Up => app.model_map_profile_step(false),
+            KeyCode::Char(' ') => app.model_map_profile_toggle_mode(),
+            KeyCode::Enter => app.model_map_profile_switch(core),
+            KeyCode::Char('s') => app.model_map_profile_start_save(),
+            KeyCode::Char('d') => app.model_map_profile_delete(core),
+            _ => {}
+        },
+    }
+    ModelMapKeyEffect::None
+}
+
+pub(crate) fn handle_routes_key(core: &Core, app: &mut App, key: event::KeyEvent) {
+    if app.explain_overlay.is_some() {
+        match key.code {
+            KeyCode::Esc => app.model_map_close_explain(),
+            KeyCode::Left => app.edit_cursor_left(),
+            KeyCode::Right => app.edit_cursor_right(),
+            KeyCode::Home => app.edit_cursor_home(),
+            KeyCode::End => app.edit_cursor_end(),
+            KeyCode::Delete => app.model_map_explain_delete(core),
+            KeyCode::Backspace => app.model_map_explain_backspace(core),
+            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.edit_cursor_home()
+            }
+            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.edit_cursor_end()
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.model_map_explain_clear(core)
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                app.model_map_explain_char(core, c)
+            }
+            _ => {}
+        }
+        return;
+    }
+    let Some(r) = app.routes_edit.as_ref() else {
+        return;
+    };
+    if r.explain_bar.focused {
+        match key.code {
+            KeyCode::Esc => app.cancel_edit(),
+            KeyCode::Enter => app.expand_explain_bar_to_overlay(core),
+            KeyCode::Left => app.edit_cursor_left(),
+            KeyCode::Right => app.edit_cursor_right(),
+            KeyCode::Home => app.edit_cursor_home(),
+            KeyCode::End => app.edit_cursor_end(),
+            KeyCode::Delete => app.explain_bar_delete(core),
+            KeyCode::Backspace => app.explain_bar_backspace(core),
+            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.edit_cursor_home()
+            }
+            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.edit_cursor_end()
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.explain_bar_clear(core)
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                app.explain_bar_char(core, c)
+            }
+            _ => {}
+        }
+        return;
+    }
+    if r.editing_model {
+        match key.code {
+            KeyCode::Esc | KeyCode::Enter => {
+                app.routes_finish_edit_model();
+                app.refresh_explain_bar(core);
+            }
+            KeyCode::Left => app.edit_left(),
+            KeyCode::Right => app.edit_right(),
+            KeyCode::Home => app.edit_cursor_home(),
+            KeyCode::End => app.edit_cursor_end(),
+            KeyCode::Delete => app.edit_delete_forward(),
+            KeyCode::Backspace => app.edit_backspace(),
+            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.edit_cursor_home()
+            }
+            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.edit_cursor_end()
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.edit_clear_field()
+            }
+            KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.open_model_picker(core);
+            }
+            KeyCode::Char(c) => app.edit_char(c),
+            _ => {}
+        }
+    } else {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => app.cancel_edit(),
+            KeyCode::Char('?') => app.open_help(),
+            KeyCode::Char('/') => {
+                app.focus_explain_bar(core, app.last_term_height < ui::explain_bar_min_height())
+            }
+            KeyCode::Enter => app.submit_input(core),
+            KeyCode::Char('j') | KeyCode::Down => app.routes_next(),
+            KeyCode::Char('k') | KeyCode::Up => app.routes_prev(),
+            KeyCode::Char(' ') => {
+                app.routes_toggle_selected();
+                app.refresh_explain_bar(core);
+            }
+            KeyCode::Char('K') | KeyCode::Char('+') => {
+                app.routes_move_up();
+                app.refresh_explain_bar(core);
+            }
+            KeyCode::Char('J') | KeyCode::Char('-') => {
+                app.routes_move_down();
+                app.refresh_explain_bar(core);
+            }
+            KeyCode::Char('e') | KeyCode::Char('m') => app.routes_start_edit_model(),
+            _ => {}
+        }
+    }
+}
+
 /// Token/latency aggregates for the status line, over the last `STATS_DAYS`.
 /// Scoped to `tool`: provider ids can collide across tools, so an unfiltered
 /// query would bleed another tool's numbers into this view.
@@ -1010,16 +1197,23 @@ fn maybe_auto_probe_template_provider(
 }
 
 fn probe_template_target(core: &Core, app: &mut App, model_probe_tx: &ModelProbeSender) {
-    let target = app
-        .model_map
-        .as_ref()
-        .and_then(|mm| {
-            mm.template_picker
-                .as_ref()
-                .and_then(|tp| mm.provider_choices.get(tp.provider_idx))
-        })
-        .filter(|p| p.as_str() != "*")
-        .cloned();
+    let target = app.model_map.as_ref().and_then(|mm| {
+        let tp = mm.template_picker.as_ref()?;
+        if tp.focus == app::TemplateFocus::Rows {
+            if let Some(pid) = tp
+                .selected_row
+                .and_then(|idx| tp.preview.get(idx))
+                .map(|r| r.provider_id.as_str())
+                .filter(|p| *p != "*")
+            {
+                return Some(pid.to_string());
+            }
+        }
+        mm.provider_choices
+            .get(tp.provider_idx)
+            .filter(|p| p.as_str() != "*")
+            .cloned()
+    });
     start_model_probes_for(core, app, model_probe_tx, target.as_deref(), false);
 }
 

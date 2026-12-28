@@ -1,7 +1,7 @@
 use super::*;
 
 /// Which model field a picker commit writes back to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelPickerTarget {
     /// EditState::model
     Edit,
@@ -13,6 +13,17 @@ pub enum ModelPickerTarget {
     ModelMapUpstream,
     /// RouteEntry::model of the selected row
     RouteModel,
+    /// Directly edit a v2 Tier Matrix cell (tier, provider_id).
+    MatrixCell {
+        tier: xfade_core::model_alias::Tier,
+        provider_id: String,
+    },
+    /// Legacy Override upstream model (commits directly to `model_mappings`).
+    OverrideUpstream { alias: String, provider_id: String },
+    /// Template preview row upstream model.
+    TemplateRow { row_idx: usize },
+    /// Unmatched quick-fix overlay row upstream model.
+    UnmatchedFix { item_idx: usize },
 }
 
 /// Where a candidate model id came from, so the list can say how fresh it is.
@@ -299,13 +310,15 @@ impl App {
         out
     }
 
-    /// Open the picker for the focused model field. Returns false (and changes
-    /// nothing) when the cursor isn't on a model field.
-    pub fn open_model_picker(&mut self, core: &Core) -> bool {
-        let Some((target, scope, title)) = self.model_picker_target() else {
-            return false;
-        };
-        let candidates = self.build_model_candidates(core, scope.as_deref());
+    /// Open the picker with an explicit target, provider scope, and title.
+    pub fn open_model_picker_for(
+        &mut self,
+        core: &Core,
+        target: ModelPickerTarget,
+        provider_id: Option<&str>,
+        title: String,
+    ) {
+        let candidates = self.build_model_candidates(core, provider_id);
         self.model_picker = Some(ModelPickerState {
             target,
             title,
@@ -313,6 +326,15 @@ impl App {
             selected: 0,
             candidates,
         });
+    }
+
+    /// Open the picker for the focused model field. Returns false (and changes
+    /// nothing) when the cursor isn't on a model field.
+    pub fn open_model_picker(&mut self, core: &Core) -> bool {
+        let Some((target, scope, title)) = self.model_picker_target() else {
+            return false;
+        };
+        self.open_model_picker_for(core, target, scope.as_deref(), title);
         true
     }
 
@@ -385,12 +407,12 @@ impl App {
 
     /// Write the selected row into the field the picker was opened from and
     /// close it. A picker with no rows just closes.
-    pub fn model_picker_commit(&mut self) {
+    pub fn model_picker_commit(&mut self, core: &Core) {
         let Some(picker) = self.model_picker.as_ref() else {
             return;
         };
         let rows = picker.rows();
-        let target = picker.target;
+        let target = picker.target.clone();
         let value = match rows.get(picker.selected) {
             Some(PickerRow::Candidate(i)) => picker.candidates[*i].id.clone(),
             Some(PickerRow::Custom(s)) => s.clone(),
@@ -425,6 +447,63 @@ impl App {
                 if let Some(r) = self.routes_edit.as_mut() {
                     if let Some(entry) = r.entries.get_mut(r.selected_row) {
                         entry.model = value;
+                    }
+                }
+                self.refresh_explain_bar(core);
+            }
+            ModelPickerTarget::MatrixCell { tier, provider_id } => {
+                self.model_map_commit_matrix_cell(core, tier, &provider_id, &value);
+            }
+            ModelPickerTarget::OverrideUpstream { alias, provider_id } => {
+                match core
+                    .db()
+                    .set_model_mappings_batch(&alias, &[(provider_id.clone(), value.clone())])
+                {
+                    Ok(()) => {
+                        let (rows, models_merge) = Self::load_model_map_rows(core);
+                        if let Some(mm) = self.model_map.as_mut() {
+                            let idx = rows
+                                .iter()
+                                .position(|(a, p, _)| a == &alias && p == &provider_id)
+                                .unwrap_or(0);
+                            mm.selected_row = idx;
+                            mm.rules_cursor = RulesCursor::Override(idx);
+                            mm.rows = rows;
+                            mm.models_merge = models_merge;
+                            mm.editing = None;
+                        }
+                        self.model_map_refresh_matrix(core);
+                        self.refresh_explain_bar(core);
+                        self.message =
+                            Some(format!("Saved override: {alias} -> {provider_id}={value}"));
+                    }
+                    Err(e) => {
+                        self.message = Some(format!("Error: {e}"));
+                    }
+                }
+            }
+            ModelPickerTarget::TemplateRow { row_idx } => {
+                if let Some(tp) = self
+                    .model_map
+                    .as_mut()
+                    .and_then(|mm| mm.template_picker.as_mut())
+                {
+                    if let Some(row) = tp.preview.get_mut(row_idx) {
+                        row.upstream_model = value;
+                        row.match_source = xfade_core::model_map_templates::MatchSource::ProbeExact;
+                        tp.has_manual_edits = true;
+                    }
+                }
+                self.model_map_template_refresh_plan(core);
+            }
+            ModelPickerTarget::UnmatchedFix { item_idx } => {
+                if let Some(uf) = self
+                    .model_map
+                    .as_mut()
+                    .and_then(|mm| mm.unmatched_overlay.as_mut())
+                {
+                    if let Some(item) = uf.items.get_mut(item_idx) {
+                        item.upstream_model = value;
                     }
                 }
             }

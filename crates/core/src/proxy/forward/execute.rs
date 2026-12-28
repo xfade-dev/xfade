@@ -108,10 +108,10 @@ pub(super) async fn handle_success_non_streaming(
     builder.body(Body::from(out_bytes)).unwrap()
 }
 
-/// Whether a 4xx response is a *transient* upstream problem worth failing
-/// over on — deliberately narrow, so a bad request from the client (400
-/// validation, 404, 422…) is still returned immediately instead of being
-/// retried against every fallback with the same broken payload.
+/// Whether a 4xx response is a *transient* or *provider-scoped* upstream
+/// problem worth failing over on — deliberately narrow, so a bad request from
+/// the client (400 validation, 404, generic 422…) is still returned immediately
+/// instead of being retried against every fallback with the same broken payload.
 ///
 /// Qualifying:
 /// - 401 / 403: a key/permission problem that may be specific to one
@@ -119,6 +119,8 @@ pub(super) async fn handle_success_non_streaming(
 /// - 400 only when it looks like a model-rejection from the gateway
 ///   (`model_not_allowed` / "model … not in/not allowed/not found"), which
 ///   is exactly the heterogeneous-upstream case `--route-model` addresses.
+/// - 422 only for `budget_exceeded` (e.g. LiteLLM exhausted key budget),
+///   which is specific to that upstream key rather than the request payload.
 pub(super) fn qualifies_for_4xx_failover(status: StatusCode, body: &[u8]) -> bool {
     match status {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => true,
@@ -129,6 +131,10 @@ pub(super) fn qualifies_for_4xx_failover(status: StatusCode, body: &[u8]) -> boo
                     && (text.contains("not allowed")
                         || text.contains("not in")
                         || text.contains("not found")))
+        }
+        StatusCode::UNPROCESSABLE_ENTITY => {
+            let text = String::from_utf8_lossy(body).to_ascii_lowercase();
+            text.contains("budget_exceeded")
         }
         _ => false,
     }

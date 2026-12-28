@@ -192,5 +192,20 @@ pub struct ConfigInput {
     pub idle_timeout_secs: Option<Option<u64>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelCandidateSource {
+    Catalog,
+    History,
+    Configured,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelCandidateDto {
+    pub id: String,
+    pub source: ModelCandidateSource,
+    pub context_window: Option<u32>,
+}
+
 // Pass through core types that already derive Serialize: Provider / ToolKind / StatsRow / RequestLog / StatsGroupBy
 // (used directly as command return values / arguments in commands.rs)

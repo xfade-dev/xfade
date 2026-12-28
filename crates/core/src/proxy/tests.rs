@@ -3733,3 +3733,112 @@ async fn instant_temp_gateways_stay_isolated_under_concurrency() {
     assert_eq!(up_a.call_count().await, 1);
     assert_eq!(up_b.call_count().await, 1);
 }
+
+#[tokio::test]
+async fn switching_pi_tool_routes_overrides_stale_model_routes_pin() {
+    let dir = tempfile::tempdir().unwrap();
+    let up1 = MockUpstream::spawn().await;
+    let up2 = MockUpstream::spawn().await;
+    let core = test_core(&dir, &[]);
+    core.add_provider(
+        crate::models::Provider::new("p1", crate::models::ToolKind::Pi, Some(up1.url())),
+        Some("k1"),
+    )
+    .unwrap();
+    core.add_provider(
+        crate::models::Provider::new("p2", crate::models::ToolKind::Pi, Some(up2.url())),
+        Some("k2"),
+    )
+    .unwrap();
+    core.db()
+        .set_tool_routes("pi", &["p1".into(), "p2".into()], None, "chat")
+        .unwrap();
+    core.db().set_models_merge_enabled(true).unwrap();
+
+    // Seed stale model_routes pin to p1 (created by an earlier aggregated /v1/models).
+    let mut seed = crate::store::db::ModelRoutes::new();
+    seed.insert(
+        "gpt-4o".to_string(),
+        crate::store::db::ModelRoute {
+            route_id: "p1".to_string(),
+            upstream_model: "gpt-4o".to_string(),
+        },
+    );
+    core.db().set_model_routes(&seed).unwrap();
+
+    let svc = ProxyService::new(core.clone());
+    let pi_token = svc
+        .token_manager
+        .get_or_create(crate::models::ToolKind::Pi)
+        .unwrap();
+    let url = spawn_service(svc).await;
+    let auth = format!("Bearer {pi_token}");
+
+    up1.respond_with(
+        422,
+        r#"{"message":"Budget has been exceeded!","type":"budget_exceeded","param":null,"code":"422"}"#,
+    );
+    up2.respond_with(
+        200,
+        r#"{"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+    );
+
+    // Simulate TUI/CLI switching Pi from p1 to p2 while keeping p1 as fallback.
+    core.db()
+        .set_tool_routes("pi", &["p2".into(), "p1".into()], None, "chat")
+        .unwrap();
+
+    let (status, _) = http_post_json(
+        &url,
+        "/v1/chat/completions",
+        r#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#,
+        &auth,
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    assert_eq!(
+        up2.call_count().await,
+        1,
+        "switched primary p2 should handle the same model immediately"
+    );
+    assert_eq!(
+        up1.call_count().await,
+        0,
+        "stale model_routes pin must not route back to p1"
+    );
+}
+
+#[tokio::test]
+async fn failover_on_422_budget_exceeded_when_failover_4xx_enabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let up1 = MockUpstream::spawn().await;
+    let up2 = MockUpstream::spawn().await;
+    let core = test_core(&dir, &[("p1", &up1.url(), "k1"), ("p2", &up2.url(), "k2")]);
+    core.db()
+        .set_routes(&["p1".into(), "p2".into()], None, "chat")
+        .unwrap();
+    core.db().set_failover_4xx(true).unwrap();
+
+    let url = spawn_service(ProxyService::new(core)).await;
+    up1.respond_with(
+        422,
+        r#"{"message":"Budget has been exceeded!","type":"budget_exceeded","param":null,"code":"422"}"#,
+    );
+    up2.respond_with(
+        200,
+        r#"{"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+    );
+
+    let (status, _) = http_post_json(
+        &url,
+        "/v1/chat/completions",
+        r#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#,
+        "Bearer x",
+    )
+    .await;
+
+    assert_eq!(status, 200);
+    assert_eq!(up1.call_count().await, 1);
+    assert_eq!(up2.call_count().await, 1);
+}

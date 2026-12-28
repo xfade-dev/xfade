@@ -1314,13 +1314,7 @@ fn model_map_explain_suggest_and_undo_overlays_work() {
 
     // Open Explain overlay and verify resolution
     app.model_map_open_explain(&core);
-    let ex = app
-        .model_map
-        .as_ref()
-        .unwrap()
-        .explain_overlay
-        .as_ref()
-        .unwrap();
+    let ex = app.explain_overlay.as_ref().unwrap();
     assert_eq!(
         ex.result
             .as_ref()
@@ -1986,35 +1980,12 @@ fn model_map_explain_and_profile_save_reset_and_respect_text_cursor() {
     app.model_map_explain_delete(&core);
     app.model_map_explain_char(&core, 'L');
     assert_eq!(
-        app.model_map
-            .as_ref()
-            .unwrap()
-            .explain_overlay
-            .as_ref()
-            .unwrap()
-            .query,
+        app.explain_overlay.as_ref().unwrap().query,
         "cLaude-sonnet-5-5[1m]"
     );
     app.model_map_explain_clear(&core);
-    assert_eq!(
-        app.model_map
-            .as_ref()
-            .unwrap()
-            .explain_overlay
-            .as_ref()
-            .unwrap()
-            .query,
-        ""
-    );
-    assert!(app
-        .model_map
-        .as_ref()
-        .unwrap()
-        .explain_overlay
-        .as_ref()
-        .unwrap()
-        .result
-        .is_none());
+    assert_eq!(app.explain_overlay.as_ref().unwrap().query, "");
+    assert!(app.explain_overlay.as_ref().unwrap().result.is_none());
     app.model_map_close_explain();
 
     // Starting profile save resets stale cursor to 0 and edits at cursor position.
@@ -2099,7 +2070,7 @@ fn picker_opens_only_on_model_fields_and_commits_into_them() {
     assert_eq!(picker.candidates.len(), 2);
 
     app.model_picker_step(true);
-    app.model_picker_commit();
+    app.model_picker_commit(&core);
     assert!(app.model_picker.is_none());
     assert_eq!(app.edit.as_ref().unwrap().model, "glm-4-plus");
 }
@@ -2122,7 +2093,7 @@ fn picker_offers_custom_row_when_query_matches_nothing() {
     let rows = app.model_picker.as_ref().unwrap().rows();
     assert_eq!(rows, vec![PickerRow::Custom("custom-model".into())]);
 
-    app.model_picker_commit();
+    app.model_picker_commit(&core);
     assert_eq!(app.edit.as_ref().unwrap().model, "custom-model");
 }
 
@@ -2175,7 +2146,7 @@ fn picker_commits_into_model_map_upstream_and_route_model() {
     app.edit_next_field(); // Provider
     app.edit_next_field(); // Upstream
     assert!(app.open_model_picker(&core));
-    app.model_picker_commit();
+    app.model_picker_commit(&core);
     assert_eq!(
         app.model_map
             .as_ref()
@@ -2191,7 +2162,7 @@ fn picker_commits_into_model_map_upstream_and_route_model() {
     app.start_routes(&core);
     app.routes_start_edit_model();
     assert!(app.open_model_picker(&core));
-    app.model_picker_commit();
+    app.model_picker_commit(&core);
     assert_eq!(app.routes_edit.as_ref().unwrap().entries[0].model, "glm-4");
 }
 
@@ -2623,4 +2594,1262 @@ fn tool_picker_unticking_configured_tool_stays_hidden_and_auto_restores() {
         .as_deref()
         .unwrap()
         .contains("Auto tool tabs restored (4 tools shown)"));
+}
+
+#[test]
+fn model_map_tab_cycling_and_actions_menu() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    assert_eq!(app.model_map.as_ref().unwrap().tab, ModelMapTab::Rules);
+
+    app.model_map_next_tab(&core);
+    assert_eq!(app.model_map.as_ref().unwrap().tab, ModelMapTab::Templates);
+    app.model_map_next_tab(&core);
+    assert_eq!(app.model_map.as_ref().unwrap().tab, ModelMapTab::Profiles);
+    app.model_map_next_tab(&core);
+    assert_eq!(app.model_map.as_ref().unwrap().tab, ModelMapTab::Rules);
+
+    app.model_map_prev_tab(&core);
+    assert_eq!(app.model_map.as_ref().unwrap().tab, ModelMapTab::Profiles);
+
+    app.model_map_open_actions();
+    let items = app.model_map_actions_items();
+    assert_eq!(items.len(), 7);
+    assert_eq!(items[0].0, ModelMapAction::FixUnmatched);
+    assert!(items[5].1.contains("models-merge: OFF"));
+    app.model_map_actions_step(true);
+    assert_eq!(
+        app.model_map
+            .as_ref()
+            .unwrap()
+            .actions_menu
+            .as_ref()
+            .unwrap()
+            .selected,
+        1
+    );
+    app.model_map_close_actions();
+    assert!(app.model_map.as_ref().unwrap().actions_menu.is_none());
+}
+
+#[test]
+fn model_map_keybindings_have_no_cross_mode_conflicts() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+    core.db()
+        .insert_request_log(&xfade_core::store::db::RequestLog {
+            ts: "2099-01-01T00:00:00Z".to_string(),
+            endpoint: "/v1/messages".into(),
+            model: Some("unmatched-test".into()),
+            provider_id: "p1".into(),
+            tool: "claude".into(),
+            status: 400,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            cached_prompt_tokens: 0,
+            cache_write_tokens: 0,
+            duration_ms: 10,
+            error: Some("unmatched".into()),
+            session_id: None,
+            cost_usd_micros: 0,
+            route_match_status: Some("unmatched".into()),
+            matched_tier: None,
+            match_layer: None,
+        })
+        .unwrap();
+
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+    for tab in ModelMapTab::ALL {
+        let mut app = App::new(ToolKind::ClaudeCode, &core);
+        app.start_model_map(&core);
+        app.model_map_switch_tab(&core, tab);
+
+        // `?` always opens help, never explain.
+        let eff = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Char('?')));
+        assert_eq!(eff, ModelMapKeyEffect::None);
+        assert!(app.show_help, "? must open help on {tab:?}");
+        assert!(
+            app.explain_overlay.is_none(),
+            "? must not open explain on {tab:?}"
+        );
+        app.show_help = false;
+
+        // `p` always probes models, never opens profiles.
+        let eff = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Char('p')));
+        let expected_probe = if tab == ModelMapTab::Templates {
+            ModelMapKeyEffect::ProbeTemplate
+        } else {
+            ModelMapKeyEffect::ProbeAll
+        };
+        assert_eq!(eff, expected_probe, "p must probe on {tab:?}");
+
+        // `g` never opens suggest.
+        let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Char('g')));
+        assert!(app.model_map.as_ref().unwrap().suggest_overlay.is_none());
+
+        // `f` opens unmatched fix ONLY on Rules.
+        let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Char('f')));
+        assert_eq!(
+            app.model_map.as_ref().unwrap().unmatched_overlay.is_some(),
+            tab == ModelMapTab::Rules,
+            "f must only open unmatched on Rules, got tab={tab:?}"
+        );
+        app.model_map_close_unmatched_fix();
+
+        // `x` always opens actions menu.
+        let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Char('x')));
+        assert!(
+            app.model_map.as_ref().unwrap().actions_menu.is_some(),
+            "x must open actions menu on {tab:?}"
+        );
+        app.model_map_close_actions();
+
+        // `Tab` always cycles top-level tabs.
+        let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Tab));
+        assert_ne!(
+            app.model_map.as_ref().unwrap().tab,
+            tab,
+            "Tab must cycle away from {tab:?}"
+        );
+    }
+}
+
+#[test]
+fn rules_cursor_moves_continuously_between_matrix_and_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+    add(&core, ToolKind::ClaudeCode, "p2", Some("http://p2"));
+    core.db().set_model_mapping("sonnet", "p1", "m1").unwrap();
+    core.db().set_model_mapping("haiku", "p2", "m2").unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+
+    assert_eq!(
+        app.model_map.as_ref().unwrap().rules_cursor,
+        RulesCursor::Matrix {
+            tier_idx: 0,
+            provider_idx: 0
+        }
+    );
+    app.model_map_rules_move_horiz(true);
+    assert_eq!(
+        app.model_map.as_ref().unwrap().rules_cursor,
+        RulesCursor::Matrix {
+            tier_idx: 0,
+            provider_idx: 1
+        }
+    );
+    app.model_map_rules_move_horiz(true);
+    assert_eq!(
+        app.model_map.as_ref().unwrap().rules_cursor,
+        RulesCursor::Matrix {
+            tier_idx: 0,
+            provider_idx: 0
+        }
+    );
+
+    // Step through 4 tiers -> 2 overrides -> wrap back to flagship.
+    for expected in [
+        RulesCursor::Matrix {
+            tier_idx: 1,
+            provider_idx: 0,
+        },
+        RulesCursor::Matrix {
+            tier_idx: 2,
+            provider_idx: 0,
+        },
+        RulesCursor::Matrix {
+            tier_idx: 3,
+            provider_idx: 0,
+        },
+        RulesCursor::Override(0),
+        RulesCursor::Override(1),
+        RulesCursor::Matrix {
+            tier_idx: 0,
+            provider_idx: 0,
+        },
+    ] {
+        app.model_map_rules_move_vert(true);
+        assert_eq!(app.model_map.as_ref().unwrap().rules_cursor, expected);
+    }
+}
+
+#[test]
+fn rules_navigation_safe_with_zero_providers() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+
+    app.model_map_rules_move_vert(true);
+    app.model_map_rules_move_vert(false);
+    app.model_map_rules_move_horiz(true);
+    app.model_map_rules_move_horiz(false);
+    app.model_map_rules_enter(&core);
+    app.model_map_rules_delete(&core);
+    assert!(!app.is_model_picking());
+}
+
+#[test]
+fn matrix_cell_picker_commit_and_clear_use_v2_route_plan_with_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+    core.db()
+        .upsert_provider_catalog_batch("p1", &["glm-4.6".into()])
+        .unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    app.model_map_rules_enter(&core);
+    assert!(app.is_model_picking());
+    app.model_picker_commit(&core);
+
+    let tier_rows = core
+        .db()
+        .list_tier_routes(Some(ToolKind::ClaudeCode.as_str()))
+        .unwrap();
+    assert_eq!(tier_rows.len(), 1);
+    assert_eq!(tier_rows[0].tier, xfade_core::model_alias::Tier::Flagship);
+    assert_eq!(tier_rows[0].provider_id, "p1");
+    assert_eq!(tier_rows[0].upstream_model, "glm-4.6");
+    assert_eq!(
+        tier_rows[0].source,
+        xfade_core::model_alias::RouteSource::Manual
+    );
+    assert!(core.db().get_model_mappings().unwrap().is_empty());
+
+    // Delete cell via `d` -> clears v2 tier route with undo snapshot.
+    app.model_map_rules_delete(&core);
+    assert!(core
+        .db()
+        .list_tier_routes(Some(ToolKind::ClaudeCode.as_str()))
+        .unwrap()
+        .is_empty());
+    assert!(app.message.as_deref().unwrap_or("").contains("undo:"));
+
+    // Undo restores the cleared cell.
+    app.model_map_undo(&core);
+    assert_eq!(
+        core.db()
+            .list_tier_routes(Some(ToolKind::ClaudeCode.as_str()))
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn override_delete_does_not_remove_tier_matrix_cell() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+    core.db()
+        .set_model_mapping("sonnet", "p1", "legacy-m")
+        .unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    app.model_map_commit_matrix_cell(&core, xfade_core::model_alias::Tier::Flagship, "p1", "v2-m");
+    // Jump cursor to Override(0)
+    app.model_map.as_mut().unwrap().rules_cursor = RulesCursor::Override(0);
+    app.model_map_rules_delete(&core);
+
+    assert!(core.db().get_model_mappings().unwrap().is_empty());
+    assert!(app
+        .message
+        .as_deref()
+        .unwrap_or("")
+        .contains("Tier Matrix unchanged"));
+    assert_eq!(
+        core.db()
+            .list_tier_routes(Some(ToolKind::ClaudeCode.as_str()))
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn add_override_enter_auto_opens_model_picker_and_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+    core.db()
+        .upsert_provider_catalog_batch("p1", &["glm-4.6".into()])
+        .unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    app.model_map_start_add();
+    for ch in "opus-custom".chars() {
+        app.edit_char(ch);
+    }
+    app.submit_input(&core);
+    assert!(
+        app.is_model_picking(),
+        "Enter on alias must auto-open ModelPicker"
+    );
+    app.model_picker_commit(&core);
+
+    assert!(app.model_map.as_ref().unwrap().editing.is_none());
+    let mappings = core.db().get_model_mappings().unwrap();
+    assert_eq!(
+        mappings
+            .get("opus-custom")
+            .and_then(|m| m.get("p1"))
+            .map(String::as_str),
+        Some("glm-4.6")
+    );
+}
+
+#[test]
+fn unmatched_fix_enter_opens_model_picker_and_updates_item() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+    core.db()
+        .upsert_provider_catalog_batch("p1", &["glm-4.6".into(), "glm-4.7".into()])
+        .unwrap();
+    core.db()
+        .insert_request_log(&xfade_core::store::db::RequestLog {
+            ts: "2099-01-01T00:00:00Z".to_string(),
+            endpoint: "/v1/messages".into(),
+            model: Some("weird-x".into()),
+            provider_id: "p1".into(),
+            tool: "claude".into(),
+            status: 400,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            cached_prompt_tokens: 0,
+            cache_write_tokens: 0,
+            duration_ms: 20,
+            error: Some("unmatched".into()),
+            session_id: None,
+            cost_usd_micros: 0,
+            route_match_status: Some("unmatched".into()),
+            matched_tier: None,
+            match_layer: None,
+        })
+        .unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    app.model_map_open_unmatched_fix(&core);
+    assert!(app.model_map_open_unmatched_picker(&core));
+    app.model_picker_step(true);
+    app.model_picker_commit(&core);
+    assert_eq!(
+        app.model_map
+            .as_ref()
+            .unwrap()
+            .unmatched_overlay
+            .as_ref()
+            .unwrap()
+            .items[0]
+            .upstream_model,
+        "glm-4.7"
+    );
+}
+
+#[test]
+fn matrix_col_offset_tracks_cursor_with_six_providers() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    for i in 1..=6 {
+        add(
+            &core,
+            ToolKind::ClaudeCode,
+            &format!("p{i}"),
+            Some(&format!("http://p{i}")),
+        );
+    }
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+
+    for _ in 0..5 {
+        app.model_map_rules_move_horiz(true);
+    }
+    let mm = app.model_map.as_ref().unwrap();
+    let RulesCursor::Matrix { provider_idx, .. } = mm.rules_cursor else {
+        panic!("expected Matrix cursor");
+    };
+    assert_eq!(provider_idx, 5);
+    assert!(
+        provider_idx >= mm.matrix_col_offset && provider_idx < mm.matrix_col_offset + 4,
+        "provider_idx={provider_idx} outside window starting at {}",
+        mm.matrix_col_offset
+    );
+
+    // Wrapping back to 0 must reset offset so column 0 is visible.
+    app.model_map_rules_move_horiz(true);
+    let mm = app.model_map.as_ref().unwrap();
+    assert_eq!(mm.matrix_col_offset, 0);
+}
+
+#[test]
+fn explain_bar_default_query_per_tool_and_session_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+    let mut cx = Provider::new("cx1", ToolKind::Codex, Some("http://cx1".into()));
+    cx.extra = serde_json::json!({ "model": "gpt-5.3-codex" });
+    core.add_provider(cx, Some("sk-cx")).unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    assert_eq!(
+        app.model_map.as_ref().unwrap().explain_bar.query,
+        "claude-sonnet-5-5[1m]"
+    );
+
+    // Edit query, close, reopen -> session remembers it.
+    app.focus_explain_bar(&core, false);
+    app.edit_clear_field();
+    for ch in "haiku".chars() {
+        app.explain_bar_char(&core, ch);
+    }
+    app.cancel_edit(); // exit bar focus
+    app.cancel_edit(); // exit Model Map
+    app.start_model_map(&core);
+    assert_eq!(app.model_map.as_ref().unwrap().explain_bar.query, "haiku");
+
+    // Fresh Codex app without session memory defaults to configured model.
+    let mut codex_app = App::new(ToolKind::Codex, &core);
+    codex_app.start_model_map(&core);
+    assert_eq!(
+        codex_app.model_map.as_ref().unwrap().explain_bar.query,
+        "gpt-5.3-codex"
+    );
+}
+
+#[test]
+fn explain_bar_refreshes_immediately_after_matrix_and_override_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    app.model_map_commit_matrix_cell(
+        &core,
+        xfade_core::model_alias::Tier::Balanced,
+        "p1",
+        "sonnet-live-v2",
+    );
+    let has_v2 = app
+        .model_map
+        .as_ref()
+        .unwrap()
+        .explain_bar
+        .result
+        .as_ref()
+        .is_some_and(|r| {
+            r.entries
+                .iter()
+                .any(|e| e.model_override.as_deref() == Some("sonnet-live-v2"))
+        });
+    assert!(has_v2, "explain bar must refresh right after matrix edit");
+
+    app.model_map_clear_matrix_cell(&core, xfade_core::model_alias::Tier::Balanced, "p1");
+    let still_v2 = app
+        .model_map
+        .as_ref()
+        .unwrap()
+        .explain_bar
+        .result
+        .as_ref()
+        .is_some_and(|r| {
+            r.entries
+                .iter()
+                .any(|e| e.model_override.as_deref() == Some("sonnet-live-v2"))
+        });
+    assert!(
+        !still_v2,
+        "explain bar must refresh right after matrix clear"
+    );
+}
+
+#[test]
+fn explain_bar_focus_swallows_shortcuts_and_enter_expands_overlay() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.last_term_height = 24;
+    app.start_model_map(&core);
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+    let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Char('/')));
+    assert!(app.model_map.as_ref().unwrap().explain_bar.focused);
+
+    // Clear and type shortcut characters -> must enter query text.
+    let _ = crate::tui::handle_model_map_key(
+        &core,
+        &mut app,
+        KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+    );
+    for ch in ['q', 'x', '/', '?'] {
+        let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Char(ch)));
+    }
+    assert!(app.is_model_mapping(), "q must not close Model Map");
+    assert!(!app.show_help, "? must not open Help while bar focused");
+    assert!(
+        app.model_map.as_ref().unwrap().actions_menu.is_none(),
+        "x must not open Actions while bar focused"
+    );
+    assert_eq!(app.model_map.as_ref().unwrap().explain_bar.query, "qx/?");
+
+    // Enter expands into full explain overlay with the same query.
+    let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Enter));
+    assert!(!app.model_map.as_ref().unwrap().explain_bar.focused);
+    assert_eq!(
+        app.explain_overlay.as_ref().map(|e| e.query.as_str()),
+        Some("qx/?")
+    );
+    let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Esc));
+    assert!(app.explain_overlay.is_none());
+
+    // Focus -> Esc unfocuses while preserving query.
+    let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Char('/')));
+    assert!(app.model_map.as_ref().unwrap().explain_bar.focused);
+    let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Esc));
+    assert!(!app.model_map.as_ref().unwrap().explain_bar.focused);
+    assert_eq!(app.model_map.as_ref().unwrap().explain_bar.query, "qx/?");
+}
+
+#[test]
+fn explain_bar_short_terminal_opens_full_overlay_directly() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.last_term_height = 20;
+    app.start_model_map(&core);
+
+    let _ = crate::tui::handle_model_map_key(
+        &core,
+        &mut app,
+        KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
+    );
+    assert!(
+        app.explain_overlay.is_some(),
+        "short terminal must open full explain overlay directly on /"
+    );
+    assert!(!app.model_map.as_ref().unwrap().explain_bar.focused);
+}
+
+#[test]
+fn templates_tab_initializes_and_applies_back_to_rules() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+    core.db()
+        .upsert_provider_catalog_batch(
+            "p1",
+            &[
+                "claude-opus-4-6".into(),
+                "claude-sonnet-4-5".into(),
+                "claude-haiku-4-5".into(),
+            ],
+        )
+        .unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    app.model_map_switch_tab(&core, ModelMapTab::Templates);
+
+    let tp = app
+        .model_map
+        .as_ref()
+        .unwrap()
+        .template_picker
+        .as_ref()
+        .expect("template_picker must initialize on tab entry");
+    assert_eq!(tp.focus, TemplateFocus::List);
+    assert!(tp.plan_preview.is_some());
+
+    let _ = crate::tui::handle_model_map_key(
+        &core,
+        &mut app,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    );
+    assert_eq!(app.model_map.as_ref().unwrap().tab, ModelMapTab::Rules);
+    assert!(app.model_map.as_ref().unwrap().template_picker.is_none());
+    assert!(app.model_map.as_ref().unwrap().explain_bar.result.is_some());
+}
+
+#[test]
+fn templates_row_edit_uses_model_picker_and_d_clears() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+    core.db()
+        .upsert_provider_catalog_batch("p1", &["glm-4.6".into(), "glm-4.7".into()])
+        .unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    app.model_map_switch_tab(&core, ModelMapTab::Templates);
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+    // `e` enters right-pane row focus.
+    let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Char('e')));
+    assert_eq!(
+        app.model_map
+            .as_ref()
+            .unwrap()
+            .template_picker
+            .as_ref()
+            .unwrap()
+            .focus,
+        TemplateFocus::Rows
+    );
+
+    // `Enter` opens ModelPicker scoped to that row's provider.
+    let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Enter));
+    assert!(app.is_model_picking());
+    app.model_picker_step(true); // glm-4.7
+    app.model_picker_commit(&core);
+    let tp = app
+        .model_map
+        .as_ref()
+        .unwrap()
+        .template_picker
+        .as_ref()
+        .unwrap();
+    assert_eq!(tp.preview[0].upstream_model, "glm-4.7");
+    assert!(tp.has_manual_edits);
+
+    // `d` clears the selected row.
+    let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Char('d')));
+    assert!(app
+        .model_map
+        .as_ref()
+        .unwrap()
+        .template_picker
+        .as_ref()
+        .unwrap()
+        .preview[0]
+        .upstream_model
+        .is_empty());
+
+    // `Esc` returns to List focus (does not exit Model Map).
+    let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Esc));
+    assert!(app.is_model_mapping());
+    assert_eq!(
+        app.model_map
+            .as_ref()
+            .unwrap()
+            .template_picker
+            .as_ref()
+            .unwrap()
+            .focus,
+        TemplateFocus::List
+    );
+}
+
+#[test]
+fn templates_force_toggle_uses_shift_f_not_lowercase_f() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    app.model_map_switch_tab(&core, ModelMapTab::Templates);
+
+    let _ = crate::tui::handle_model_map_key(
+        &core,
+        &mut app,
+        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+    );
+    assert!(
+        !app.model_map
+            .as_ref()
+            .unwrap()
+            .template_picker
+            .as_ref()
+            .unwrap()
+            .force_manual
+    );
+
+    let _ = crate::tui::handle_model_map_key(
+        &core,
+        &mut app,
+        KeyEvent::new(KeyCode::Char('F'), KeyModifiers::SHIFT),
+    );
+    assert!(
+        app.model_map
+            .as_ref()
+            .unwrap()
+            .template_picker
+            .as_ref()
+            .unwrap()
+            .force_manual
+    );
+}
+
+#[test]
+fn profiles_tab_save_switch_delete_and_refreshes_explain() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+    core.db()
+        .set_model_mapping("sonnet", "p1", "sonnet-dev-m")
+        .unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    app.model_map_switch_tab(&core, ModelMapTab::Profiles);
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+    // Save current mapping as profile "dev"
+    let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Char('s')));
+    for ch in "dev".chars() {
+        let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Char(ch)));
+    }
+    let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Enter));
+    assert_eq!(core.db().list_model_map_profiles().unwrap().len(), 1);
+
+    // Remove mapping, toggle mode, switch profile -> restores mapping and refreshes explain bar.
+    core.db()
+        .remove_model_mapping("sonnet", Some("p1"))
+        .unwrap();
+    let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Char(' ')));
+    assert!(
+        app.model_map
+            .as_ref()
+            .unwrap()
+            .profile_picker
+            .as_ref()
+            .unwrap()
+            .merge
+    );
+    let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Enter));
+    assert!(core
+        .db()
+        .get_model_mappings()
+        .unwrap()
+        .contains_key("sonnet"));
+    assert!(app.model_map.as_ref().unwrap().explain_bar.result.is_some());
+
+    // Delete profile with `d`
+    app.model_map_switch_tab(&core, ModelMapTab::Profiles);
+    let _ = crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Char('d')));
+    assert!(core.db().list_model_map_profiles().unwrap().is_empty());
+}
+
+#[test]
+fn actions_menu_dispatches_all_seven_actions() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+    core.db()
+        .upsert_provider_catalog_batch("p1", &["claude-sonnet-4-5".into()])
+        .unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+
+    let items = app.model_map_actions_items();
+    let kinds: Vec<_> = items.iter().map(|(k, _)| *k).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            ModelMapAction::FixUnmatched,
+            ModelMapAction::Explain,
+            ModelMapAction::Suggest,
+            ModelMapAction::RefreshCatalog,
+            ModelMapAction::SyncTemplates,
+            ModelMapAction::ToggleMerge,
+            ModelMapAction::Undo,
+        ]
+    );
+
+    // 1: Explain
+    app.model_map_open_actions();
+    app.model_map
+        .as_mut()
+        .unwrap()
+        .actions_menu
+        .as_mut()
+        .unwrap()
+        .selected = 1;
+    assert_eq!(app.model_map_actions_run(&core), ModelMapKeyEffect::None);
+    assert!(app.explain_overlay.is_some());
+    app.model_map_close_explain();
+
+    // 2: Suggest
+    app.model_map_open_actions();
+    app.model_map
+        .as_mut()
+        .unwrap()
+        .actions_menu
+        .as_mut()
+        .unwrap()
+        .selected = 2;
+    assert_eq!(app.model_map_actions_run(&core), ModelMapKeyEffect::None);
+    assert!(app.model_map.as_ref().unwrap().suggest_overlay.is_some());
+    app.model_map_close_suggest();
+
+    // 3: RefreshCatalog
+    app.model_map_open_actions();
+    app.model_map
+        .as_mut()
+        .unwrap()
+        .actions_menu
+        .as_mut()
+        .unwrap()
+        .selected = 3;
+    assert_eq!(
+        app.model_map_actions_run(&core),
+        ModelMapKeyEffect::RefreshCatalog
+    );
+    app.catalog_refreshing = false;
+
+    // 4: SyncTemplates
+    app.model_map_open_actions();
+    app.model_map
+        .as_mut()
+        .unwrap()
+        .actions_menu
+        .as_mut()
+        .unwrap()
+        .selected = 4;
+    assert_eq!(
+        app.model_map_actions_run(&core),
+        ModelMapKeyEffect::SyncTemplates
+    );
+    app.template_syncing = false;
+
+    // 5: ToggleMerge
+    assert!(!app.model_map.as_ref().unwrap().models_merge);
+    app.model_map_open_actions();
+    app.model_map
+        .as_mut()
+        .unwrap()
+        .actions_menu
+        .as_mut()
+        .unwrap()
+        .selected = 5;
+    assert_eq!(app.model_map_actions_run(&core), ModelMapKeyEffect::None);
+    assert!(app.model_map.as_ref().unwrap().models_merge);
+
+    // 6: Undo (no snapshot -> error message handled cleanly)
+    app.model_map_open_actions();
+    app.model_map
+        .as_mut()
+        .unwrap()
+        .actions_menu
+        .as_mut()
+        .unwrap()
+        .selected = 6;
+    assert_eq!(app.model_map_actions_run(&core), ModelMapKeyEffect::None);
+    assert!(app.message.is_some());
+
+    // 0: FixUnmatched (0 unmatched -> clean notice)
+    app.model_map_open_actions();
+    app.model_map
+        .as_mut()
+        .unwrap()
+        .actions_menu
+        .as_mut()
+        .unwrap()
+        .selected = 0;
+    assert_eq!(app.model_map_actions_run(&core), ModelMapKeyEffect::None);
+    assert!(app
+        .message
+        .as_deref()
+        .unwrap_or("")
+        .contains("No unmatched"));
+}
+
+#[test]
+fn routes_explain_bar_focus_expand_and_esc_preserves_routes() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.last_term_height = 24;
+    app.start_routes(&core);
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+    assert_eq!(
+        app.routes_edit.as_ref().unwrap().explain_bar.query,
+        "claude-sonnet-5-5[1m]"
+    );
+
+    crate::tui::handle_routes_key(&core, &mut app, key(KeyCode::Char('/')));
+    assert!(app.routes_edit.as_ref().unwrap().explain_bar.focused);
+
+    // Clear and type 'q' -> must go into query, not close Routes.
+    crate::tui::handle_routes_key(
+        &core,
+        &mut app,
+        KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+    );
+    crate::tui::handle_routes_key(&core, &mut app, key(KeyCode::Char('q')));
+    assert!(app.is_routing());
+    assert_eq!(app.routes_edit.as_ref().unwrap().explain_bar.query, "q");
+
+    // Enter expands shared full explain overlay.
+    crate::tui::handle_routes_key(&core, &mut app, key(KeyCode::Enter));
+    assert!(app.explain_overlay.is_some());
+    assert!(!app.routes_edit.as_ref().unwrap().explain_bar.focused);
+
+    // Esc closes overlay without closing Routes.
+    crate::tui::handle_routes_key(&core, &mut app, key(KeyCode::Esc));
+    assert!(app.explain_overlay.is_none());
+    assert!(app.is_routing());
+
+    // Focus bar -> Esc unfocuses without closing Routes.
+    crate::tui::handle_routes_key(&core, &mut app, key(KeyCode::Char('/')));
+    assert!(app.routes_edit.as_ref().unwrap().explain_bar.focused);
+    crate::tui::handle_routes_key(&core, &mut app, key(KeyCode::Esc));
+    assert!(!app.routes_edit.as_ref().unwrap().explain_bar.focused);
+    assert!(app.is_routing());
+}
+
+#[test]
+fn review_fix_profile_switch_and_suggest_reset_tab_and_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+    core.db().set_model_mapping("sonnet", "p1", "m1").unwrap();
+    core.db()
+        .save_model_map_profile("empty-ish", "", None)
+        .unwrap();
+    core.db()
+        .remove_model_mapping("sonnet", Some("p1"))
+        .unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    // Simulate cursor previously on Override(3) (past new row count)
+    app.model_map.as_mut().unwrap().rules_cursor = RulesCursor::Override(3);
+    app.model_map_switch_tab(&core, ModelMapTab::Profiles);
+    app.model_map_profile_switch(&core);
+    let mm = app.model_map.as_ref().unwrap();
+    assert_eq!(
+        mm.tab,
+        ModelMapTab::Rules,
+        "profile switch must return mm.tab to Rules"
+    );
+    assert_eq!(
+        mm.rules_cursor,
+        RulesCursor::Matrix {
+            tier_idx: 0,
+            provider_idx: 0
+        },
+        "profile switch must reset stale Override cursor"
+    );
+
+    // Suggest opened from Templates must also reset mm.tab to Rules.
+    app.model_map_switch_tab(&core, ModelMapTab::Templates);
+    app.model_map_open_suggest(&core);
+    assert_eq!(app.model_map.as_ref().unwrap().tab, ModelMapTab::Rules);
+}
+
+#[test]
+fn review_fix_resize_below_22_unfocuses_explain_bar() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    app.focus_explain_bar(&core, false);
+    assert!(app.model_map.as_ref().unwrap().explain_bar.focused);
+    app.handle_terminal_resize(20);
+    assert!(!app.model_map.as_ref().unwrap().explain_bar.focused);
+
+    app.cancel_edit();
+    app.start_routes(&core);
+    app.focus_explain_bar(&core, false);
+    assert!(app.routes_edit.as_ref().unwrap().explain_bar.focused);
+    app.handle_terminal_resize(20);
+    assert!(!app.routes_edit.as_ref().unwrap().explain_bar.focused);
+}
+
+#[test]
+fn review_fix_paste_into_explain_bar_updates_last_query() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    app.focus_explain_bar(&core, false);
+    app.edit_clear_field();
+    app.edit_paste("claude-opus-4-6");
+    app.refresh_explain_bar(&core);
+    assert_eq!(app.last_explain_query.as_deref(), Some("claude-opus-4-6"));
+}
+
+#[test]
+fn audit_fix_routes_explain_reflects_unsaved_draft_edits() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+    add(&core, ToolKind::ClaudeCode, "p2", Some("http://p2"));
+    // Even if tool_routes is pinned to p1, editing global routes in Proxy Routes
+    // must preview the draft entries rather than stale persisted routes.
+    core.db()
+        .set_tool_routes("claude", &["p1".into()], None, "chat")
+        .unwrap();
+    core.db()
+        .set_routes(&["p1".into(), "p2".into()], None, "chat")
+        .unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_routes(&core);
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+    // Move to p2 and push it ahead of p1 using '+'.
+    crate::tui::handle_routes_key(&core, &mut app, key(KeyCode::Down));
+    crate::tui::handle_routes_key(&core, &mut app, key(KeyCode::Char('+')));
+    let entries = &app
+        .routes_edit
+        .as_ref()
+        .unwrap()
+        .explain_bar
+        .result
+        .as_ref()
+        .unwrap()
+        .entries;
+    assert_eq!(
+        entries.first().map(|e| e.route_id.as_str()),
+        Some("p2"),
+        "unsaved reorder must immediately update Routes Explain bar"
+    );
+
+    // Set an unsaved fixed model on p2 and confirm Explain bar picks it up.
+    crate::tui::handle_routes_key(&core, &mut app, key(KeyCode::Char('e')));
+    for ch in "custom-p2".chars() {
+        crate::tui::handle_routes_key(&core, &mut app, key(KeyCode::Char(ch)));
+    }
+    crate::tui::handle_routes_key(&core, &mut app, key(KeyCode::Enter));
+    let first = &app
+        .routes_edit
+        .as_ref()
+        .unwrap()
+        .explain_bar
+        .result
+        .as_ref()
+        .unwrap()
+        .entries[0];
+    assert_eq!(first.route_id, "p2");
+    assert_eq!(first.model_override.as_deref(), Some("custom-p2"));
+
+    // Toggle p2 off: Explain bar must immediately drop p2 and lead with p1.
+    crate::tui::handle_routes_key(&core, &mut app, key(KeyCode::Char(' ')));
+    let entries_after = &app
+        .routes_edit
+        .as_ref()
+        .unwrap()
+        .explain_bar
+        .result
+        .as_ref()
+        .unwrap()
+        .entries;
+    assert_eq!(
+        entries_after.first().map(|e| e.route_id.as_str()),
+        Some("p1")
+    );
+}
+
+#[test]
+fn audit_fix_templates_preserve_manual_edits_on_async_refresh_and_hl_keys() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+    add(&core, ToolKind::ClaudeCode, "p2", Some("http://p2"));
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+    // Switch to Templates tab and verify h/l cycle provider in List focus.
+    app.model_map_switch_tab(&core, ModelMapTab::Templates);
+    let prov_before = app
+        .model_map
+        .as_ref()
+        .unwrap()
+        .template_picker
+        .as_ref()
+        .unwrap()
+        .provider_idx;
+    crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Char('l')));
+    let prov_after_l = app
+        .model_map
+        .as_ref()
+        .unwrap()
+        .template_picker
+        .as_ref()
+        .unwrap()
+        .provider_idx;
+    assert_ne!(prov_before, prov_after_l, "l must cycle template provider");
+    crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Char('h')));
+    assert_eq!(
+        app.model_map
+            .as_ref()
+            .unwrap()
+            .template_picker
+            .as_ref()
+            .unwrap()
+            .provider_idx,
+        prov_before,
+        "h must cycle template provider back"
+    );
+
+    // Enter Row Edit, cycle row provider with l/h, and manually pick a model on row 0.
+    app.model_map_template_enter_row_focus();
+    let row0_prov = app
+        .model_map
+        .as_ref()
+        .unwrap()
+        .template_picker
+        .as_ref()
+        .unwrap()
+        .preview[0]
+        .provider_id
+        .clone();
+    crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Char('l')));
+    let row0_prov_after = app
+        .model_map
+        .as_ref()
+        .unwrap()
+        .template_picker
+        .as_ref()
+        .unwrap()
+        .preview[0]
+        .provider_id
+        .clone();
+    assert_ne!(row0_prov, row0_prov_after, "l must cycle row provider");
+
+    assert!(app.model_map_template_open_row_picker(&core));
+    for ch in "my-manual-model".chars() {
+        app.model_picker_char(ch);
+    }
+    app.model_picker_commit(&core);
+
+    // Simulate a late background probe finishing for p1/p2.
+    app.model_probes.insert(
+        "p1".into(),
+        ModelProbeResult::Models(vec!["claude-sonnet-5-5".into(), "claude-haiku-5-5".into()]),
+    );
+    app.model_map_template_refresh_preview_preserve_manual();
+
+    let tp = app
+        .model_map
+        .as_ref()
+        .unwrap()
+        .template_picker
+        .as_ref()
+        .unwrap();
+    assert!(tp.has_manual_edits);
+    assert_eq!(
+        tp.preview[0].upstream_model, "my-manual-model",
+        "async probe refresh must not overwrite manual row edit"
+    );
+}
+
+#[test]
+fn audit_fix_empty_matrix_providers_skips_invisible_matrix_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.db().set_model_mapping("a1", "*", "m1").unwrap();
+    core.db().set_model_mapping("a2", "*", "m2").unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    assert_eq!(
+        app.model_map.as_ref().unwrap().rules_cursor,
+        RulesCursor::Override(0),
+        "with zero concrete providers, initial cursor should land on first override"
+    );
+
+    app.model_map_rules_move_vert(true);
+    assert_eq!(
+        app.model_map.as_ref().unwrap().rules_cursor,
+        RulesCursor::Override(1)
+    );
+    app.model_map_rules_move_vert(true);
+    assert_eq!(
+        app.model_map.as_ref().unwrap().rules_cursor,
+        RulesCursor::Override(0),
+        "moving vertically must wrap across overrides without invisible matrix rows"
+    );
+}
+
+#[test]
+fn audit_fix_toggle_merge_and_catalog_refresh_update_explain_bar() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+    add(&core, ToolKind::ClaudeCode, "p2", Some("http://p2"));
+    core.db()
+        .set_routes(&["p1".into(), "p2".into()], None, "chat")
+        .unwrap();
+    let mut pinned = xfade_core::store::db::ModelRoutes::new();
+    pinned.insert(
+        "claude-sonnet-5-5[1m]".into(),
+        xfade_core::store::db::ModelRoute {
+            route_id: "p2".into(),
+            upstream_model: "p2-sonnet".into(),
+        },
+    );
+    core.db().set_model_routes(&pinned).unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    assert_eq!(
+        app.model_map
+            .as_ref()
+            .unwrap()
+            .explain_bar
+            .result
+            .as_ref()
+            .unwrap()
+            .entries[0]
+            .route_id,
+        "p1"
+    );
+
+    // Toggling models-merge ON must immediately refresh Explain bar to reflect p2 pin.
+    app.model_map_toggle_merge(&core);
+    assert_eq!(
+        app.model_map
+            .as_ref()
+            .unwrap()
+            .explain_bar
+            .result
+            .as_ref()
+            .unwrap()
+            .entries[0]
+            .route_id,
+        "p2"
+    );
 }

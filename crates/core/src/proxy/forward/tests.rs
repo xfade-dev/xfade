@@ -82,6 +82,19 @@ fn qualifies_for_4xx_failover_400_model_rejection_only() {
 }
 
 #[test]
+fn qualifies_for_4xx_failover_422_budget_exceeded_only() {
+    let litellm_422 = br#"{"message":"Budget has been exceeded! Key=project (sk-...q_Kw) Current cost: 1471.5, Max budget: 1470.5","type":"budget_exceeded","param":null,"code":"422"}"#;
+    assert!(qualifies_for_4xx_failover(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        litellm_422
+    ));
+    assert!(!qualifies_for_4xx_failover(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        br#"{"error":{"message":"validation failed"}}"#
+    ));
+}
+
+#[test]
 fn qualifies_for_4xx_failover_rejects_other_4xx() {
     for status in [
         StatusCode::NOT_FOUND,

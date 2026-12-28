@@ -210,6 +210,12 @@ pub struct ModelMapEdit {
     pub available_models: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TemplateFocus {
+    List,
+    Rows,
+}
+
 #[derive(Debug, Clone)]
 pub struct TemplatePickerState {
     pub templates: Vec<xfade_core::model_map_templates::ModelMapTemplate>,
@@ -217,6 +223,7 @@ pub struct TemplatePickerState {
     pub provider_idx: usize,
     pub merge: bool,
     pub preview: Vec<xfade_core::model_map_templates::ResolvedTemplateRule>,
+    pub focus: TemplateFocus,
     pub selected_row: Option<usize>,
     pub has_manual_edits: bool,
     pub force_manual: bool,
@@ -229,6 +236,13 @@ pub struct ProfilePickerState {
     pub selected: usize,
     pub merge: bool,
     pub saving_name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExplainBarState {
+    pub query: String,
+    pub focused: bool,
+    pub result: Option<xfade_core::router::execution::ExplainResult>,
 }
 
 #[derive(Debug, Clone)]
@@ -262,8 +276,66 @@ pub struct UnmatchedFixOverlayState {
     pub as_override: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelMapTab {
+    Rules,
+    Templates,
+    Profiles,
+}
+
+impl ModelMapTab {
+    pub const ALL: [ModelMapTab; 3] = [Self::Rules, Self::Templates, Self::Profiles];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rules => "Rules",
+            Self::Templates => "Templates",
+            Self::Profiles => "Profiles",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelMapAction {
+    FixUnmatched,
+    Explain,
+    Suggest,
+    RefreshCatalog,
+    SyncTemplates,
+    ToggleMerge,
+    Undo,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActionsMenuState {
+    pub selected: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelMapKeyEffect {
+    None,
+    ProbeAll,
+    ProbeTemplate,
+    RefreshCatalog,
+    SyncTemplates,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RulesCursor {
+    Matrix {
+        tier_idx: usize,
+        provider_idx: usize,
+    },
+    Override(usize),
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelMapState {
+    pub tab: ModelMapTab,
+    pub actions_menu: Option<ActionsMenuState>,
+    pub rules_cursor: RulesCursor,
+    pub matrix_col_offset: usize,
+    pub matrix_providers: Vec<String>,
     pub models_merge: bool,
     pub selected_row: usize,
     pub rows: Vec<(String, String, String)>,
@@ -274,7 +346,7 @@ pub struct ModelMapState {
     pub template_picker: Option<TemplatePickerState>,
     pub profile_picker: Option<ProfilePickerState>,
     pub matrix: Option<xfade_core::router::plan::RoutingMatrixView>,
-    pub explain_overlay: Option<ExplainOverlayState>,
+    pub explain_bar: ExplainBarState,
     pub suggest_overlay: Option<SuggestOverlayState>,
     pub unmatched_overlay: Option<UnmatchedFixOverlayState>,
 }
@@ -294,6 +366,7 @@ pub struct RoutesState {
     pub editing_model: bool,
     pub target_protocol: String,
     pub model_override: Option<String>,
+    pub explain_bar: ExplainBarState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -308,6 +381,7 @@ pub enum ActiveScreen {
     Explain,
     Suggest,
     UnmatchedFix,
+    ActionsMenu,
     Routes,
     Backups,
     ConfirmDelete,
@@ -346,6 +420,12 @@ pub struct App {
     pub backups_picker: Option<BackupPickerState>,
     /// Whether the `?` keyboard shortcuts overlay is open.
     pub show_help: bool,
+    /// Shared full-detail Explain overlay (opened from Model Map or Routes).
+    pub explain_overlay: Option<ExplainOverlayState>,
+    /// Last model query entered in the Explain bar/overlay during this session.
+    pub last_explain_query: Option<String>,
+    /// Last observed terminal height (used to collapse the inline Explain bar below 22 rows).
+    pub last_term_height: u16,
     /// Vertical scroll offset for the help overlay.
     pub help_scroll: u16,
     /// Character index cursor inside the currently focused text field.
@@ -410,6 +490,9 @@ impl App {
             direct_confirm: None,
             backups_picker: None,
             show_help: false,
+            explain_overlay: None,
+            last_explain_query: None,
+            last_term_height: 24,
             help_scroll: 0,
             text_cursor: 0,
             probes: HashMap::new(),
@@ -689,21 +772,24 @@ impl App {
         if self.config_edit.is_some() {
             return ActiveScreen::Config;
         }
+        if self.explain_overlay.is_some() {
+            return ActiveScreen::Explain;
+        }
         if let Some(mm) = self.model_map.as_ref() {
-            if mm.template_picker.is_some() {
-                return ActiveScreen::TemplatePicker;
-            }
-            if mm.profile_picker.is_some() {
-                return ActiveScreen::ProfilePicker;
-            }
-            if mm.explain_overlay.is_some() {
-                return ActiveScreen::Explain;
+            if mm.actions_menu.is_some() {
+                return ActiveScreen::ActionsMenu;
             }
             if mm.suggest_overlay.is_some() {
                 return ActiveScreen::Suggest;
             }
             if mm.unmatched_overlay.is_some() {
                 return ActiveScreen::UnmatchedFix;
+            }
+            if mm.tab == ModelMapTab::Templates || mm.template_picker.is_some() {
+                return ActiveScreen::TemplatePicker;
+            }
+            if mm.tab == ModelMapTab::Profiles || mm.profile_picker.is_some() {
+                return ActiveScreen::ProfilePicker;
             }
             return ActiveScreen::ModelMap;
         }
@@ -772,7 +858,7 @@ mod routing;
 mod tool_picker;
 
 pub use model_list::ModelListState;
-pub use picker::{ModelPickerState, PickerRow};
+pub use picker::{ModelPickerState, ModelPickerTarget, PickerRow};
 pub use tool_picker::ToolPickerState;
 
 #[cfg(test)]
