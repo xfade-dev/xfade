@@ -87,7 +87,7 @@ export default function Layout({
           </div>
         </div>
 
-        <nav className="px-2.5 space-y-0.5 flex-1">
+        <nav aria-label="Primary" className="px-2.5 space-y-0.5 flex-1">
           {NAV.map((item) => {
             const Icon = item.icon;
             const isActive = active === item.key;
@@ -95,15 +95,20 @@ export default function Layout({
               <button
                 key={item.key}
                 type="button"
+                aria-current={isActive ? "page" : undefined}
+                data-active={isActive ? "true" : "false"}
                 onClick={() => onNavigate(item.key)}
-                className={`relative w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-[13px] font-medium transition-colors ${
+                className={`relative w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-[13px] font-medium ${
                   isActive
                     ? "bg-[var(--accent-soft)] text-[var(--accent-ink)]"
-                    : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                    : "bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
                 }`}
               >
                 {isActive && (
-                  <span className="absolute left-0 top-1.5 bottom-1.5 w-[3px] rounded-r bg-[var(--accent)]" />
+                  <span
+                    aria-hidden="true"
+                    className="absolute left-0 top-1.5 bottom-1.5 w-[3px] rounded-r bg-[var(--accent)]"
+                  />
                 )}
                 <Icon
                   size={16}

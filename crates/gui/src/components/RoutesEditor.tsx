@@ -204,7 +204,7 @@ export default function RoutesEditor() {
           </select>
           <button
             type="button"
-            className="btn-secondary text-[var(--danger)]"
+            className="btn-ghost text-[var(--danger)] hover:text-[var(--danger)] disabled:text-[var(--ink-disabled)]"
             disabled={saving}
             onClick={clear}
           >

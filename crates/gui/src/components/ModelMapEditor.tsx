@@ -44,7 +44,7 @@ import {
   UndoIcon,
   XIcon,
 } from "./Icons";
-import { Badge, StatusDot, Switch } from "./ui";
+import { Badge, SegmentedControl, StatusDot, Switch } from "./ui";
 
 const TOOLS = [
   "claude",
@@ -640,8 +640,12 @@ export default function ModelMapEditor() {
                               {cell.upstream_model}
                             </span>
                             {!cell.in_catalog && (
-                              <span title="Not found in persisted catalog">
-                                <StatusDot tone="amber" />
+                              <span
+                                className="inline-flex shrink-0"
+                                title="Not found in persisted catalog"
+                                aria-label="Not found in persisted catalog"
+                              >
+                                <StatusDot tone="hollow" />
                               </span>
                             )}
                             {cell.circuit_open === true && (
@@ -816,7 +820,7 @@ export default function ModelMapEditor() {
                   type="button"
                   disabled={profileBusy || !newProfileName.trim()}
                   onClick={handleSaveProfile}
-                  className="btn-primary py-1.5 px-3 text-xs"
+                  className="btn-secondary py-1.5 px-3 text-xs"
                 >
                   Save current
                 </button>
@@ -963,34 +967,21 @@ export default function ModelMapEditor() {
                 </div>
               )}
 
-              <div className="flex gap-2">
-                <button
-                  type="button"
-                  className={
-                    fixUnmatched.asOverride
-                      ? "btn-primary flex-1 py-1.5 text-xs"
-                      : "btn-secondary flex-1 py-1.5 text-xs"
-                  }
-                  onClick={() =>
-                    setFixUnmatched({ ...fixUnmatched, asOverride: true })
-                  }
-                >
-                  Exact override
-                </button>
-                <button
-                  type="button"
-                  className={
-                    !fixUnmatched.asOverride
-                      ? "btn-primary flex-1 py-1.5 text-xs"
-                      : "btn-secondary flex-1 py-1.5 text-xs"
-                  }
-                  onClick={() =>
-                    setFixUnmatched({ ...fixUnmatched, asOverride: false })
-                  }
-                >
-                  Tier cell
-                </button>
-              </div>
+              <SegmentedControl
+                ariaLabel="Fix target mode"
+                size="xs"
+                value={fixUnmatched.asOverride ? "override" : "tier"}
+                onChange={(mode) =>
+                  setFixUnmatched({
+                    ...fixUnmatched,
+                    asOverride: mode === "override",
+                  })
+                }
+                options={[
+                  { value: "override", label: "Exact override" },
+                  { value: "tier", label: "Tier cell" },
+                ]}
+              />
 
               {!fixUnmatched.asOverride && (
                 <div>
@@ -1162,7 +1153,7 @@ export default function ModelMapEditor() {
             <div className="px-5 py-3 border-t border-[var(--border)] bg-[var(--bg-subtle)]/40 flex justify-between">
               <button
                 type="button"
-                className="btn-secondary text-[var(--danger)] text-xs py-1.5"
+                className="btn-ghost text-[var(--danger)] hover:text-[var(--danger)] disabled:text-[var(--ink-disabled)] text-xs py-1.5"
                 disabled={savingCell}
                 onClick={removeCell}
               >
@@ -1321,7 +1312,7 @@ export default function ModelMapEditor() {
               )}
 
               {planPreview?.impact && (
-                <div className="rounded-lg bg-[var(--accent-soft)] border border-[var(--accent)]/25 px-3.5 py-2.5 text-xs text-[var(--accent-ink)] tabular-nums">
+                <div className="rounded-lg bg-[var(--accent-soft)] border border-[var(--accent-border)] px-3.5 py-2.5 text-xs text-[var(--accent-ink)] tabular-nums">
                   Replay ({planPreview.impact.window_days}d):{" "}
                   <strong>{planPreview.impact.replayed_requests}</strong> reqs, unmatched{" "}
                   {planPreview.impact.unmatched_before} to{" "}
