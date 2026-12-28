@@ -5,7 +5,8 @@ pub(super) fn draw_model_map(f: &mut Frame, app: &App, area: Rect, term_height: 
         return;
     };
 
-    let rule_count = mm.rows.len();
+    let cell_count = mm.matrix.as_ref().map(|m| m.cells.len()).unwrap_or(0);
+    let rule_count = cell_count + mm.rows.len();
     let rule_label = if rule_count == 1 { "rule" } else { "rules" };
     let outer = Block::default()
         .borders(Borders::ALL)
@@ -158,6 +159,7 @@ fn draw_model_map_body(
             ));
         }
         lines.push(Line::from(""));
+        let mut active_line_idx = 0usize;
         if pp.profiles.is_empty() {
             lines.push(Line::from(Span::styled(
                 "  (no saved profiles; press [s] to save current rules)",
@@ -166,6 +168,9 @@ fn draw_model_map_body(
         } else {
             for (idx, p) in pp.profiles.iter().enumerate() {
                 let selected = idx == pp.selected;
+                if selected {
+                    active_line_idx = lines.len();
+                }
                 let style = if selected {
                     Style::default()
                         .fg(Color::Yellow)
@@ -185,8 +190,22 @@ fn draw_model_map_body(
                 )));
             }
         }
+        let max_h = area.height as usize;
+        let total_lines = lines.len();
+        let scroll_y = if max_h == 0 || total_lines <= max_h || pp.saving_name.is_some() {
+            0
+        } else {
+            active_line_idx
+                .saturating_sub(max_h / 2)
+                .min(total_lines.saturating_sub(max_h))
+        };
         let block = Block::default().borders(Borders::NONE);
-        f.render_widget(Paragraph::new(lines).block(block), area);
+        f.render_widget(
+            Paragraph::new(lines)
+                .block(block)
+                .scroll((scroll_y as u16, 0)),
+            area,
+        );
         return;
     }
 
@@ -715,6 +734,7 @@ fn draw_rules_tab(f: &mut Frame, mm: &crate::tui::app::ModelMapState, area: Rect
     }
 
     let provs = &mm.matrix_providers;
+    let mut active_line_idx: Option<usize> = None;
     if provs.is_empty() {
         lines.push(Line::from(Span::styled(
             "  (no concrete providers configured; press Esc and add one)",
@@ -759,6 +779,10 @@ fn draw_rules_tab(f: &mut Frame, mm: &crate::tui::app::ModelMapState, area: Rect
         lines.push(Line::from(hdr_spans));
 
         for (t_idx, tier) in xfade_core::model_alias::Tier::ALL.iter().enumerate() {
+            if matches!(mm.rules_cursor, RulesCursor::Matrix { tier_idx, .. } if tier_idx == t_idx)
+            {
+                active_line_idx = Some(lines.len());
+            }
             let mut row_spans = vec![Span::styled(
                 format!(
                     "  {}",
@@ -819,6 +843,9 @@ fn draw_rules_tab(f: &mut Frame, mm: &crate::tui::app::ModelMapState, area: Rect
                     tier_idx: t_idx,
                     provider_idx: sel_prov_idx,
                 };
+            if selected {
+                active_line_idx = Some(lines.len());
+            }
             let (model, src) = matrix_cell_text(mm.matrix.as_ref(), *tier, active_pid);
             let tag = src.map(|s| format!(" [{s}]")).unwrap_or_default();
             let prefix = if selected { "▸ " } else { "  " };
@@ -846,15 +873,6 @@ fn draw_rules_tab(f: &mut Frame, mm: &crate::tui::app::ModelMapState, area: Rect
         "  OVERRIDES (legacy exact / * — [a] add, [Enter] pick, [d] delete)",
         Style::default().fg(Color::DarkGray),
     )));
-    // Scroll vertically so the active RulesCursor row is always visible even
-    // at 22–24 row terminals with many legacy Overrides.
-    let active_line_idx = match mm.rules_cursor {
-        RulesCursor::Override(idx) => lines.len().saturating_add(idx),
-        RulesCursor::Matrix { tier_idx, .. } => {
-            let hdr_offset = lines.len().saturating_sub(if tight { 5 } else { 6 });
-            hdr_offset.saturating_add(tier_idx)
-        }
-    };
     if mm.rows.is_empty() {
         lines.push(Line::from(Span::styled(
             "  (no overrides configured; press [a] to add)",
@@ -863,6 +881,9 @@ fn draw_rules_tab(f: &mut Frame, mm: &crate::tui::app::ModelMapState, area: Rect
     } else {
         for (idx, (alias, prov, upstream)) in mm.rows.iter().enumerate() {
             let selected = mm.rules_cursor == RulesCursor::Override(idx);
+            if selected {
+                active_line_idx = Some(lines.len());
+            }
             let style = if selected {
                 Style::default()
                     .fg(Color::Cyan)
@@ -881,13 +902,16 @@ fn draw_rules_tab(f: &mut Frame, mm: &crate::tui::app::ModelMapState, area: Rect
     let total_lines = lines.len();
     let scroll_y = if max_h == 0 || total_lines <= max_h {
         0
-    } else {
-        match mm.rules_cursor {
-            RulesCursor::Matrix { .. } => 0,
-            RulesCursor::Override(_) => active_line_idx
+    } else if let Some(focus_line) = active_line_idx {
+        if matches!(mm.rules_cursor, RulesCursor::Matrix { .. }) && focus_line < max_h {
+            0
+        } else {
+            focus_line
                 .saturating_sub(max_h / 2)
-                .min(total_lines.saturating_sub(max_h)),
+                .min(total_lines.saturating_sub(max_h))
         }
+    } else {
+        0
     };
 
     f.render_widget(Paragraph::new(lines).scroll((scroll_y as u16, 0)), area);
@@ -944,6 +968,7 @@ pub(super) fn draw_routes(f: &mut Frame, app: &App, area: Rect) {
         )),
         Line::from(""),
     ];
+    let mut active_line_idx = 0usize;
     if r.entries.is_empty() {
         lines.push(Line::from(Span::styled(
             "  (no providers configured for this tool)",
@@ -952,6 +977,9 @@ pub(super) fn draw_routes(f: &mut Frame, app: &App, area: Rect) {
     } else {
         for (idx, entry) in r.entries.iter().enumerate() {
             let selected = idx == r.selected_row;
+            if selected {
+                active_line_idx = lines.len();
+            }
             let mark = if entry.enabled { "[x]" } else { "[ ]" };
             let model_suffix = if entry.model.trim().is_empty() {
                 "(default)".to_string()
@@ -982,14 +1010,26 @@ pub(super) fn draw_routes(f: &mut Frame, app: &App, area: Rect) {
         .title(format!(" Proxy Routes ({enabled_count} active) "));
     let inner = block.inner(area);
     f.render_widget(block, area);
+    let total_lines = lines.len();
+    let scroll_for = |h: usize| -> u16 {
+        if h == 0 || total_lines <= h || active_line_idx < h {
+            0
+        } else {
+            active_line_idx
+                .saturating_sub(h / 2)
+                .min(total_lines.saturating_sub(h)) as u16
+        }
+    };
     if f.area().height >= EXPLAIN_BAR_MIN_HEIGHT && inner.height >= 6 {
         let split = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(3), Constraint::Length(3)])
             .split(inner);
-        f.render_widget(Paragraph::new(lines), split[0]);
+        let scroll_y = scroll_for(split[0].height as usize);
+        f.render_widget(Paragraph::new(lines).scroll((scroll_y, 0)), split[0]);
         draw_explain_bar(f, split[1], &r.explain_bar, app.text_cursor);
     } else {
-        f.render_widget(Paragraph::new(lines), inner);
+        let scroll_y = scroll_for(inner.height as usize);
+        f.render_widget(Paragraph::new(lines).scroll((scroll_y, 0)), inner);
     }
 }

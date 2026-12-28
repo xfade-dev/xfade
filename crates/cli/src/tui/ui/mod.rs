@@ -611,6 +611,7 @@ fn draw_help_overlay(f: &mut Frame, app: &App, area: Rect) {
             row("Space", "Enable / disable provider in route"),
             row("+/K, -/J", "Move provider up / down in failover order"),
             row("e / m", "Edit per-route upstream model override"),
+            row("/", "Focus live Explain bar (Enter for detail)"),
             row("Enter / Esc", "Save routes / Cancel"),
         ],
         crate::tui::app::ActiveScreen::Backups => vec![

@@ -36,12 +36,114 @@ export function defaultExplainQuery(tool: string): string {
   return "claude-sonnet-5-5[1m]";
 }
 
-export function inferUnmatchedTierHint(model: string): ModelTier | null {
-  const lower = model.trim().toLowerCase();
-  if (lower.includes("opus")) return "flagship";
-  if (lower.includes("sonnet")) return "balanced";
-  if (lower.includes("haiku")) return "fast";
+function inferClaudeTier(s: string): ModelTier | null {
+  if (s.includes("opus")) return "flagship";
+  if (s.includes("sonnet")) return "balanced";
+  if (s.includes("haiku")) return "fast";
   return null;
+}
+
+function inferOpenAiTier(s: string): ModelTier | null {
+  const isOpenAi =
+    s.startsWith("gpt") ||
+    s.startsWith("o1") ||
+    s.startsWith("o3") ||
+    s.startsWith("o4") ||
+    s.includes("codex") ||
+    s.includes("chatgpt");
+  if (!isOpenAi) return null;
+  if (s.includes("-nano") || s.endsWith("nano")) return "aux";
+  if (s.includes("-mini") || s.endsWith("mini")) return "fast";
+  if (
+    s.startsWith("o1") ||
+    s.startsWith("o3") ||
+    s.startsWith("o4") ||
+    s.includes("-pro") ||
+    s.includes("-max") ||
+    s.includes("-heavy") ||
+    s.includes("astra")
+  ) {
+    return "flagship";
+  }
+  if (s.includes("luna")) return "fast";
+  if (
+    s.startsWith("gpt") ||
+    s.includes("codex") ||
+    s.includes("sol") ||
+    s.includes("terra")
+  ) {
+    return "balanced";
+  }
+  return null;
+}
+
+function inferGeminiTier(s: string): ModelTier | null {
+  if (!s.includes("gemini")) return null;
+  if (s.includes("flash-lite") || s.includes("carbon")) return "aux";
+  if (s.includes("flash")) return "fast";
+  if (s.includes("pro") || s.includes("neon") || s.includes("ultra")) return "flagship";
+  if (s.includes("hydrogen")) return "balanced";
+  return null;
+}
+
+function inferDeepSeekTier(s: string): ModelTier | null {
+  if (!s.includes("deepseek")) return null;
+  if (s.includes("reasoner") || s.includes("-r1") || s.includes("v4-pro")) return "flagship";
+  if (s.includes("flash")) return "fast";
+  if (s.includes("chat") || s.includes("v3") || s.includes("v4")) return "balanced";
+  return null;
+}
+
+function inferQwenTier(s: string): ModelTier | null {
+  if (!s.includes("qwen")) return null;
+  if (s.includes("max")) return "flagship";
+  if (s.includes("flash") || s.includes("turbo") || s.includes("mini")) return "fast";
+  if (s.includes("plus") || s.includes("coder")) return "balanced";
+  return null;
+}
+
+function inferGlmTier(s: string): ModelTier | null {
+  if (!s.includes("glm")) return null;
+  if (s.includes("flash-lite")) return "aux";
+  if (s.includes("flash") || s.includes("-air")) return "fast";
+  if (s.includes("max") || s.includes("ultra")) return "flagship";
+  if (s.includes("plus") || s.includes("glm-5") || s.includes("glm-4")) return "balanced";
+  return null;
+}
+
+function stripVendorPrefix(s: string): string {
+  const slash = s.lastIndexOf("/");
+  return slash >= 0 ? s.slice(slash + 1) : s;
+}
+
+export function inferUnmatchedTierHint(model: string, tool?: string): ModelTier | null {
+  const bare = stripVendorPrefix(model.trim().toLowerCase());
+  if (!bare) return null;
+  const normTool = tool?.trim().toLowerCase() ?? "";
+  if (normTool === "claude" || normTool === "claude-code") {
+    return inferClaudeTier(bare);
+  }
+  if (normTool === "codex") {
+    return inferOpenAiTier(bare);
+  }
+  if (normTool === "agy") {
+    return (
+      inferGeminiTier(bare) ??
+      inferClaudeTier(bare) ??
+      inferOpenAiTier(bare) ??
+      inferDeepSeekTier(bare) ??
+      inferQwenTier(bare) ??
+      inferGlmTier(bare)
+    );
+  }
+  return (
+    inferClaudeTier(bare) ??
+    inferOpenAiTier(bare) ??
+    inferQwenTier(bare) ??
+    inferDeepSeekTier(bare) ??
+    inferGeminiTier(bare) ??
+    inferGlmTier(bare)
+  );
 }
 
 export function formatCandidateMeta(candidate: ModelCandidateDto): string {

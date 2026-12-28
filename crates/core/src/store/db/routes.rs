@@ -125,7 +125,8 @@ impl Database {
                     path: "time".into(),
                     msg: e.to_string(),
                 })?;
-        conn.execute(
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
             "INSERT INTO tool_routes (tool, routes, model_override, target_protocol, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(tool) DO UPDATE SET
@@ -135,6 +136,13 @@ impl Database {
                 updated_at = excluded.updated_at",
             params![tool, routes_json, model_override, target_protocol, now],
         )?;
+        // A changed tool route set invalidates the cached aggregated model→route map
+        // so switching active provider cannot be overridden by a stale pin to the old route.
+        tx.execute(
+            "UPDATE proxy_state SET model_routes = '{}' WHERE id = 1",
+            [],
+        )?;
+        tx.commit()?;
         self.bump_routing_gen();
         Ok(())
     }

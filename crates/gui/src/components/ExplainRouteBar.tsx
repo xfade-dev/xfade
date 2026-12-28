@@ -88,6 +88,7 @@ export default function ExplainRouteBar({
   const { showToast } = useToast();
   const [query, setQuery] = useState(() => defaultQuery ?? defaultExplainQuery(tool));
   const [result, setResult] = useState<ExplainResult | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const reqGate = useRef(createRequestGate());
   const prevToolRef = useRef(tool);
@@ -100,18 +101,26 @@ export default function ExplainRouteBar({
         reqGate.current.next();
         setLoading(false);
         setResult(null);
+        setError(null);
         return;
       }
       const seq = reqGate.current.next();
       setLoading(true);
+      setError(null);
       try {
         const res = await explainRoute(targetTool, trimmed);
         if (reqGate.current.isCurrent(seq)) {
           setResult(res);
+          setError(null);
         }
       } catch (e) {
-        if (reqGate.current.isCurrent(seq) && notifyOnError) {
-          showToast(String(e), "error");
+        if (reqGate.current.isCurrent(seq)) {
+          const msg = String(e);
+          setResult(null);
+          setError(msg);
+          if (notifyOnError) {
+            showToast(msg, "error");
+          }
         }
       } finally {
         if (reqGate.current.isCurrent(seq)) {
@@ -136,6 +145,7 @@ export default function ExplainRouteBar({
       const nextDefault = defaultQuery ?? defaultExplainQuery(tool);
       setQuery(nextDefault);
       setResult(null);
+      setError(null);
       void runExplain(tool, nextDefault, false);
       return;
     }
@@ -155,6 +165,7 @@ export default function ExplainRouteBar({
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing) return;
             if (e.key === "Enter") void runExplain(tool, query, true);
           }}
           placeholder={defaultQuery ?? defaultExplainQuery(tool)}
@@ -173,6 +184,14 @@ export default function ExplainRouteBar({
           </span>
         )}
       </div>
+      {error && (
+        <div
+          role="alert"
+          className="rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-300 font-mono"
+        >
+          Explain failed: {error}
+        </div>
+      )}
       {result && <ExplainResultPanel result={result} />}
     </div>
   );

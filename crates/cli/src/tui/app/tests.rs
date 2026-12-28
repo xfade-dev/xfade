@@ -3605,3 +3605,251 @@ fn review_fix_paste_into_explain_bar_updates_last_query() {
     app.refresh_explain_bar(&core);
     assert_eq!(app.last_explain_query.as_deref(), Some("claude-opus-4-6"));
 }
+
+#[test]
+fn audit_fix_routes_explain_reflects_unsaved_draft_edits() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+    add(&core, ToolKind::ClaudeCode, "p2", Some("http://p2"));
+    // Even if tool_routes is pinned to p1, editing global routes in Proxy Routes
+    // must preview the draft entries rather than stale persisted routes.
+    core.db()
+        .set_tool_routes("claude", &["p1".into()], None, "chat")
+        .unwrap();
+    core.db()
+        .set_routes(&["p1".into(), "p2".into()], None, "chat")
+        .unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_routes(&core);
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+    // Move to p2 and push it ahead of p1 using '+'.
+    crate::tui::handle_routes_key(&core, &mut app, key(KeyCode::Down));
+    crate::tui::handle_routes_key(&core, &mut app, key(KeyCode::Char('+')));
+    let entries = &app
+        .routes_edit
+        .as_ref()
+        .unwrap()
+        .explain_bar
+        .result
+        .as_ref()
+        .unwrap()
+        .entries;
+    assert_eq!(
+        entries.first().map(|e| e.route_id.as_str()),
+        Some("p2"),
+        "unsaved reorder must immediately update Routes Explain bar"
+    );
+
+    // Set an unsaved fixed model on p2 and confirm Explain bar picks it up.
+    crate::tui::handle_routes_key(&core, &mut app, key(KeyCode::Char('e')));
+    for ch in "custom-p2".chars() {
+        crate::tui::handle_routes_key(&core, &mut app, key(KeyCode::Char(ch)));
+    }
+    crate::tui::handle_routes_key(&core, &mut app, key(KeyCode::Enter));
+    let first = &app
+        .routes_edit
+        .as_ref()
+        .unwrap()
+        .explain_bar
+        .result
+        .as_ref()
+        .unwrap()
+        .entries[0];
+    assert_eq!(first.route_id, "p2");
+    assert_eq!(first.model_override.as_deref(), Some("custom-p2"));
+
+    // Toggle p2 off: Explain bar must immediately drop p2 and lead with p1.
+    crate::tui::handle_routes_key(&core, &mut app, key(KeyCode::Char(' ')));
+    let entries_after = &app
+        .routes_edit
+        .as_ref()
+        .unwrap()
+        .explain_bar
+        .result
+        .as_ref()
+        .unwrap()
+        .entries;
+    assert_eq!(
+        entries_after.first().map(|e| e.route_id.as_str()),
+        Some("p1")
+    );
+}
+
+#[test]
+fn audit_fix_templates_preserve_manual_edits_on_async_refresh_and_hl_keys() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+    add(&core, ToolKind::ClaudeCode, "p2", Some("http://p2"));
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+    // Switch to Templates tab and verify h/l cycle provider in List focus.
+    app.model_map_switch_tab(&core, ModelMapTab::Templates);
+    let prov_before = app
+        .model_map
+        .as_ref()
+        .unwrap()
+        .template_picker
+        .as_ref()
+        .unwrap()
+        .provider_idx;
+    crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Char('l')));
+    let prov_after_l = app
+        .model_map
+        .as_ref()
+        .unwrap()
+        .template_picker
+        .as_ref()
+        .unwrap()
+        .provider_idx;
+    assert_ne!(prov_before, prov_after_l, "l must cycle template provider");
+    crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Char('h')));
+    assert_eq!(
+        app.model_map
+            .as_ref()
+            .unwrap()
+            .template_picker
+            .as_ref()
+            .unwrap()
+            .provider_idx,
+        prov_before,
+        "h must cycle template provider back"
+    );
+
+    // Enter Row Edit, cycle row provider with l/h, and manually pick a model on row 0.
+    app.model_map_template_enter_row_focus();
+    let row0_prov = app
+        .model_map
+        .as_ref()
+        .unwrap()
+        .template_picker
+        .as_ref()
+        .unwrap()
+        .preview[0]
+        .provider_id
+        .clone();
+    crate::tui::handle_model_map_key(&core, &mut app, key(KeyCode::Char('l')));
+    let row0_prov_after = app
+        .model_map
+        .as_ref()
+        .unwrap()
+        .template_picker
+        .as_ref()
+        .unwrap()
+        .preview[0]
+        .provider_id
+        .clone();
+    assert_ne!(row0_prov, row0_prov_after, "l must cycle row provider");
+
+    assert!(app.model_map_template_open_row_picker(&core));
+    for ch in "my-manual-model".chars() {
+        app.model_picker_char(ch);
+    }
+    app.model_picker_commit(&core);
+
+    // Simulate a late background probe finishing for p1/p2.
+    app.model_probes.insert(
+        "p1".into(),
+        ModelProbeResult::Models(vec!["claude-sonnet-5-5".into(), "claude-haiku-5-5".into()]),
+    );
+    app.model_map_template_refresh_preview_preserve_manual();
+
+    let tp = app
+        .model_map
+        .as_ref()
+        .unwrap()
+        .template_picker
+        .as_ref()
+        .unwrap();
+    assert!(tp.has_manual_edits);
+    assert_eq!(
+        tp.preview[0].upstream_model, "my-manual-model",
+        "async probe refresh must not overwrite manual row edit"
+    );
+}
+
+#[test]
+fn audit_fix_empty_matrix_providers_skips_invisible_matrix_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.db().set_model_mapping("a1", "*", "m1").unwrap();
+    core.db().set_model_mapping("a2", "*", "m2").unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    assert_eq!(
+        app.model_map.as_ref().unwrap().rules_cursor,
+        RulesCursor::Override(0),
+        "with zero concrete providers, initial cursor should land on first override"
+    );
+
+    app.model_map_rules_move_vert(true);
+    assert_eq!(
+        app.model_map.as_ref().unwrap().rules_cursor,
+        RulesCursor::Override(1)
+    );
+    app.model_map_rules_move_vert(true);
+    assert_eq!(
+        app.model_map.as_ref().unwrap().rules_cursor,
+        RulesCursor::Override(0),
+        "moving vertically must wrap across overrides without invisible matrix rows"
+    );
+}
+
+#[test]
+fn audit_fix_toggle_merge_and_catalog_refresh_update_explain_bar() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    add(&core, ToolKind::ClaudeCode, "p1", Some("http://p1"));
+    add(&core, ToolKind::ClaudeCode, "p2", Some("http://p2"));
+    core.db()
+        .set_routes(&["p1".into(), "p2".into()], None, "chat")
+        .unwrap();
+    let mut pinned = xfade_core::store::db::ModelRoutes::new();
+    pinned.insert(
+        "claude-sonnet-5-5[1m]".into(),
+        xfade_core::store::db::ModelRoute {
+            route_id: "p2".into(),
+            upstream_model: "p2-sonnet".into(),
+        },
+    );
+    core.db().set_model_routes(&pinned).unwrap();
+
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    assert_eq!(
+        app.model_map
+            .as_ref()
+            .unwrap()
+            .explain_bar
+            .result
+            .as_ref()
+            .unwrap()
+            .entries[0]
+            .route_id,
+        "p1"
+    );
+
+    // Toggling models-merge ON must immediately refresh Explain bar to reflect p2 pin.
+    app.model_map_toggle_merge(&core);
+    assert_eq!(
+        app.model_map
+            .as_ref()
+            .unwrap()
+            .explain_bar
+            .result
+            .as_ref()
+            .unwrap()
+            .entries[0]
+            .route_id,
+        "p2"
+    );
+}

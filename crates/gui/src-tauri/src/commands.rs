@@ -1,11 +1,11 @@
 use crate::dto::{
-    AddProviderInput, ConfigDto, ConfigInput, ModelMapDto, ModelMapProfileDto, ModelMapTemplateDto,
-    ModelMappingDto, PresetDto, ProxyFlagsDto, ProxyFlagsInput, ProxyStatus, RoutesDto,
-    TemplatePreviewDto, TemplateSyncDto, ToolTabsDto, UpdateProviderInput,
+    AddProviderInput, ConfigDto, ConfigInput, ModelCandidateDto, ModelCandidateSource, ModelMapDto,
+    ModelMapProfileDto, ModelMapTemplateDto, ModelMappingDto, PresetDto, ProxyFlagsDto,
+    ProxyFlagsInput, ProxyStatus, RoutesDto, TemplatePreviewDto, TemplateSyncDto, ToolTabsDto,
+    UpdateProviderInput,
 };
 use crate::state::AppState;
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 use tauri::State;
 use xfade_core::models::{Provider, ProviderProtocol, ToolKind};
@@ -1067,21 +1067,6 @@ pub async fn refresh_provider_catalog(
         .map_err(err)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ModelCandidateSource {
-    Catalog,
-    History,
-    Configured,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelCandidateDto {
-    pub id: String,
-    pub source: ModelCandidateSource,
-    pub context_window: Option<u32>,
-}
-
 fn push_candidate(
     out: &mut Vec<ModelCandidateDto>,
     index: &mut std::collections::HashMap<String, usize>,
@@ -1107,65 +1092,82 @@ fn push_candidate(
     });
 }
 
+fn parse_candidate_tool(tool: Option<&str>) -> Option<ToolKind> {
+    let raw = tool.map(str::trim).filter(|s| !s.is_empty() && *s != "*")?;
+    let canon = ToolKind::canonical_str(raw);
+    ToolKind::ALL.into_iter().find(|k| k.as_str() == canon)
+}
+
 fn build_model_candidates(
     core: &Core,
     provider_id: Option<&str>,
+    tool: Option<&str>,
 ) -> CmdResult<Vec<ModelCandidateDto>> {
     let scope = provider_id
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != "*");
+    let tool_filter = parse_candidate_tool(tool);
+    let providers = core.list(tool_filter).map_err(err)?;
+    let allowed_providers: Option<HashSet<&str>> = if tool_filter.is_some() && scope.is_none() {
+        Some(providers.iter().map(|p| p.id.as_str()).collect())
+    } else {
+        None
+    };
+
     let mut out = Vec::new();
     let mut index = std::collections::HashMap::new();
 
-    if let Ok(rows) = core.db().list_provider_catalog(scope) {
-        for row in rows {
-            push_candidate(
-                &mut out,
-                &mut index,
-                &row.model_id,
-                ModelCandidateSource::Catalog,
-                row.context_window,
-            );
+    let rows = core.db().list_provider_catalog(scope).map_err(err)?;
+    for row in rows {
+        if allowed_providers
+            .as_ref()
+            .is_some_and(|set| !set.contains(row.provider_id.as_str()))
+        {
+            continue;
         }
+        push_candidate(
+            &mut out,
+            &mut index,
+            &row.model_id,
+            ModelCandidateSource::Catalog,
+            row.context_window,
+        );
     }
 
-    if let Ok(history) = core.db().list_successful_provider_models(30) {
-        match scope {
-            Some(pid) => {
-                for m in history.get(pid).into_iter().flatten() {
+    let history = core.db().list_successful_provider_models(30).map_err(err)?;
+    match scope {
+        Some(pid) => {
+            for m in history.get(pid).into_iter().flatten() {
+                push_candidate(&mut out, &mut index, m, ModelCandidateSource::History, None);
+            }
+        }
+        None => {
+            for (pid, models) in &history {
+                if allowed_providers
+                    .as_ref()
+                    .is_some_and(|set| !set.contains(pid.as_str()))
+                {
+                    continue;
+                }
+                for m in models {
                     push_candidate(&mut out, &mut index, m, ModelCandidateSource::History, None);
                 }
             }
-            None => {
-                for models in history.values() {
-                    for m in models {
-                        push_candidate(
-                            &mut out,
-                            &mut index,
-                            m,
-                            ModelCandidateSource::History,
-                            None,
-                        );
-                    }
-                }
-            }
         }
     }
 
-    if let Ok(providers) = core.list(None) {
-        for p in providers {
-            if scope.is_some_and(|pid| p.id != pid) {
-                continue;
-            }
-            for id in xfade_core::adapters::model_ids(&p.extra) {
-                push_candidate(
-                    &mut out,
-                    &mut index,
-                    &id,
-                    ModelCandidateSource::Configured,
-                    None,
-                );
-            }
+    for p in &providers {
+        if scope.is_some_and(|pid| p.id != pid) {
+            continue;
+        }
+        for id in xfade_core::adapters::model_ids(&p.extra) {
+            push_candidate(
+                &mut out,
+                &mut index,
+                &id,
+                ModelCandidateSource::Configured,
+                None,
+            );
         }
     }
 
@@ -1176,10 +1178,11 @@ fn build_model_candidates(
 pub async fn list_model_candidates(
     state: State<'_, AppState>,
     provider_id: Option<String>,
+    tool: Option<String>,
 ) -> CmdResult<Vec<ModelCandidateDto>> {
     let core = state.core.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        build_model_candidates(&core, provider_id.as_deref())
+        build_model_candidates(&core, provider_id.as_deref(), tool.as_deref())
     })
     .await
     .map_err(err)?
@@ -1491,7 +1494,11 @@ mod tests {
                 .unwrap();
         }
 
-        let got = build_model_candidates(&core, Some("p1")).unwrap();
+        let mut codex_p1 = Provider::new("p1", ToolKind::Codex, Some("http://codex-p1".into()));
+        codex_p1.extra = serde_json::json!({ "model": "codex-only-cfg" });
+        core.add_provider(codex_p1, Some("sk-codex")).unwrap();
+
+        let got = build_model_candidates(&core, Some("p1"), Some("claude")).unwrap();
         let summary: Vec<(&str, ModelCandidateSource, Option<u32>)> = got
             .iter()
             .map(|c| (c.id.as_str(), c.source, c.context_window))
@@ -1506,7 +1513,14 @@ mod tests {
             ]
         );
 
-        let other = build_model_candidates(&core, Some("other")).unwrap();
+        let codex_got = build_model_candidates(&core, Some("p1"), Some("codex")).unwrap();
+        assert!(codex_got.iter().any(|c| c.id == "codex-only-cfg"));
+        assert!(!codex_got.iter().any(|c| c.id == "cfg-m"));
+
+        let codex_all = build_model_candidates(&core, None, Some("codex")).unwrap();
+        assert!(!codex_all.iter().any(|c| c.id == "other-only"));
+
+        let other = build_model_candidates(&core, Some("other"), Some("claude")).unwrap();
         assert_eq!(other.len(), 1);
         assert_eq!(other[0].id, "other-only");
     }

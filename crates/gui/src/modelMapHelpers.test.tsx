@@ -48,10 +48,20 @@ describe("modelMapHelpers", () => {
     expect(defaultExplainQuery("opencode")).toBe("claude-sonnet-5-5[1m]");
   });
 
-  it("inferUnmatchedTierHint matches known Claude tiers and returns null otherwise", () => {
+  it("inferUnmatchedTierHint matches Claude and non-Claude families with optional tool scope", () => {
     expect(inferUnmatchedTierHint("claude-opus-4-6")).toBe("flagship");
     expect(inferUnmatchedTierHint("claude-sonnet-5-5[1m]")).toBe("balanced");
     expect(inferUnmatchedTierHint("claude-haiku-4-5")).toBe("fast");
+    expect(inferUnmatchedTierHint("gpt-5.2-codex", "codex")).toBe("balanced");
+    expect(inferUnmatchedTierHint("gpt-5-mini", "codex")).toBe("fast");
+    expect(inferUnmatchedTierHint("gpt-5-nano", "codex")).toBe("aux");
+    expect(inferUnmatchedTierHint("o3-pro", "codex")).toBe("flagship");
+    expect(inferUnmatchedTierHint("google/gemini-2.5-pro", "agy")).toBe("flagship");
+    expect(inferUnmatchedTierHint("gemini-2.5-flash-lite", "agy")).toBe("aux");
+    expect(inferUnmatchedTierHint("deepseek-reasoner")).toBe("flagship");
+    expect(inferUnmatchedTierHint("qwen-coder")).toBe("balanced");
+    expect(inferUnmatchedTierHint("glm-4-flash")).toBe("fast");
+    expect(inferUnmatchedTierHint("gpt-5.2-codex", "claude")).toBeNull();
     expect(inferUnmatchedTierHint("weird-model-x")).toBeNull();
   });
 

@@ -95,11 +95,25 @@ impl App {
             .unwrap_or_default()
             .into_iter()
             .collect();
-        let runtime = core.runtime_snapshot(std::time::Duration::from_millis(150));
+        let runtime = self
+            .runtime_snapshot
+            .clone()
+            .or_else(|| core.runtime_snapshot(std::time::Duration::from_millis(150)));
+        if self.runtime_snapshot.is_none() {
+            self.runtime_snapshot = runtime.clone();
+        }
         let matrix = core
             .get_routing_matrix(self.tool.as_str(), runtime.as_ref())
             .ok();
         let matrix_providers = compute_matrix_providers(matrix.as_ref(), &self.providers);
+        let initial_cursor = if matrix_providers.is_empty() && !rows.is_empty() {
+            RulesCursor::Override(0)
+        } else {
+            RulesCursor::Matrix {
+                tier_idx: 0,
+                provider_idx: 0,
+            }
+        };
         let default_query = self.default_explain_query();
         let explain_result = core
             .explain_route(self.tool.as_str(), &default_query, runtime.as_ref())
@@ -107,10 +121,7 @@ impl App {
         self.model_map = Some(ModelMapState {
             tab: ModelMapTab::Rules,
             actions_menu: None,
-            rules_cursor: RulesCursor::Matrix {
-                tier_idx: 0,
-                provider_idx: 0,
-            },
+            rules_cursor: initial_cursor,
             matrix_col_offset: 0,
             matrix_providers,
             models_merge,
@@ -169,6 +180,25 @@ impl App {
         }
     }
 
+    fn routes_draft_spec(
+        r: &RoutesState,
+    ) -> (Vec<String>, std::collections::BTreeMap<String, String>) {
+        let enabled: Vec<String> = r
+            .entries
+            .iter()
+            .filter(|e| e.enabled)
+            .map(|e| e.provider_id.clone())
+            .collect();
+        let mut route_models = std::collections::BTreeMap::new();
+        for e in &r.entries {
+            let m = e.model.trim();
+            if e.enabled && !m.is_empty() {
+                route_models.insert(e.provider_id.clone(), m.to_string());
+            }
+        }
+        (enabled, route_models)
+    }
+
     pub fn refresh_explain_bar(&mut self, core: &Core) {
         self.sync_last_explain_query();
         let tool_str = self.tool.as_str().to_string();
@@ -186,7 +216,16 @@ impl App {
             r.explain_bar.result = if q.is_empty() {
                 None
             } else {
-                core.explain_route(&tool_str, &q, snap).ok()
+                let (enabled, route_models) = Self::routes_draft_spec(r);
+                core.explain_route_with_draft(
+                    &tool_str,
+                    &q,
+                    snap,
+                    &enabled,
+                    &route_models,
+                    r.model_override.as_deref(),
+                )
+                .ok()
             };
         }
     }
@@ -231,9 +270,31 @@ impl App {
     }
 
     pub fn open_explain_overlay_with_query(&mut self, core: &Core, query: String) {
-        let snap = core.runtime_snapshot(std::time::Duration::from_millis(150));
+        let snap = self
+            .runtime_snapshot
+            .clone()
+            .or_else(|| core.runtime_snapshot(std::time::Duration::from_millis(150)));
+        if self.runtime_snapshot.is_none() {
+            self.runtime_snapshot = snap.clone();
+        }
         let result = if query.trim().is_empty() {
             None
+        } else if self.model_map.is_none() {
+            if let Some(r) = self.routes_edit.as_ref() {
+                let (enabled, route_models) = Self::routes_draft_spec(r);
+                core.explain_route_with_draft(
+                    self.tool.as_str(),
+                    &query,
+                    snap.as_ref(),
+                    &enabled,
+                    &route_models,
+                    r.model_override.as_deref(),
+                )
+                .ok()
+            } else {
+                core.explain_route(self.tool.as_str(), &query, snap.as_ref())
+                    .ok()
+            }
         } else {
             core.explain_route(self.tool.as_str(), &query, snap.as_ref())
                 .ok()
@@ -300,8 +361,30 @@ impl App {
         let Some(mm) = self.model_map.as_mut() else {
             return;
         };
-        let tier_count = xfade_core::model_alias::Tier::ALL.len();
         let ovr_count = mm.rows.len();
+        if mm.matrix_providers.is_empty() {
+            if ovr_count == 0 {
+                return;
+            }
+            let cur = match mm.rules_cursor {
+                RulesCursor::Override(i) => i.min(ovr_count - 1),
+                RulesCursor::Matrix { .. } => {
+                    let idx = if forward { 0 } else { ovr_count - 1 };
+                    mm.selected_row = idx;
+                    mm.rules_cursor = RulesCursor::Override(idx);
+                    return;
+                }
+            };
+            let next = if forward {
+                (cur + 1) % ovr_count
+            } else {
+                (cur + ovr_count - 1) % ovr_count
+            };
+            mm.selected_row = next;
+            mm.rules_cursor = RulesCursor::Override(next);
+            return;
+        }
+        let tier_count = xfade_core::model_alias::Tier::ALL.len();
         let total = tier_count + ovr_count;
         if total == 0 {
             return;
@@ -616,7 +699,6 @@ impl App {
         let Some(mm) = self.model_map.as_mut() else {
             return;
         };
-        mm.tab = tab;
         mm.actions_menu = None;
         mm.editing = None;
         mm.suggest_overlay = None;
@@ -625,18 +707,20 @@ impl App {
         self.explain_overlay = None;
         match tab {
             ModelMapTab::Rules => {
+                mm.tab = ModelMapTab::Rules;
                 mm.template_picker = None;
                 mm.profile_picker = None;
             }
             ModelMapTab::Templates => {
                 mm.profile_picker = None;
-                if mm.template_picker.is_none() {
+                if mm.template_picker.is_some() {
+                    mm.tab = ModelMapTab::Templates;
+                } else {
                     self.model_map_open_template();
                     self.model_map_template_refresh_plan(core);
                 }
             }
             ModelMapTab::Profiles => {
-                mm.template_picker = None;
                 self.model_map_open_profile(core);
             }
         }
@@ -839,6 +923,7 @@ impl App {
         match core.db().set_models_merge_enabled(next) {
             Ok(()) => {
                 mm.models_merge = next;
+                self.refresh_explain_bar(core);
                 self.message = Some(if next {
                     "models-merge: ON (aggregated /v1/models)".into()
                 } else {
@@ -1016,12 +1101,58 @@ impl App {
                 tp.provider_idx,
             );
             tp.has_manual_edits = false;
-            if let Some(row) = tp.selected_row {
-                if tp.preview.is_empty() {
-                    tp.selected_row = None;
-                } else if row >= tp.preview.len() {
+            if tp.preview.is_empty() {
+                tp.selected_row = None;
+                tp.focus = TemplateFocus::List;
+            } else if let Some(row) = tp.selected_row {
+                if row >= tp.preview.len() {
                     tp.selected_row = Some(tp.preview.len() - 1);
                 }
+            }
+        }
+    }
+
+    /// Refresh template preview after an async probe / catalog update without
+    /// discarding manual row edits: when `has_manual_edits` is true, only
+    /// previously unmatched/empty rows are filled from the fresh resolution.
+    pub fn model_map_template_refresh_preview_preserve_manual(&mut self) {
+        let has_manual = self
+            .model_map
+            .as_ref()
+            .and_then(|mm| mm.template_picker.as_ref())
+            .is_some_and(|tp| tp.has_manual_edits);
+        if !has_manual {
+            self.model_map_template_refresh_preview();
+            return;
+        }
+        let Some(mm) = self.model_map.as_mut() else {
+            return;
+        };
+        let Some(tp) = mm.template_picker.as_mut() else {
+            return;
+        };
+        let Some(tpl) = tp.templates.get(tp.template_idx) else {
+            return;
+        };
+        let fresh = Self::compute_template_preview(
+            &self.providers,
+            &self.model_probes,
+            &mm.history_models,
+            &mm.provider_choices,
+            tpl,
+            tp.provider_idx,
+        );
+        for row in &mut tp.preview {
+            let needs_fill = row.upstream_model.trim().is_empty()
+                || row.match_source == xfade_core::model_map_templates::MatchSource::Unmatched;
+            if !needs_fill {
+                continue;
+            }
+            if let Some(updated) = fresh
+                .iter()
+                .find(|f| f.client_alias == row.client_alias && !f.upstream_model.trim().is_empty())
+            {
+                *row = updated.clone();
             }
         }
     }
@@ -1666,7 +1797,13 @@ impl App {
             .unwrap_or_default()
             .into_iter()
             .collect();
-        let runtime = core.runtime_snapshot(std::time::Duration::from_millis(150));
+        let runtime = self
+            .runtime_snapshot
+            .clone()
+            .or_else(|| core.runtime_snapshot(std::time::Duration::from_millis(150)));
+        if self.runtime_snapshot.is_none() {
+            self.runtime_snapshot = runtime.clone();
+        }
         let matrix = core
             .get_routing_matrix(self.tool.as_str(), runtime.as_ref())
             .ok();
@@ -1680,13 +1817,23 @@ impl App {
                 provider_idx,
             } = mm.rules_cursor
             {
-                let clamped_p = provider_idx.min(max_p);
-                mm.rules_cursor = RulesCursor::Matrix {
-                    tier_idx,
-                    provider_idx: clamped_p,
-                };
-                mm.matrix_col_offset =
-                    clamp_matrix_offset(clamped_p, mm.matrix_col_offset, mm.matrix_providers.len());
+                if mm.matrix_providers.is_empty() && !mm.rows.is_empty() {
+                    let idx = mm.selected_row.min(mm.rows.len() - 1);
+                    mm.selected_row = idx;
+                    mm.rules_cursor = RulesCursor::Override(idx);
+                    mm.matrix_col_offset = 0;
+                } else {
+                    let clamped_p = provider_idx.min(max_p);
+                    mm.rules_cursor = RulesCursor::Matrix {
+                        tier_idx,
+                        provider_idx: clamped_p,
+                    };
+                    mm.matrix_col_offset = clamp_matrix_offset(
+                        clamped_p,
+                        mm.matrix_col_offset,
+                        mm.matrix_providers.len(),
+                    );
+                }
             } else {
                 mm.matrix_col_offset = clamp_matrix_offset(
                     mm.matrix_col_offset,
@@ -1711,9 +1858,27 @@ impl App {
     pub fn model_map_refresh_explain(&mut self, core: &Core) {
         let tool_str = self.tool.as_str().to_string();
         let snap = self.runtime_snapshot.as_ref();
+        let routes_draft = if self.model_map.is_none() {
+            self.routes_edit.as_ref().map(|r| {
+                let (enabled, route_models) = Self::routes_draft_spec(r);
+                (enabled, route_models, r.model_override.clone())
+            })
+        } else {
+            None
+        };
         if let Some(ex) = self.explain_overlay.as_mut() {
             ex.result = if ex.query.trim().is_empty() {
                 None
+            } else if let Some((ref enabled, ref route_models, ref ovr)) = routes_draft {
+                core.explain_route_with_draft(
+                    &tool_str,
+                    &ex.query,
+                    snap,
+                    enabled,
+                    route_models,
+                    ovr.as_deref(),
+                )
+                .ok()
             } else {
                 core.explain_route(&tool_str, &ex.query, snap).ok()
             };
@@ -1764,6 +1929,7 @@ impl App {
         let preview = plan
             .as_ref()
             .and_then(|p| core.preview_route_plan(p, &ApplyOptions::default()).ok());
+        self.explain_overlay = None;
         if let Some(mm) = self.model_map.as_mut() {
             mm.tab = ModelMapTab::Rules;
             mm.template_picker = None;
@@ -2148,6 +2314,9 @@ impl App {
         match res {
             Ok(report) => {
                 self.model_map_refresh_matrix(core);
+                self.model_map_template_refresh_preview_preserve_manual();
+                self.model_map_template_refresh_plan(core);
+                self.refresh_explain_bar(core);
                 let errs = report
                     .providers
                     .iter()
@@ -2205,22 +2374,37 @@ impl App {
         }
 
         let default_query = self.default_explain_query();
-        let snap = core.runtime_snapshot(std::time::Duration::from_millis(150));
-        let explain_result = core
-            .explain_route(self.tool.as_str(), &default_query, snap.as_ref())
-            .ok();
-        self.routes_edit = Some(RoutesState {
+        let snap = self
+            .runtime_snapshot
+            .clone()
+            .or_else(|| core.runtime_snapshot(std::time::Duration::from_millis(150)));
+        if self.runtime_snapshot.is_none() {
+            self.runtime_snapshot = snap.clone();
+        }
+        let mut draft_state = RoutesState {
             entries,
             selected_row: 0,
             editing_model: false,
             target_protocol,
             model_override,
             explain_bar: ExplainBarState {
-                query: default_query,
+                query: default_query.clone(),
                 focused: false,
-                result: explain_result,
+                result: None,
             },
-        });
+        };
+        let (enabled, draft_route_models) = Self::routes_draft_spec(&draft_state);
+        draft_state.explain_bar.result = core
+            .explain_route_with_draft(
+                self.tool.as_str(),
+                &default_query,
+                snap.as_ref(),
+                &enabled,
+                &draft_route_models,
+                draft_state.model_override.as_deref(),
+            )
+            .ok();
+        self.routes_edit = Some(draft_state);
         self.explain_overlay = None;
         self.message = None;
     }

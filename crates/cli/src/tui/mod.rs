@@ -274,8 +274,9 @@ fn event_loop(
         if model_drained {
             if app.model_map.is_some() {
                 app.model_map_refresh_matrix(core);
-                app.model_map_template_refresh_preview();
+                app.model_map_template_refresh_preview_preserve_manual();
                 app.model_map_template_refresh_plan(core);
+                app.refresh_explain_bar(core);
             }
             dirty = true;
             if app.model_probing.is_empty() {
@@ -958,10 +959,10 @@ pub(crate) fn handle_model_map_key(
                     KeyCode::Char('q') => app.cancel_edit(),
                     KeyCode::Char('j') | KeyCode::Down => app.model_map_template_row_step(true),
                     KeyCode::Char('k') | KeyCode::Up => app.model_map_template_row_step(false),
-                    KeyCode::Left => {
+                    KeyCode::Char('h') | KeyCode::Left => {
                         app.model_map_template_row_cycle_provider(Some(core), false);
                     }
-                    KeyCode::Right => {
+                    KeyCode::Char('l') | KeyCode::Right => {
                         app.model_map_template_row_cycle_provider(Some(core), true);
                     }
                     KeyCode::Char('d') => {
@@ -990,11 +991,11 @@ pub(crate) fn handle_model_map_key(
                         app.model_map_template_step_tpl(false);
                         app.model_map_template_refresh_plan(core);
                     }
-                    KeyCode::Left => {
+                    KeyCode::Char('h') | KeyCode::Left => {
                         app.model_map_template_cycle_provider(false);
                         app.model_map_template_refresh_plan(core);
                     }
-                    KeyCode::Right => {
+                    KeyCode::Char('l') | KeyCode::Right => {
                         app.model_map_template_cycle_provider(true);
                         app.model_map_template_refresh_plan(core);
                     }
@@ -1090,7 +1091,10 @@ pub(crate) fn handle_routes_key(core: &Core, app: &mut App, key: event::KeyEvent
     }
     if r.editing_model {
         match key.code {
-            KeyCode::Esc | KeyCode::Enter => app.routes_finish_edit_model(),
+            KeyCode::Esc | KeyCode::Enter => {
+                app.routes_finish_edit_model();
+                app.refresh_explain_bar(core);
+            }
             KeyCode::Left => app.edit_left(),
             KeyCode::Right => app.edit_right(),
             KeyCode::Home => app.edit_cursor_home(),
@@ -1122,9 +1126,18 @@ pub(crate) fn handle_routes_key(core: &Core, app: &mut App, key: event::KeyEvent
             KeyCode::Enter => app.submit_input(core),
             KeyCode::Char('j') | KeyCode::Down => app.routes_next(),
             KeyCode::Char('k') | KeyCode::Up => app.routes_prev(),
-            KeyCode::Char(' ') => app.routes_toggle_selected(),
-            KeyCode::Char('K') | KeyCode::Char('+') => app.routes_move_up(),
-            KeyCode::Char('J') | KeyCode::Char('-') => app.routes_move_down(),
+            KeyCode::Char(' ') => {
+                app.routes_toggle_selected();
+                app.refresh_explain_bar(core);
+            }
+            KeyCode::Char('K') | KeyCode::Char('+') => {
+                app.routes_move_up();
+                app.refresh_explain_bar(core);
+            }
+            KeyCode::Char('J') | KeyCode::Char('-') => {
+                app.routes_move_down();
+                app.refresh_explain_bar(core);
+            }
             KeyCode::Char('e') | KeyCode::Char('m') => app.routes_start_edit_model(),
             _ => {}
         }
@@ -1185,16 +1198,23 @@ fn maybe_auto_probe_template_provider(
 }
 
 fn probe_template_target(core: &Core, app: &mut App, model_probe_tx: &ModelProbeSender) {
-    let target = app
-        .model_map
-        .as_ref()
-        .and_then(|mm| {
-            mm.template_picker
-                .as_ref()
-                .and_then(|tp| mm.provider_choices.get(tp.provider_idx))
-        })
-        .filter(|p| p.as_str() != "*")
-        .cloned();
+    let target = app.model_map.as_ref().and_then(|mm| {
+        let tp = mm.template_picker.as_ref()?;
+        if tp.focus == app::TemplateFocus::Rows {
+            if let Some(pid) = tp
+                .selected_row
+                .and_then(|idx| tp.preview.get(idx))
+                .map(|r| r.provider_id.as_str())
+                .filter(|p| *p != "*")
+            {
+                return Some(pid.to_string());
+            }
+        }
+        mm.provider_choices
+            .get(tp.provider_idx)
+            .filter(|p| p.as_str() != "*")
+            .cloned()
+    });
     start_model_probes_for(core, app, model_probe_tx, target.as_deref(), false);
 }
 

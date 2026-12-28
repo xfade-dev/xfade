@@ -2129,3 +2129,105 @@ fn review_fix_rules_scrolls_to_focused_override_and_templates_footer_matches_foc
         "Templates Rows footer must match active keybinds:\n{row_text}"
     );
 }
+
+#[test]
+fn audit_fix_explain_bar_unfocused_hint_and_narrow_cursor_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    core.add_provider(
+        Provider::new("glm", ToolKind::ClaudeCode, Some("http://gw:3000".into())),
+        Some("sk-test"),
+    )
+    .unwrap();
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+
+    let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    term.draw(|f| draw(f, &app, &[])).unwrap();
+    let unfocused = buffer_text(&term);
+    assert!(
+        unfocused.contains("[/ explain]") && !unfocused.contains("Enter detail"),
+        "unfocused Explain bar must not claim Enter opens detail:\n{unfocused}"
+    );
+
+    // In 80x24 dual-pane Routes, focusing Explain bar with a long query must keep
+    // the caret and typed suffix visible rather than truncating at 8 columns.
+    app.cancel_edit();
+    app.start_routes(&core);
+    app.focus_explain_bar(&core, false);
+    app.edit_clear_field();
+    app.edit_paste("claude-sonnet-5-5-very-long-suffix-xyz");
+    app.refresh_explain_bar(&core);
+
+    let mut term80 = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    term80.draw(|f| draw(f, &app, &[])).unwrap();
+    let narrow = buffer_text(&term80);
+    assert!(
+        narrow.contains("suffix-xyz|"),
+        "focused Explain bar in 80-col dual-pane Routes must keep caret and typed suffix visible:\n{narrow}"
+    );
+}
+
+#[test]
+fn audit_fix_short_rules_matrix_scroll_routes_scroll_help_and_title_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = test_core(&dir);
+    for i in 0..12 {
+        core.add_provider(
+            Provider::new(
+                format!("p{i:02}"),
+                ToolKind::ClaudeCode,
+                Some(format!("http://gw:30{i:02}")),
+            ),
+            Some("sk-test"),
+        )
+        .unwrap();
+    }
+    // Commit one v2 matrix cell (0 legacy overrides) and confirm title counts it.
+    let mut app = App::new(ToolKind::ClaudeCode, &core);
+    app.start_model_map(&core);
+    app.model_map_commit_matrix_cell(
+        &core,
+        xfade_core::model_alias::Tier::Aux,
+        "p00",
+        "fast-aux-model",
+    );
+    app.model_map.as_mut().unwrap().rules_cursor = crate::tui::app::RulesCursor::Matrix {
+        tier_idx: 3,
+        provider_idx: 0,
+    };
+
+    // Short 15-row terminal: Matrix row 3 (`aux`) must scroll into view and title shows 1 rule.
+    let mut short_term = Terminal::new(TestBackend::new(100, 15)).unwrap();
+    short_term.draw(|f| draw(f, &app, &[])).unwrap();
+    let short_txt = buffer_text(&short_term);
+    assert!(
+        short_txt.contains("Model Map · claude (1 rule)"),
+        "Model Map title must count v2 matrix cells:\n{short_txt}"
+    );
+    assert!(
+        short_txt.contains("fast-aux-model"),
+        "selected bottom Matrix row (aux) must scroll into view on short terminals:\n{short_txt}"
+    );
+
+    // Proxy Routes with 12 providers at 100x24: selecting p11 must scroll it into view.
+    app.cancel_edit();
+    app.start_routes(&core);
+    app.routes_edit.as_mut().unwrap().selected_row = 11;
+    let mut routes_term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    routes_term.draw(|f| draw(f, &app, &[])).unwrap();
+    let routes_txt = buffer_text(&routes_term);
+    assert!(
+        routes_txt.contains("▸") && routes_txt.contains("p11"),
+        "selected route p11 must scroll into view above Explain bar:\n{routes_txt}"
+    );
+
+    // Routes help overlay must document `/` live Explain bar shortcut.
+    app.open_help();
+    routes_term.draw(|f| draw(f, &app, &[])).unwrap();
+    let help_txt = buffer_text(&routes_term);
+    assert!(
+        help_txt.contains("Focus live Explain bar"),
+        "Routes help overlay must list `/` Explain shortcut:\n{help_txt}"
+    );
+}

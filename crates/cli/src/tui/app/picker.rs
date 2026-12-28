@@ -449,6 +449,7 @@ impl App {
                         entry.model = value;
                     }
                 }
+                self.refresh_explain_bar(core);
             }
             ModelPickerTarget::MatrixCell { tier, provider_id } => {
                 self.model_map_commit_matrix_cell(core, tier, &provider_id, &value);

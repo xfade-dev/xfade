@@ -107,8 +107,6 @@ pub(super) fn draw_input(f: &mut Frame, app: &App, area: Rect) {
         draw_add(f, app, area);
     } else if app.is_configuring() {
         draw_config(f, app, area);
-    } else if app.is_model_mapping() {
-        draw_model_map(f, app, area, f.area().height);
     } else if app.is_routing() {
         draw_routes(f, app, area);
     } else {

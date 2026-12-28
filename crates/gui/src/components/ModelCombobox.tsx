@@ -6,37 +6,88 @@ import { filterModelCandidates, formatCandidateMeta } from "../modelMapHelpers";
 import { createRequestGate } from "../requestGuard";
 
 export interface ModelComboboxProps {
+  providerId?: string;
+  tool?: string;
+  refreshKey?: number;
+  candidates?: ModelCandidateDto[];
   value: string;
   onChange: (value: string) => void;
-  providerId?: string;
-  candidates?: ModelCandidateDto[];
-  placeholder?: string;
-  autoFocus?: boolean;
-  disabled?: boolean;
-  ariaLabel?: string;
-  className?: string;
   onEnterSelect?: () => void;
+  placeholder?: string;
+  disabled?: boolean;
+  autoFocus?: boolean;
+  className?: string;
+  ariaLabel?: string;
+}
+
+interface DropdownRect {
+  top?: number;
+  bottom?: number;
+  left: number;
+  width: number;
+  maxHeight: number;
+}
+
+const PREFERRED_MAX_HEIGHT = 224;
+const VIEWPORT_MARGIN = 8;
+const DROPDOWN_GAP = 4;
+const MIN_FLIP_SPACE = 160;
+
+function computeDropdownRect(el: HTMLElement): DropdownRect {
+  const r = el.getBoundingClientRect();
+  const viewportHeight =
+    typeof window !== "undefined" ? window.innerHeight : PREFERRED_MAX_HEIGHT + 100;
+  const spaceBelow = viewportHeight - r.bottom - VIEWPORT_MARGIN;
+  const spaceAbove = r.top - VIEWPORT_MARGIN;
+
+  if (spaceBelow < MIN_FLIP_SPACE && spaceAbove > spaceBelow) {
+    return {
+      bottom: Math.max(VIEWPORT_MARGIN, viewportHeight - r.top + DROPDOWN_GAP),
+      left: r.left,
+      width: r.width,
+      maxHeight: Math.max(96, Math.min(PREFERRED_MAX_HEIGHT, spaceAbove - DROPDOWN_GAP)),
+    };
+  }
+
+  return {
+    top: r.bottom + DROPDOWN_GAP,
+    left: r.left,
+    width: r.width,
+    maxHeight: Math.max(96, Math.min(PREFERRED_MAX_HEIGHT, spaceBelow - DROPDOWN_GAP)),
+  };
+}
+
+function sameRect(a: DropdownRect | null, b: DropdownRect): boolean {
+  return (
+    a !== null &&
+    a.top === b.top &&
+    a.bottom === b.bottom &&
+    a.left === b.left &&
+    a.width === b.width &&
+    a.maxHeight === b.maxHeight
+  );
 }
 
 export default function ModelCombobox({
+  providerId,
+  tool,
+  refreshKey = 0,
+  candidates: externalCandidates,
   value,
   onChange,
-  providerId,
-  candidates: externalCandidates,
-  placeholder = "Type or pick upstream model…",
-  autoFocus = false,
-  disabled = false,
-  ariaLabel,
-  className = "",
   onEnterSelect,
+  placeholder = "Model ID",
+  disabled = false,
+  autoFocus = false,
+  className = "",
+  ariaLabel,
 }: ModelComboboxProps) {
   const listId = useId();
   const [fetched, setFetched] = useState<ModelCandidateDto[]>([]);
   const [loading, setLoading] = useState(false);
   const [open, setOpen] = useState(false);
-  const [highlight, setHighlight] = useState(0);
-  const [navigated, setNavigated] = useState(false);
-  const [rect, setRect] = useState<{ top: number; left: number; width: number } | null>(null);
+  const [highlight, setHighlight] = useState(-1);
+  const [rect, setRect] = useState<DropdownRect | null>(null);
   const fetchGate = useRef(createRequestGate());
   const wrapperRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -45,15 +96,15 @@ export default function ModelCombobox({
   const updateRect = useCallback(() => {
     const el = inputRef.current;
     if (!el) return;
-    const r = el.getBoundingClientRect();
-    setRect({ top: r.bottom + 4, left: r.left, width: r.width });
+    const next = computeDropdownRect(el);
+    setRect((prev) => (sameRect(prev, next) ? prev : next));
   }, []);
 
   useEffect(() => {
     if (externalCandidates !== undefined || disabled) return;
     const seq = fetchGate.current.next();
     setLoading(true);
-    listModelCandidates(providerId)
+    listModelCandidates(providerId, tool)
       .then((rows) => {
         if (fetchGate.current.isCurrent(seq)) setFetched(rows);
       })
@@ -63,7 +114,7 @@ export default function ModelCombobox({
       .finally(() => {
         if (fetchGate.current.isCurrent(seq)) setLoading(false);
       });
-  }, [providerId, externalCandidates, disabled]);
+  }, [providerId, tool, refreshKey, externalCandidates, disabled]);
 
   useEffect(() => {
     const gate = fetchGate.current;
@@ -79,9 +130,14 @@ export default function ModelCombobox({
   );
 
   useEffect(() => {
-    setHighlight(0);
-    setNavigated(false);
+    setHighlight(-1);
   }, [value, open]);
+
+  useEffect(() => {
+    if (!open || highlight < 0) return;
+    const activeEl = listRef.current?.children.item(highlight) as HTMLElement | null;
+    activeEl?.scrollIntoView?.({ block: "nearest" });
+  }, [open, highlight]);
 
   useEffect(() => {
     if (!open) return;
@@ -96,7 +152,10 @@ export default function ModelCombobox({
         setOpen(false);
       }
     };
-    const onReposition = () => updateRect();
+    const onReposition = (e: Event) => {
+      if (e.target === listRef.current) return;
+      updateRect();
+    };
     document.addEventListener("mousedown", onDocDown);
     window.addEventListener("resize", onReposition);
     window.addEventListener("scroll", onReposition, true);
@@ -110,7 +169,7 @@ export default function ModelCombobox({
   const selectValue = (id: string) => {
     onChange(id);
     setOpen(false);
-    setNavigated(false);
+    setHighlight(-1);
   };
 
   const dropdown =
@@ -122,10 +181,16 @@ export default function ModelCombobox({
         style={{
           position: "fixed",
           top: rect.top,
+          bottom: rect.bottom,
           left: rect.left,
           width: rect.width,
+          maxHeight: rect.maxHeight,
         }}
-        className="z-[100] max-h-56 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] shadow-xl divide-y divide-[var(--border)]/50"
+        className="z-[100] overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] shadow-xl divide-y divide-[var(--border)]/50"
+        onMouseDown={(e) => {
+          // Keep focus on the input when dragging the scrollbar or clicking empty/status rows.
+          e.preventDefault();
+        }}
       >
         {loading && filtered.length === 0 ? (
           <li className="px-3 py-2 text-xs text-[var(--ink-muted)]">
@@ -148,10 +213,7 @@ export default function ModelCombobox({
                     ? "bg-[var(--accent)]/15 text-[var(--ink-primary)]"
                     : "text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]"
                 }`}
-                onMouseEnter={() => {
-                  setHighlight(idx);
-                  setNavigated(true);
-                }}
+                onMouseEnter={() => setHighlight(idx)}
                 onMouseDown={(e) => {
                   e.preventDefault();
                   selectValue(item.id);
@@ -178,8 +240,8 @@ export default function ModelCombobox({
         aria-controls={listId}
         aria-autocomplete="list"
         aria-label={ariaLabel}
-        autoFocus={autoFocus}
         disabled={disabled}
+        autoFocus={autoFocus}
         className={`console-input w-full font-mono ${className}`.trim()}
         value={value}
         placeholder={placeholder}
@@ -206,6 +268,7 @@ export default function ModelCombobox({
           }
         }}
         onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing) return;
           if (e.key === "ArrowDown") {
             e.preventDefault();
             if (!open) {
@@ -214,8 +277,7 @@ export default function ModelCombobox({
               return;
             }
             if (filtered.length > 0) {
-              setNavigated(true);
-              setHighlight((h) => (h + 1) % filtered.length);
+              setHighlight((h) => (h < 0 ? 0 : (h + 1) % filtered.length));
             }
           } else if (e.key === "ArrowUp") {
             e.preventDefault();
@@ -225,11 +287,12 @@ export default function ModelCombobox({
               return;
             }
             if (filtered.length > 0) {
-              setNavigated(true);
-              setHighlight((h) => (h + filtered.length - 1) % filtered.length);
+              setHighlight((h) =>
+                h <= 0 ? filtered.length - 1 : (h - 1) % filtered.length
+              );
             }
           } else if (e.key === "Enter") {
-            if (open && navigated && filtered[highlight]) {
+            if (open && highlight >= 0 && filtered[highlight]) {
               e.preventDefault();
               selectValue(filtered[highlight].id);
             } else {

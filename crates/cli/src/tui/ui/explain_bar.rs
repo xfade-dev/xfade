@@ -33,32 +33,33 @@ pub(super) fn draw_explain_bar(
     } else {
         "  Explain: "
     };
-    let q_disp = if bar.focused {
-        let len = bar.query.chars().count();
-        let idx = cursor.min(len);
-        let byte = bar
-            .query
-            .char_indices()
-            .nth(idx)
-            .map(|(b, _)| b)
-            .unwrap_or(bar.query.len());
-        let (left, right) = bar.query.split_at(byte);
-        format!("{left}|{right}")
-    } else {
-        bar.query.clone()
-    };
     let hint = if bar.focused {
-        "  [Enter detail · Esc done]"
+        if width >= 56 {
+            "  [Enter detail · Esc done]"
+        } else if width >= 42 {
+            "  [Enter · Esc]"
+        } else {
+            ""
+        }
+    } else if width >= 44 {
+        "  [/ explain]"
+    } else if width >= 32 {
+        "  [/]"
     } else {
-        "  [/ edit · Enter detail]"
+        ""
     };
     let max_q = width
-        .saturating_sub(display_width(prompt_label) + display_width(hint) + 1)
-        .max(8);
-    lines.push(Line::from(vec![
+        .saturating_sub(display_width(prompt_label) + display_width(hint))
+        .max(1);
+    let q_disp = if bar.focused {
+        window_around_cursor(&bar.query, cursor, max_q)
+    } else {
+        truncate_display(&bar.query, max_q)
+    };
+    let mut prompt_spans = vec![
         Span::styled(prompt_label, border_style.add_modifier(Modifier::BOLD)),
         Span::styled(
-            truncate_display(&q_disp, max_q),
+            q_disp,
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(if bar.focused {
@@ -67,8 +68,11 @@ pub(super) fn draw_explain_bar(
                     Modifier::empty()
                 }),
         ),
-        Span::styled(hint, Style::default().fg(Color::DarkGray)),
-    ]));
+    ];
+    if !hint.is_empty() {
+        prompt_spans.push(Span::styled(hint, Style::default().fg(Color::DarkGray)));
+    }
+    lines.push(Line::from(prompt_spans));
 
     if area.height >= 2 {
         let summary = format_explain_summary(bar.result.as_ref());
@@ -196,15 +200,7 @@ pub(super) fn draw_explain_overlay(f: &mut Frame, app: &App, area: Rect) {
     let inner_w = w.saturating_sub(2) as usize;
     let clamped_lines: Vec<Line<'_>> = lines
         .into_iter()
-        .map(|line| {
-            let raw: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-            if display_width(&raw) <= inner_w {
-                line
-            } else {
-                let first_style = line.spans.first().map(|s| s.style).unwrap_or_default();
-                Line::from(Span::styled(truncate_display(&raw, inner_w), first_style))
-            }
-        })
+        .map(|line| truncate_line_spans(line, inner_w))
         .collect();
     f.render_widget(Clear, popup);
     let block = Block::default()
@@ -213,4 +209,113 @@ pub(super) fn draw_explain_overlay(f: &mut Frame, app: &App, area: Rect) {
         .border_style(Style::default().fg(Color::Cyan))
         .title(" Route Explain · Live Resolver ");
     f.render_widget(Paragraph::new(clamped_lines).block(block), popup);
+}
+
+/// Format `query` with a `|` caret at `cursor`, keeping a horizontal window
+/// around the caret when the text exceeds `max_cols` so the user never types
+/// blind in narrow panes (such as dual-pane Proxy Routes).
+fn window_around_cursor(query: &str, cursor: usize, max_cols: usize) -> String {
+    let chars: Vec<char> = query.chars().collect();
+    let idx = cursor.min(chars.len());
+    let mut with_caret: Vec<char> = Vec::with_capacity(chars.len() + 1);
+    with_caret.extend_from_slice(&chars[..idx]);
+    with_caret.push('|');
+    with_caret.extend_from_slice(&chars[idx..]);
+    let full: String = with_caret.iter().collect();
+    if max_cols == 0 {
+        return String::new();
+    }
+    if display_width(&full) <= max_cols {
+        return full;
+    }
+    if max_cols == 1 {
+        return "|".to_string();
+    }
+
+    let char_w = |c: char| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+    // Keep at least the caret (`idx`), expanding left then right within budget.
+    let mut start = idx;
+    let mut end = idx + 1;
+    let mut used = char_w('|');
+    loop {
+        let mut grew = false;
+        if start > 0 {
+            let need_left_ell = usize::from(start - 1 > 0);
+            let need_right_ell = usize::from(end < with_caret.len());
+            let w = char_w(with_caret[start - 1]);
+            if used + w + need_left_ell + need_right_ell <= max_cols {
+                start -= 1;
+                used += w;
+                grew = true;
+            }
+        }
+        if end < with_caret.len() {
+            let need_left_ell = usize::from(start > 0);
+            let need_right_ell = usize::from(end + 1 < with_caret.len());
+            let w = char_w(with_caret[end]);
+            if used + w + need_left_ell + need_right_ell <= max_cols {
+                end += 1;
+                used += w;
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    for &c in &with_caret[start..end] {
+        out.push(c);
+    }
+    if end < with_caret.len() {
+        out.push('…');
+    }
+    out
+}
+
+/// Clamp a multi-span `Line` to `max_cols` display columns while preserving
+/// each span's individual style.
+fn truncate_line_spans<'a>(line: Line<'a>, max_cols: usize) -> Line<'a> {
+    let total: usize = line.spans.iter().map(|s| display_width(&s.content)).sum();
+    if total <= max_cols {
+        return line;
+    }
+    if max_cols == 0 {
+        return Line::from("");
+    }
+    let limit = max_cols.saturating_sub(1);
+    let mut used = 0usize;
+    let mut out: Vec<Span<'a>> = Vec::with_capacity(line.spans.len() + 1);
+    let mut last_style = Style::default();
+    for span in line.spans {
+        last_style = span.style;
+        let sw = display_width(&span.content);
+        if used + sw <= limit {
+            used += sw;
+            out.push(span);
+        } else {
+            let rem = limit.saturating_sub(used);
+            if rem > 0 {
+                let mut part = String::new();
+                let mut pw = 0usize;
+                for ch in span.content.chars() {
+                    let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                    if pw + cw > rem {
+                        break;
+                    }
+                    part.push(ch);
+                    pw += cw;
+                }
+                if !part.is_empty() {
+                    out.push(Span::styled(part, span.style));
+                }
+            }
+            break;
+        }
+    }
+    out.push(Span::styled("…", last_style));
+    Line::from(out)
 }

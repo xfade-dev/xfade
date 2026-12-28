@@ -261,7 +261,8 @@ export const refreshProviderCatalog = (providerId?: string) =>
 export const listModelOverrides = (tool?: string) =>
   invoke<ModelOverrideRow[]>("list_model_overrides", { tool: tool ?? null });
 
-export const listModelCandidates = (providerId?: string) =>
+export const listModelCandidates = (providerId?: string, tool?: string) =>
   invoke<ModelCandidateDto[]>("list_model_candidates", {
     providerId: providerId ?? null,
+    tool: tool ?? null,
   });
