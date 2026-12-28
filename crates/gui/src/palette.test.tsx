@@ -288,6 +288,81 @@ describe("GUI palette and state-highlight polish (Plan E)", () => {
     expect(editBtn?.className).toContain("btn-ghost");
     expect(deleteBtn?.className).toContain("btn-ghost");
     expect(deleteBtn?.className).toContain("text-[var(--danger)]");
+
+    // Provider column keeps normal names on one line while Endpoint truncates cleanly.
+    const providerHeader = Array.from(container.querySelectorAll("th")).find(
+      (th) => th.textContent?.trim() === "Provider"
+    );
+    expect(providerHeader?.className).toContain("min-w-[150px]");
+    expect(providerHeader?.className).toContain("whitespace-nowrap");
+    const nameEl = Array.from(container.querySelectorAll("td div")).find(
+      (div) => div.textContent?.trim() === "active-one"
+    );
+    expect(nameEl?.className).toContain("whitespace-nowrap");
+    expect(nameEl?.closest("td")?.className).toContain("whitespace-nowrap");
+    const endpointEl = Array.from(container.querySelectorAll("td div")).find(
+      (div) => div.textContent?.trim() === "https://api.example.com"
+    );
+    expect(endpointEl?.className).toContain("truncate");
+    expect(endpointEl?.className).toContain("max-w-[210px]");
+  });
+
+  it("replaces Start proxy with distinct Restart/Stop DOM nodes when proxyStatus resolves", async () => {
+    let resolveStatus!: (value: Awaited<ReturnType<typeof api.proxyStatus>>) => void;
+    vi.mocked(api.proxyStatus).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveStatus = resolve;
+        })
+    );
+    vi.mocked(api.getProxyFlags).mockResolvedValue({
+      smart_enabled: true,
+      failover_4xx: false,
+      handover_auto_inject: false,
+      routing_v2_exec: true,
+    });
+
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        <ToastProvider>
+          <ConfirmProvider>
+            <ProxyPage />
+          </ConfirmProvider>
+        </ToastProvider>
+      );
+    });
+
+    const startBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Start proxy"
+    );
+    expect(startBtn).toBeDefined();
+
+    await act(async () => {
+      resolveStatus({
+        running: true,
+        managed: false,
+        port: 24860,
+        host: "127.0.0.1",
+        auth_enabled: false,
+        circuits: [],
+      });
+    });
+    await flush();
+
+    const restartBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Restart"
+    );
+    const stopBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Stop"
+    );
+    expect(restartBtn).toBeDefined();
+    expect(stopBtn).toBeDefined();
+    expect(restartBtn).not.toBe(startBtn);
+    expect(stopBtn).not.toBe(startBtn);
+    expect(startBtn?.isConnected).toBe(false);
+    expect(restartBtn?.hasAttribute("disabled")).toBe(true);
+    expect(stopBtn?.hasAttribute("disabled")).toBe(true);
   });
 
   it("renders hollow neutral dots for unprobed catalog models in ModelMapEditor", async () => {

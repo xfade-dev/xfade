@@ -554,7 +554,7 @@ export default function ProvidersPage({
               <thead>
                 <tr className="border-b border-[var(--border)] bg-[var(--bg-subtle)]/60 text-left text-xs font-medium text-[var(--ink-muted)]">
                   <th className="py-2.5 pl-4 pr-3 w-24">Status</th>
-                  <th className="py-2.5 pr-4">Provider</th>
+                  <th className="py-2.5 pr-4 min-w-[150px] whitespace-nowrap">Provider</th>
                   <th className="py-2.5 pr-4">Endpoint</th>
                   <th className="py-2.5 pr-4">Health &amp; catalog</th>
                   <th className="py-2.5 pl-2 pr-4 text-right">Actions</th>
@@ -588,8 +588,11 @@ export default function ProvidersPage({
                           </span>
                         )}
                       </td>
-                      <td className="py-3 pr-4 align-top">
-                        <div className="font-mono font-medium text-[var(--ink-primary)]">
+                      <td className="py-3 pr-4 align-top whitespace-nowrap">
+                        <div
+                          className="font-mono font-medium text-[var(--ink-primary)] whitespace-nowrap"
+                          title={p.id}
+                        >
                           {p.id}
                         </div>
                         <div className="flex items-center gap-1.5 mt-1">
@@ -603,7 +606,7 @@ export default function ProvidersPage({
                       </td>
                       <td className="py-3 pr-4 align-top">
                         <div
-                          className="font-mono text-xs text-[var(--ink-secondary)] max-w-[260px] truncate"
+                          className="font-mono text-xs text-[var(--ink-secondary)] max-w-[210px] xl:max-w-[260px] truncate"
                           title={p.base_url ?? "Official first-party login"}
                         >
                           {p.base_url ?? "Official login"}
