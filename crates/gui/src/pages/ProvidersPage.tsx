@@ -379,11 +379,13 @@ export default function ProvidersPage({
               <button
                 key={t.key}
                 type="button"
+                aria-pressed={active}
+                data-active={active ? "true" : "false"}
                 onClick={() => setTool(t.key)}
-                className={`px-3 py-1.5 rounded-md text-[13px] font-medium transition-colors ${
+                className={`px-3 py-1.5 rounded-md text-[13px] font-medium ${
                   active
                     ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-sm"
-                    : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                    : "bg-transparent text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
                 }`}
               >
                 {t.label}
@@ -448,7 +450,7 @@ export default function ProvidersPage({
                           type="button"
                           disabled={savingTabs}
                           onClick={resetAutoTabs}
-                          className="w-full text-left px-3 py-1.5 text-[12px] text-[var(--accent)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                          className="w-full text-left px-3 py-1.5 text-[12px] text-[var(--accent-ink)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
                         >
                           Reset to auto
                         </button>
@@ -502,7 +504,7 @@ export default function ProvidersPage({
                           type="button"
                           disabled={savingTabs}
                           onClick={resetAutoTabs}
-                          className="w-full text-left px-3 py-1.5 text-[12px] text-[var(--accent)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                          className="w-full text-left px-3 py-1.5 text-[12px] text-[var(--accent-ink)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
                         >
                           Reset to auto
                         </button>
@@ -552,7 +554,7 @@ export default function ProvidersPage({
               <thead>
                 <tr className="border-b border-[var(--border)] bg-[var(--bg-subtle)]/60 text-left text-xs font-medium text-[var(--ink-muted)]">
                   <th className="py-2.5 pl-4 pr-3 w-24">Status</th>
-                  <th className="py-2.5 pr-4">Provider</th>
+                  <th className="py-2.5 pr-4 min-w-[150px] whitespace-nowrap">Provider</th>
                   <th className="py-2.5 pr-4">Endpoint</th>
                   <th className="py-2.5 pr-4">Health &amp; catalog</th>
                   <th className="py-2.5 pl-2 pr-4 text-right">Actions</th>
@@ -586,8 +588,11 @@ export default function ProvidersPage({
                           </span>
                         )}
                       </td>
-                      <td className="py-3 pr-4 align-top">
-                        <div className="font-mono font-medium text-[var(--ink-primary)]">
+                      <td className="py-3 pr-4 align-top whitespace-nowrap">
+                        <div
+                          className="font-mono font-medium text-[var(--ink-primary)] whitespace-nowrap"
+                          title={p.id}
+                        >
                           {p.id}
                         </div>
                         <div className="flex items-center gap-1.5 mt-1">
@@ -601,7 +606,7 @@ export default function ProvidersPage({
                       </td>
                       <td className="py-3 pr-4 align-top">
                         <div
-                          className="font-mono text-xs text-[var(--ink-secondary)] max-w-[260px] truncate"
+                          className="font-mono text-xs text-[var(--ink-secondary)] max-w-[210px] xl:max-w-[260px] truncate"
                           title={p.base_url ?? "Official first-party login"}
                         >
                           {p.base_url ?? "Official login"}
@@ -686,14 +691,14 @@ export default function ProvidersPage({
                             <>
                               <button
                                 type="button"
-                                className="px-2.5 py-1 text-xs font-medium rounded-md bg-[var(--accent)] text-white dark:text-[#0b1117] hover:bg-[var(--accent-hover)] transition-colors"
+                                className="btn-secondary py-1 px-2.5 text-xs"
                                 onClick={() => switchTo(p.id, false)}
                               >
                                 Switch
                               </button>
                               <button
                                 type="button"
-                                className="btn-ghost text-amber-700 dark:text-amber-300"
+                                className="btn-ghost"
                                 onClick={() => switchTo(p.id, true)}
                                 title="Write raw API key to tool config (bypasses proxy)"
                               >
@@ -714,7 +719,7 @@ export default function ProvidersPage({
                           {!p.is_active && (
                             <button
                               type="button"
-                              className="btn-ghost text-[var(--danger)]"
+                              className="btn-ghost text-[var(--danger)] hover:text-[var(--danger)] disabled:text-[var(--ink-disabled)]"
                               onClick={() => del(p.id)}
                             >
                               Delete

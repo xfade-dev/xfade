@@ -6,7 +6,7 @@ const TONE_CLASSES: Record<Tone, string> = {
   neutral:
     "bg-[var(--bg-subtle)] text-[var(--ink-secondary)] border-[var(--border)]",
   accent:
-    "bg-[var(--accent-soft)] text-[var(--accent-ink)] border-[var(--accent)]/25",
+    "bg-[var(--accent-soft)] text-[var(--accent-ink)] border-[var(--accent-border)]",
   green:
     "bg-[var(--success-soft)] text-emerald-700 dark:text-emerald-300 border-emerald-500/25",
   amber:
@@ -43,7 +43,7 @@ export function StatusDot({
   tone,
   pulse = false,
 }: {
-  tone: "green" | "amber" | "red" | "idle";
+  tone: "green" | "amber" | "red" | "idle" | "hollow";
   pulse?: boolean;
 }) {
   const color =
@@ -53,7 +53,9 @@ export function StatusDot({
         ? "bg-amber-500"
         : tone === "red"
           ? "bg-red-500"
-          : "bg-[var(--ink-muted)]/45";
+          : tone === "hollow"
+            ? "bg-transparent border border-[var(--border-strong)]"
+            : "bg-[var(--ink-muted)] opacity-45";
   return (
     <span className="relative inline-flex h-2 w-2 shrink-0">
       {pulse && tone === "green" && (
@@ -103,26 +105,35 @@ export function SegmentedControl<T extends string | number>({
   value,
   onChange,
   size = "sm",
+  ariaLabel,
 }: {
   options: readonly { value: T; label: string }[];
   value: T;
   onChange: (next: T) => void;
   size?: "xs" | "sm";
+  ariaLabel?: string;
 }) {
   const pad = size === "xs" ? "px-2.5 py-1 text-xs" : "px-3 py-1.5 text-[13px]";
   return (
-    <div className="inline-flex items-center p-0.5 rounded-lg bg-[var(--bg-subtle)] border border-[var(--border)]">
+    <div
+      role="tablist"
+      aria-label={ariaLabel}
+      className="inline-flex items-center p-0.5 rounded-lg bg-[var(--bg-subtle)] border border-[var(--border)]"
+    >
       {options.map((opt) => {
         const active = opt.value === value;
         return (
           <button
             key={String(opt.value)}
             type="button"
+            role="tab"
+            aria-selected={active}
+            data-active={active ? "true" : "false"}
             onClick={() => onChange(opt.value)}
-            className={`${pad} rounded-md font-medium transition-colors whitespace-nowrap ${
+            className={`${pad} rounded-md font-medium whitespace-nowrap ${
               active
                 ? "bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-sm"
-                : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
+                : "bg-transparent text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
             }`}
           >
             {opt.label}

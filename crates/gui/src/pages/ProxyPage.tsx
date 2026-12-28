@@ -187,6 +187,7 @@ export default function ProxyPage({ onStatusChange }: { onStatusChange?: () => v
           {running ? (
             <>
               <button
+                key="restart"
                 type="button"
                 className="btn-secondary"
                 disabled={!managed || busy}
@@ -201,6 +202,7 @@ export default function ProxyPage({ onStatusChange }: { onStatusChange?: () => v
                 <span>Restart</span>
               </button>
               <button
+                key="stop"
                 type="button"
                 className="btn-danger"
                 disabled={!managed || busy}
@@ -217,6 +219,7 @@ export default function ProxyPage({ onStatusChange }: { onStatusChange?: () => v
             </>
           ) : (
             <button
+              key="start"
               type="button"
               className="btn-primary"
               disabled={busy}
@@ -248,6 +251,7 @@ export default function ProxyPage({ onStatusChange }: { onStatusChange?: () => v
       {/* Sub-navigation bar */}
       <div className="flex items-center justify-between gap-3 flex-wrap">
         <SegmentedControl
+          ariaLabel="Proxy sections"
           value={subTab}
           onChange={setSubTab}
           options={[
