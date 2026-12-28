@@ -4084,3 +4084,38 @@ async fn proxy_unknown_or_deleted_profile_fails_closed() {
     assert!(body_deleted.contains("profile_not_found"), "{body_deleted}");
     assert_eq!(up.call_count().await, 0);
 }
+
+#[tokio::test]
+async fn proxy_combo_prefix_strips_prefix_on_passthrough() {
+    let dir = tempfile::tempdir().unwrap();
+    let up = MockUpstream::spawn().await;
+    let core = test_core(&dir, &[]);
+    core.add_provider(
+        crate::models::Provider::new("pa", crate::models::ToolKind::Codex, Some(up.url())),
+        Some("ka"),
+    )
+    .unwrap();
+    core.db().set_routes(&["pa".into()], None, "chat").unwrap();
+    core.db()
+        .save_model_map_profile("empty-pass", "no overrides", None)
+        .unwrap();
+
+    let url = spawn_service(ProxyService::new(core)).await;
+    up.respond_with(
+        200,
+        r#"{"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+    );
+
+    let (status, _) = http_post_json(
+        &url,
+        "/v1/chat/completions",
+        r#"{"model":"combo/empty-pass:plain-model","messages":[{"role":"user","content":"hi"}]}"#,
+        "Bearer x",
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(up.call_count().await, 1);
+    let recorded = up.last_request().await;
+    let req_json: serde_json::Value = serde_json::from_str(&recorded.body).unwrap();
+    assert_eq!(req_json["model"], "plain-model");
+}

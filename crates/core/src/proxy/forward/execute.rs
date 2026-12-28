@@ -1400,6 +1400,23 @@ pub(super) async fn forward_with_failover(
         }
     };
 
+    // When `combo/<profile>[:<model>]` was stripped, rewrite the JSON body's
+    // `model` field so passthrough routes never leak `combo/...` upstream.
+    let rewritten_body: Option<Vec<u8>> = if profile_from_combo {
+        model.as_deref().and_then(|effective| {
+            let mut val = parsed?.clone();
+            let obj = val.as_object_mut()?;
+            if obj.get("model").and_then(|v| v.as_str()) == Some(effective) {
+                return None;
+            }
+            obj.insert("model".to_string(), serde_json::json!(effective));
+            serde_json::to_vec(&val).ok()
+        })
+    } else {
+        None
+    };
+    let effective_body = rewritten_body.as_deref().unwrap_or(body);
+
     // Stage 2: unified ExecutionPlan (Legacy router.plan + v2 matrix/override resolution).
     let router = svc.active_router(state.smart_enabled);
     let prompt_text = if router.is_smart() {
@@ -1479,7 +1496,7 @@ pub(super) async fn forward_with_failover(
         target_protocol: &target_protocol,
         model,
         headers,
-        original_body: body,
+        original_body: effective_body,
         is_stream,
         req_model: &req_model,
         start,
