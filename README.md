@@ -141,6 +141,8 @@ xfade proxy routing-v2 on
 xfade route undo --tool claude
 ```
 
+> **Reasoning capabilities scope:** `xfade catalog refresh` also persists advertised reasoning capabilities and projects them to **Pi** and **OpenCode v1 (`1.19.5`)** only. Automatic projection for Oh My Pi / OpenClaw, OpenCode request-level budget enforcement, cross-protocol / cross-dialect thinking conversion (including across heterogeneous failover, aliases, or combo profiles), and OpenCode v2 (`variants`), Claude Code, and Codex support are outside this scope.
+
 ### 3. Three-Tier Dynamic Model Pricing (F8 & F8-Ext)
 Track token usage and estimated USD costs with micro-dollar integer precision:
 - **Layer 1 (Custom Overrides)**: User-defined manual rates (`xfade pricing set`).

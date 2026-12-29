@@ -156,7 +156,7 @@ impl ToolAdapter for OpenClawAdapter {
             let extra_cw = super::positive_extra_u32(&provider.extra, "context_window");
             let extra_max_tokens = super::positive_extra_u32(&provider.extra, "max_tokens");
             let ids = model_ids(&provider.extra);
-            let models: Vec<Value> = super::merge_pi_style_model_entries(
+            let mut models: Vec<Value> = super::merge_pi_style_model_entries(
                 &ids,
                 native,
                 existing_models.as_ref(),
@@ -164,20 +164,29 @@ impl ToolAdapter for OpenClawAdapter {
                 extra_max_tokens,
                 true,
             );
-            let mut provider_meta = json!({
+            // OpenClaw 2026.11.8 enforces `additionalProperties: false` at both
+            // provider and model layers: provider-level `compat` and model-level
+            // `compat.forceAdaptiveThinking` fail config validation.
+            for m in &mut models {
+                if let Some(obj) = m.as_object_mut() {
+                    let drop_compat = match obj.get_mut("compat").and_then(|v| v.as_object_mut()) {
+                        Some(compat) => {
+                            compat.remove("forceAdaptiveThinking");
+                            compat.is_empty()
+                        }
+                        None => false,
+                    };
+                    if drop_compat {
+                        obj.remove("compat");
+                    }
+                }
+            }
+            let provider_meta = json!({
                 "baseUrl": base_url,
                 "apiKey": api_key.unwrap_or_default(),
                 "api": api,
                 "models": models,
             });
-            if let Some(compat) = provider
-                .extra
-                .get("compat")
-                .and_then(|v| v.as_object())
-                .filter(|m| !m.is_empty())
-            {
-                provider_meta["compat"] = Value::Object(compat.clone());
-            }
 
             let path = self.config_path();
             let root = doc.as_object_mut().ok_or_else(|| CoreError::ConfigParse {
@@ -242,13 +251,6 @@ impl ToolAdapter for OpenClawAdapter {
         let mut extra = serde_json::Map::new();
         if let Some(api_str) = api {
             extra.insert("api".to_string(), json!(api_str));
-        }
-        if let Some(compat) = entry
-            .get("compat")
-            .and_then(|v| v.as_object())
-            .filter(|m| !m.is_empty())
-        {
-            extra.insert("compat".to_string(), Value::Object(compat.clone()));
         }
         if let Some(models) = entry.get("models") {
             if let Some(m) = models
@@ -587,5 +589,59 @@ mod tests {
         assert_eq!(gemini["name"], "gemini-4-hydrogen");
         assert_eq!(gemini["contextWindow"], 1000000);
         assert_eq!(gemini["maxTokens"], 64000);
+    }
+
+    #[test]
+    fn apply_omits_provider_compat_and_model_force_adaptive_thinking() {
+        let (dir, ad) = setup();
+        let p = provider(
+            "https://api.deepseek.com/v1",
+            json!({
+                "model": "m-valid",
+                "model_list": ["m-only-adaptive"],
+                "compat": {"thinkingFormat": "deepseek", "supportsStore": false},
+                "models": [
+                    {
+                        "id": "m-valid",
+                        "reasoning": true,
+                        "compat": {
+                            "thinkingFormat": "deepseek",
+                            "forceAdaptiveThinking": true,
+                            "requiresReasoningContentOnAssistantMessages": true
+                        }
+                    },
+                    {
+                        "id": "m-only-adaptive",
+                        "reasoning": true,
+                        "compat": {
+                            "forceAdaptiveThinking": true
+                        }
+                    }
+                ]
+            }),
+        );
+        ad.apply(&p, Some("k")).unwrap();
+
+        let doc = read_doc(&dir);
+        let xfade = &doc["models"]["providers"]["xfade"];
+        assert!(xfade.get("compat").is_none());
+
+        let models = xfade["models"].as_array().unwrap();
+        let m_valid = models.iter().find(|m| m["id"] == "m-valid").unwrap();
+        assert_eq!(
+            m_valid["compat"],
+            json!({
+                "thinkingFormat": "deepseek",
+                "requiresReasoningContentOnAssistantMessages": true
+            })
+        );
+        let m_only = models
+            .iter()
+            .find(|m| m["id"] == "m-only-adaptive")
+            .unwrap();
+        assert!(m_only.get("compat").is_none());
+
+        let (imported, _) = ad.read_current().unwrap().unwrap();
+        assert!(imported.extra.get("compat").is_none());
     }
 }

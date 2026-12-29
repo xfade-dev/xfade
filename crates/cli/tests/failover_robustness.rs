@@ -811,3 +811,210 @@ async fn test_use_provider_preserves_tool_token_failover_chain() {
         .unwrap();
     assert_eq!(resp_masked.status(), StatusCode::TOO_MANY_REQUESTS);
 }
+
+// ── Thinking Capability Routing Boundaries (Phase 1) ─────────────────────────
+
+#[tokio::test]
+async fn test_same_protocol_thinking_fields_pass_through_golden_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let chat_up = MockServer::spawn(MockAction::StatusJson(
+        StatusCode::OK,
+        r#"{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#.to_string(),
+    ))
+    .await;
+    let msg_up = MockServer::spawn(MockAction::StatusJson(
+        StatusCode::OK,
+        r#"{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":1,"output_tokens":1}}"#.to_string(),
+    ))
+    .await;
+
+    let chat_core = setup_test_core(&dir, &[("chat-p", &chat_up.url, ProviderProtocol::Chat)]);
+    let chat_svc = ProxyService::new(chat_core);
+    let chat_tok = chat_svc
+        .token_manager
+        .get_or_create(ToolKind::Aider)
+        .unwrap();
+    let (chat_url, _cb) = spawn_proxy_with_svc(chat_svc).await;
+    let client = reqwest::Client::new();
+
+    // Chat reasoning_effort passthrough
+    let r1 = client
+        .post(format!("{chat_url}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {chat_tok}"))
+        .json(&serde_json::json!({
+            "model": "gpt-test",
+            "reasoning_effort": "high",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+
+    // Chat OpenRouter reasoning object passthrough
+    let r2 = client
+        .post(format!("{chat_url}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {chat_tok}"))
+        .json(&serde_json::json!({
+            "model": "or-test",
+            "reasoning": {"effort": "xhigh"},
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+
+    let chat_reqs = chat_up.requests.lock().unwrap().clone();
+    assert_eq!(chat_reqs.len(), 2);
+    let b1: serde_json::Value = serde_json::from_str(&chat_reqs[0].body).unwrap();
+    assert_eq!(b1["reasoning_effort"], "high");
+    assert!(b1.get("reasoning").is_none());
+    let b2: serde_json::Value = serde_json::from_str(&chat_reqs[1].body).unwrap();
+    assert_eq!(b2["reasoning"], serde_json::json!({"effort": "xhigh"}));
+    assert!(b2.get("reasoning_effort").is_none());
+
+    // Messages adaptive thinking + output_config.effort passthrough (isolated single Messages upstream)
+    let msg_dir = tempfile::tempdir().unwrap();
+    let msg_core = setup_test_core(
+        &msg_dir,
+        &[("msg-p", &msg_up.url, ProviderProtocol::Messages)],
+    );
+    let msg_svc = ProxyService::new(msg_core);
+    let msg_tok = msg_svc
+        .token_manager
+        .get_or_create(ToolKind::Aider)
+        .unwrap();
+    let (msg_url, _cb) = spawn_proxy_with_svc(msg_svc).await;
+    let r3 = client
+        .post(format!("{msg_url}/v1/messages"))
+        .header("x-api-key", &msg_tok)
+        .header("anthropic-version", "2023-06-01")
+        .json(&serde_json::json!({
+            "model": "claude-custom",
+            "max_tokens": 1024,
+            "thinking": {"type": "adaptive", "display": "omitted"},
+            "output_config": {"effort": "max"},
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::OK);
+
+    let msg_reqs = msg_up.requests.lock().unwrap().clone();
+    assert_eq!(msg_reqs.len(), 1);
+    let b3: serde_json::Value = serde_json::from_str(&msg_reqs[0].body).unwrap();
+    assert_eq!(
+        b3["thinking"],
+        serde_json::json!({"type": "adaptive", "display": "omitted"})
+    );
+    assert_eq!(b3["output_config"], serde_json::json!({"effort": "max"}));
+}
+
+#[tokio::test]
+async fn test_heterogeneous_chat_failover_alias_and_combo_do_not_rewrite_thinking_dialect() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // p1 (e.g. OpenRouter-style) fails with 503; p2 (e.g. DeepSeek-style) serves 200.
+    let up1 = MockServer::spawn(MockAction::StatusJson(
+        StatusCode::SERVICE_UNAVAILABLE,
+        r#"{"error":{"message":"unavailable"}}"#.to_string(),
+    ))
+    .await;
+    let up2 = MockServer::spawn(MockAction::StatusJson(
+        StatusCode::OK,
+        r#"{"choices":[{"message":{"content":"served by p2"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#.to_string(),
+    ))
+    .await;
+
+    let core = setup_test_core(
+        &dir,
+        &[
+            ("p1", &up1.url, ProviderProtocol::Chat),
+            ("p2", &up2.url, ProviderProtocol::Chat),
+        ],
+    );
+    // Alias model mapping for failover route: smart-alias -> deepseek-reasoner on p2.
+    let mut models = std::collections::BTreeMap::new();
+    models.insert("p1".to_string(), "openrouter/r1".to_string());
+    models.insert("p2".to_string(), "deepseek-reasoner".to_string());
+    core.db()
+        .set_routes_with_models(&["p1".to_string(), "p2".to_string()], None, "chat", &models)
+        .unwrap();
+    core.db()
+        .set_tool_routes("aider", &["p1".to_string(), "p2".to_string()], None, "chat")
+        .unwrap();
+    // Save a combo profile that maps virtual model name to `deepseek-reasoner` on p2.
+    let mut p2_map = std::collections::BTreeMap::new();
+    p2_map.insert("alias-m".to_string(), "deepseek-reasoner".to_string());
+    let mut mappings = xfade_core::models::ModelMappings::default();
+    mappings.insert("p2".to_string(), p2_map);
+    core.db()
+        .save_model_map_profile("prof1", "boundary test", Some(&mappings))
+        .unwrap();
+
+    let svc = ProxyService::new(core);
+    let tok = svc.token_manager.get_or_create(ToolKind::Aider).unwrap();
+    let (url, _cb) = spawn_proxy_with_svc(svc).await;
+    let client = reqwest::Client::new();
+
+    // 1. Failover + alias: OpenRouter `reasoning` arrives verbatim at p2; no silent
+    //    translation into `reasoning_effort` or `enable_thinking`.
+    let r_failover = client
+        .post(format!("{url}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {tok}"))
+        .json(&serde_json::json!({
+            "model": "smart-alias",
+            "reasoning": {"effort": "high"},
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_failover.status(), StatusCode::OK);
+    let path_hdr = r_failover
+        .headers()
+        .get("x-xfade-failover-path")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        path_hdr.contains("p1") && path_hdr.contains("p2"),
+        "expected p1 -> p2 failover trajectory, got: {path_hdr}"
+    );
+
+    // 2. combo/<profile>:<model>: prefix is stripped while thinking dialect stays untouched.
+    let r_combo = client
+        .post(format!("{url}/v1/chat/completions"))
+        .header("authorization", format!("Bearer {tok}"))
+        .json(&serde_json::json!({
+            "model": "combo/prof1:alias-m",
+            "reasoning": {"effort": "low"},
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_combo.status(), StatusCode::OK);
+
+    let p2_reqs = up2.requests.lock().unwrap().clone();
+    assert_eq!(p2_reqs.len(), 2);
+
+    let failover_body: serde_json::Value = serde_json::from_str(&p2_reqs[0].body).unwrap();
+    assert_eq!(failover_body["model"], "deepseek-reasoner");
+    assert_eq!(
+        failover_body["reasoning"],
+        serde_json::json!({"effort": "high"})
+    );
+    assert!(failover_body.get("reasoning_effort").is_none());
+    assert!(failover_body.get("enable_thinking").is_none());
+
+    let combo_body: serde_json::Value = serde_json::from_str(&p2_reqs[1].body).unwrap();
+    assert_eq!(combo_body["model"], "deepseek-reasoner");
+    assert_eq!(
+        combo_body["reasoning"],
+        serde_json::json!({"effort": "low"})
+    );
+    assert!(combo_body.get("reasoning_effort").is_none());
+    assert!(combo_body.get("enable_thinking").is_none());
+}

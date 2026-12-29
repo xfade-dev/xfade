@@ -1632,24 +1632,50 @@ fn pi_omp_openclaw_read_current_apply_roundtrip_preserves_compat_and_models() {
         });
         adapter.apply(&p, Some("sk-1")).unwrap();
         let (imported, key) = adapter.read_current().unwrap().unwrap();
-        assert_eq!(imported.extra["compat"], p.extra["compat"], "{tool}");
-        assert_eq!(imported.extra["models"][0]["reasoning"], true, "{tool}");
-        assert_eq!(
-            imported.extra["models"][0]["thinkingLevelMap"]["off"],
-            serde_json::Value::Null,
-            "{tool}"
-        );
-        assert_eq!(
-            imported.extra["models"][0]["compat"]["forceAdaptiveThinking"], false,
-            "{tool}"
-        );
+        if tool == ToolKind::OpenClaw {
+            // OpenClaw 2026.11.8 rejects provider-level `compat` and model-level
+            // `compat.forceAdaptiveThinking` via `additionalProperties: false`.
+            assert!(imported.extra.get("compat").is_none(), "{tool}");
+            assert_eq!(imported.extra["models"][0]["reasoning"], true, "{tool}");
+            assert_eq!(
+                imported.extra["models"][0]["thinkingLevelMap"]["off"],
+                serde_json::Value::Null,
+                "{tool}"
+            );
+            assert_eq!(
+                imported.extra["models"][0]["compat"],
+                json!({"supportsStrictMode": true}),
+                "{tool}"
+            );
+        } else {
+            assert_eq!(imported.extra["compat"], p.extra["compat"], "{tool}");
+            assert_eq!(imported.extra["models"][0]["reasoning"], true, "{tool}");
+            assert_eq!(
+                imported.extra["models"][0]["thinkingLevelMap"]["off"],
+                serde_json::Value::Null,
+                "{tool}"
+            );
+            assert_eq!(
+                imported.extra["models"][0]["compat"]["forceAdaptiveThinking"], false,
+                "{tool}"
+            );
+        }
         adapter.apply(&imported, key.as_deref()).unwrap();
         let (roundtripped, _) = adapter.read_current().unwrap().unwrap();
-        assert_eq!(roundtripped.extra["compat"], p.extra["compat"], "{tool}");
-        assert_eq!(
-            roundtripped.extra["models"][0]["compat"], p.extra["models"][0]["compat"],
-            "{tool}"
-        );
+        if tool == ToolKind::OpenClaw {
+            assert!(roundtripped.extra.get("compat").is_none(), "{tool}");
+            assert_eq!(
+                roundtripped.extra["models"][0]["compat"],
+                json!({"supportsStrictMode": true}),
+                "{tool}"
+            );
+        } else {
+            assert_eq!(roundtripped.extra["compat"], p.extra["compat"], "{tool}");
+            assert_eq!(
+                roundtripped.extra["models"][0]["compat"], p.extra["models"][0]["compat"],
+                "{tool}"
+            );
+        }
     }
 }
 

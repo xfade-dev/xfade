@@ -142,6 +142,8 @@ xfade proxy routing-v2 on
 xfade route undo --tool claude
 ```
 
+> **思考能力投影边界**：`xfade catalog refresh` 会一并持久化上游声明的思考能力，目前仅自动投影到 **Pi** 与 **OpenCode v1（`1.19.5`）**；暂不包含 Oh My Pi / OpenClaw 自动投影、OpenCode 请求级预算控制、跨协议 / 跨方言思考参数转换（异构 failover、alias 与 combo/profile 不保证方言一致），OpenCode v2（`variants`）、Claude Code 与 Codex 留待后续单独立项。
+
 ### 3. 三层动态模型定价与成本核算 (F8 & F8-Ext)
 支持 micro-dollar（1 美元 = 1,000,000 微美元）整数精度的费用核算，原生支持缓存命中与写入折扣：
 - **第一层（Custom 自定义）**：用户手动设定的优先级最高覆盖；
