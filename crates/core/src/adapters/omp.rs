@@ -268,6 +268,19 @@ impl ToolAdapter for OmpAdapter {
                 .unwrap_or("gpt-4o")
                 .to_string();
             entry.insert("models".to_string(), models_val);
+            match provider
+                .extra
+                .get("compat")
+                .and_then(|v| v.as_object())
+                .filter(|m| !m.is_empty())
+            {
+                Some(compat) => {
+                    entry.insert("compat".to_string(), Value::Object(compat.clone()));
+                }
+                None => {
+                    entry.remove("compat");
+                }
+            }
             providers.insert("xfade".to_string(), Value::Object(entry));
             let target_role = format!("xfade/{effective_model_id}");
             self.sync_config_yml(Some(&target_role), None)?;
@@ -307,6 +320,13 @@ impl ToolAdapter for OmpAdapter {
             let mut extra = serde_json::Map::new();
             if let Some(api_str) = api {
                 extra.insert("api".to_string(), json!(api_str));
+            }
+            if let Some(compat) = prov
+                .get("compat")
+                .and_then(|v| v.as_object())
+                .filter(|m| !m.is_empty())
+            {
+                extra.insert("compat".to_string(), Value::Object(compat.clone()));
             }
             if let Some(models_list) = prov.get("models") {
                 if let Some(first_id) = models_list
@@ -607,7 +627,7 @@ mod tests {
             .find(|m| m["id"] == "claude-sonnet-5-5")
             .unwrap();
         assert_eq!(claude["name"], "Sonnet");
-        assert_eq!(claude["reasoning"], true);
+        assert!(claude.get("reasoning").is_none());
         assert_eq!(claude["contextWindow"], 1000000);
         assert!(claude.get("maxTokens").is_none());
 

@@ -15,6 +15,7 @@ cargo test -p xfade <test_name>
 
 # Workspace quality gates
 just check                             # fmt-check + clippy + headless tests (XFADE_SECRETS=file)
+just check-clean                       # check + cargo clean (for low-disk environments)
 just preflight                         # check + clean working tree + version sync
 just isolation                         # CI isolation guard
 just e2e                               # builds debug xfade and runs scripts/e2e-test.sh

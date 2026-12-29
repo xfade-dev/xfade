@@ -297,10 +297,15 @@ pub fn parse_models_catalog_response(
                         "/top_provider/max_completion_tokens",
                     ],
                 );
+                let capabilities = crate::model_capability::parse_model_reasoning_capability(
+                    item,
+                    max_output_tokens,
+                );
                 models.push(ModelCatalogEntry {
                     id: id.to_string(),
                     context_window,
                     max_output_tokens,
+                    capabilities,
                 });
             }
         }

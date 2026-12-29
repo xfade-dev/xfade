@@ -870,17 +870,15 @@ impl Core {
         let rows = self.db.list_provider_model_catalog(&p)?;
         let fallback_cw = positive_extra_u32(&p.extra, "context_window");
         let fallback_max = positive_extra_u32(&p.extra, "max_tokens");
-        if rows.is_empty() && fallback_cw.is_none() && fallback_max.is_none() {
+        let is_pi = tool == ToolKind::Pi;
+        // Pi must still precompute provider-level `compat` from the original
+        // upstream URL/protocol even when there are no catalog rows or limits.
+        if !is_pi && rows.is_empty() && fallback_cw.is_none() && fallback_max.is_none() {
             return Ok(p);
         }
         let ids = model_ids(&p.extra);
-        if ids.is_empty() {
-            return Ok(p);
-        }
-        let catalog: std::collections::HashMap<String, (Option<u32>, Option<u32>)> = rows
-            .into_iter()
-            .map(|r| (r.id, (r.context_window, r.max_output_tokens)))
-            .collect();
+        let catalog: std::collections::HashMap<String, crate::store::db::ModelCatalogEntry> =
+            rows.into_iter().map(|r| (r.id.clone(), r)).collect();
         let mut extra = p.extra.as_object().cloned().unwrap_or_default();
         let active_id = p
             .extra
@@ -889,87 +887,236 @@ impl Core {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .or_else(|| ids.first().map(String::as_str));
+        let effective_api = crate::adapters::resolve_pi_style_api(
+            &p,
+            p.base_url.as_deref().unwrap_or_default(),
+            None,
+        );
+        let mut has_confirmed_reasoning = false;
 
-        match tool {
-            ToolKind::Pi | ToolKind::OhMyPi | ToolKind::OpenClaw | ToolKind::Cline => {
-                let native = p.extra.get("models").and_then(|v| v.as_array());
-                let entries: Vec<serde_json::Value> = ids
-                    .iter()
-                    .map(|id| {
-                        let mut entry = native_model_entry(native, id)
-                            .filter(|v| v.is_object())
-                            .unwrap_or_else(|| serde_json::json!({ "id": id }));
+        if !ids.is_empty()
+            && (!catalog.is_empty() || fallback_cw.is_some() || fallback_max.is_some() || is_pi)
+        {
+            match tool {
+                ToolKind::Pi | ToolKind::OhMyPi | ToolKind::OpenClaw | ToolKind::Cline => {
+                    let native = p.extra.get("models").and_then(|v| v.as_array());
+                    let entries: Vec<serde_json::Value> = ids
+                        .iter()
+                        .map(|id| {
+                            let mut entry = native_model_entry(native, id)
+                                .filter(|v| v.is_object())
+                                .unwrap_or_else(|| serde_json::json!({ "id": id }));
+                            let obj = entry.as_object_mut().expect("entry is object");
+                            obj.entry("id".to_string())
+                                .or_insert_with(|| serde_json::json!(id));
+                            let (catalog_cw, catalog_max, catalog_cap) = catalog
+                                .get(id)
+                                .map(|r| {
+                                    (
+                                        r.context_window,
+                                        r.max_output_tokens,
+                                        r.capabilities.as_ref(),
+                                    )
+                                })
+                                .unwrap_or((None, None, None));
+                            if let Some(cw) = catalog_cw.or(fallback_cw) {
+                                if !has_positive_u64(obj, "contextWindow") {
+                                    obj.insert("contextWindow".to_string(), serde_json::json!(cw));
+                                }
+                            }
+                            if let Some(max_tokens) = catalog_max.or(fallback_max) {
+                                if !has_positive_u64(obj, "maxTokens") {
+                                    obj.insert(
+                                        "maxTokens".to_string(),
+                                        serde_json::json!(max_tokens),
+                                    );
+                                }
+                            }
+                            if is_pi {
+                                if let Some(cap) = catalog_cap {
+                                    if !obj.contains_key("reasoning") {
+                                        if let Some(supported) = cap.supported {
+                                            obj.insert(
+                                                "reasoning".to_string(),
+                                                serde_json::json!(supported),
+                                            );
+                                        }
+                                    }
+                                    let effective_reasoning =
+                                        obj.get("reasoning").and_then(|v| v.as_bool());
+                                    if effective_reasoning != Some(false) {
+                                        if let Some(level_map) = cap.pi_thinking_level_map() {
+                                            let map_val = obj
+                                                .entry("thinkingLevelMap".to_string())
+                                                .or_insert_with(|| serde_json::json!({}));
+                                            if let Some(map_obj) = map_val.as_object_mut() {
+                                                merge_missing(map_obj, &level_map);
+                                            }
+                                        }
+                                        if p.protocol == ProviderProtocol::Messages
+                                            && effective_api == "anthropic-messages"
+                                            && cap.is_adaptive_only()
+                                        {
+                                            let provider_has_override = p
+                                                .extra
+                                                .get("compat")
+                                                .and_then(|v| v.as_object())
+                                                .is_some_and(|m| {
+                                                    m.contains_key("forceAdaptiveThinking")
+                                                });
+                                            let model_has_override = obj
+                                                .get("compat")
+                                                .and_then(|v| v.as_object())
+                                                .is_some_and(|m| {
+                                                    m.contains_key("forceAdaptiveThinking")
+                                                });
+                                            if !provider_has_override && !model_has_override {
+                                                let compat_val = obj
+                                                    .entry("compat".to_string())
+                                                    .or_insert_with(|| serde_json::json!({}));
+                                                if let Some(compat_obj) = compat_val.as_object_mut()
+                                                {
+                                                    compat_obj.insert(
+                                                        "forceAdaptiveThinking".to_string(),
+                                                        serde_json::json!(true),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if obj.get("reasoning").and_then(|v| v.as_bool()) == Some(true) {
+                                    has_confirmed_reasoning = true;
+                                }
+                            }
+                            entry
+                        })
+                        .collect();
+                    if !(is_pi
+                        && catalog.is_empty()
+                        && fallback_cw.is_none()
+                        && fallback_max.is_none()
+                        && p.extra.get("models").is_none())
+                    {
+                        extra.insert("models".to_string(), serde_json::Value::Array(entries));
+                    }
+                }
+                ToolKind::OpenCode => {
+                    let mut models = p
+                        .extra
+                        .get("models")
+                        .and_then(|v| v.as_object())
+                        .cloned()
+                        .unwrap_or_default();
+                    for id in &ids {
+                        let (catalog_cw, catalog_max, catalog_cap) = catalog
+                            .get(id)
+                            .map(|r| {
+                                (
+                                    r.context_window,
+                                    r.max_output_tokens,
+                                    r.capabilities.as_ref(),
+                                )
+                            })
+                            .unwrap_or((None, None, None));
+                        let cw = catalog_cw.or(fallback_cw);
+                        let max_tokens = catalog_max.or(fallback_max);
+                        if cw.is_none() && max_tokens.is_none() && catalog_cap.is_none() {
+                            continue;
+                        }
+                        let entry = models
+                            .entry(id.clone())
+                            .or_insert_with(|| serde_json::json!({ "name": id }));
+                        if !entry.is_object() {
+                            *entry = serde_json::json!({ "name": id });
+                        }
                         let obj = entry.as_object_mut().expect("entry is object");
-                        obj.entry("id".to_string())
+                        obj.entry("name".to_string())
                             .or_insert_with(|| serde_json::json!(id));
-                        let (catalog_cw, catalog_max) =
-                            catalog.get(id).copied().unwrap_or_default();
-                        if let Some(cw) = catalog_cw.or(fallback_cw) {
-                            if !has_positive_u64(obj, "contextWindow") {
-                                obj.insert("contextWindow".to_string(), serde_json::json!(cw));
+                        if cw.is_some() || max_tokens.is_some() {
+                            let limit = obj
+                                .entry("limit".to_string())
+                                .or_insert_with(|| serde_json::json!({}));
+                            if !limit.is_object() {
+                                *limit = serde_json::json!({});
+                            }
+                            let limit_obj = limit.as_object_mut().expect("limit is object");
+                            if let Some(cw) = cw {
+                                if !has_positive_u64(limit_obj, "context") {
+                                    limit_obj.insert("context".to_string(), serde_json::json!(cw));
+                                }
+                            }
+                            if let Some(max_tokens) = max_tokens {
+                                if !has_positive_u64(limit_obj, "output") {
+                                    limit_obj.insert(
+                                        "output".to_string(),
+                                        serde_json::json!(max_tokens),
+                                    );
+                                }
                             }
                         }
-                        if let Some(max_tokens) = catalog_max.or(fallback_max) {
-                            if !has_positive_u64(obj, "maxTokens") {
-                                obj.insert("maxTokens".to_string(), serde_json::json!(max_tokens));
+                        if let Some(cap) = catalog_cap {
+                            if !obj.contains_key("reasoning") {
+                                if let Some(supported) = cap.supported {
+                                    obj.insert(
+                                        "reasoning".to_string(),
+                                        serde_json::json!(supported),
+                                    );
+                                }
+                            }
+                            let effective_reasoning =
+                                obj.get("reasoning").and_then(|v| v.as_bool());
+                            if effective_reasoning != Some(false)
+                                && !obj.contains_key("reasoning_options")
+                            {
+                                if let Some(opts) = cap.opencode_reasoning_options() {
+                                    obj.insert(
+                                        "reasoning_options".to_string(),
+                                        serde_json::Value::Array(opts),
+                                    );
+                                }
                             }
                         }
-                        entry
-                    })
-                    .collect();
-                extra.insert("models".to_string(), serde_json::Value::Array(entries));
+                    }
+                    extra.insert("models".to_string(), serde_json::Value::Object(models));
+                }
+                ToolKind::Codex if fallback_cw.is_none() => {
+                    if let Some(active) = active_id {
+                        if let Some(cw) = catalog.get(active).and_then(|r| r.context_window) {
+                            extra.insert("context_window".to_string(), serde_json::json!(cw));
+                        }
+                    }
+                }
+                _ => {}
             }
-            ToolKind::OpenCode => {
-                let mut models = p
+        }
+
+        if is_pi {
+            if let Some(auto_compat) = crate::model_capability::infer_pi_chat_compat(
+                p.base_url.as_deref(),
+                p.protocol,
+                &effective_api,
+                has_confirmed_reasoning,
+            ) {
+                let mut merged_compat = p
                     .extra
-                    .get("models")
+                    .get("compat")
                     .and_then(|v| v.as_object())
                     .cloned()
                     .unwrap_or_default();
-                for id in &ids {
-                    let (catalog_cw, catalog_max) = catalog.get(id).copied().unwrap_or_default();
-                    let cw = catalog_cw.or(fallback_cw);
-                    let max_tokens = catalog_max.or(fallback_max);
-                    if cw.is_none() && max_tokens.is_none() {
-                        continue;
-                    }
-                    let entry = models
-                        .entry(id.clone())
-                        .or_insert_with(|| serde_json::json!({ "name": id }));
-                    if !entry.is_object() {
-                        *entry = serde_json::json!({ "name": id });
-                    }
-                    let obj = entry.as_object_mut().expect("entry is object");
-                    obj.entry("name".to_string())
-                        .or_insert_with(|| serde_json::json!(id));
-                    let limit = obj
-                        .entry("limit".to_string())
-                        .or_insert_with(|| serde_json::json!({}));
-                    if !limit.is_object() {
-                        *limit = serde_json::json!({});
-                    }
-                    let limit_obj = limit.as_object_mut().expect("limit is object");
-                    if let Some(cw) = cw {
-                        if !has_positive_u64(limit_obj, "context") {
-                            limit_obj.insert("context".to_string(), serde_json::json!(cw));
-                        }
-                    }
-                    if let Some(max_tokens) = max_tokens {
-                        if !has_positive_u64(limit_obj, "output") {
-                            limit_obj.insert("output".to_string(), serde_json::json!(max_tokens));
-                        }
-                    }
+                let is_unknown_openai_fallback =
+                    auto_compat.get("thinkingFormat").and_then(|v| v.as_str()) == Some("openai")
+                        && merged_compat.contains_key("thinkingFormat");
+                if !is_unknown_openai_fallback {
+                    merge_missing(&mut merged_compat, &auto_compat);
                 }
-                extra.insert("models".to_string(), serde_json::Value::Object(models));
-            }
-            ToolKind::Codex if fallback_cw.is_none() => {
-                if let Some(active) = active_id {
-                    if let Some((Some(cw), _)) = catalog.get(active).copied() {
-                        extra.insert("context_window".to_string(), serde_json::json!(cw));
-                    }
+                if !merged_compat.is_empty() {
+                    extra.insert(
+                        "compat".to_string(),
+                        serde_json::Value::Object(merged_compat),
+                    );
                 }
             }
-            _ => {}
         }
 
         p.extra = serde_json::Value::Object(extra);

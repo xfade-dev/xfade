@@ -107,6 +107,8 @@ pub struct ModelCatalogEntry {
     pub id: String,
     pub context_window: Option<u32>,
     pub max_output_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<crate::model_capability::ReasoningCapability>,
 }
 
 /// Row in `provider_catalog`: persisted `/v1/models` probe entry.

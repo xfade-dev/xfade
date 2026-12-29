@@ -136,6 +136,22 @@ impl ToolAdapter for PiAdapter {
                 json!(api_key.unwrap_or("placeholder")),
             );
             entry.insert("models".to_string(), models_val);
+            match provider
+                .extra
+                .get("compat")
+                .and_then(|v| v.as_object())
+                .filter(|m| !m.is_empty())
+            {
+                Some(compat) => {
+                    entry.insert(
+                        "compat".to_string(),
+                        serde_json::Value::Object(compat.clone()),
+                    );
+                }
+                None => {
+                    entry.remove("compat");
+                }
+            }
             providers.insert("xfade".to_string(), serde_json::Value::Object(entry));
         }
 
@@ -174,6 +190,16 @@ impl ToolAdapter for PiAdapter {
             let mut extra = serde_json::Map::new();
             if let Some(api_str) = api {
                 extra.insert("api".to_string(), json!(api_str));
+            }
+            if let Some(compat) = prov
+                .get("compat")
+                .and_then(|v| v.as_object())
+                .filter(|m| !m.is_empty())
+            {
+                extra.insert(
+                    "compat".to_string(),
+                    serde_json::Value::Object(compat.clone()),
+                );
             }
             if let Some(models) = prov.get("models") {
                 if let Some(first_id) = models
@@ -482,7 +508,7 @@ mod tests {
             .find(|m| m["id"] == "claude-sonnet-5-5")
             .unwrap();
         assert_eq!(claude["name"], "Sonnet");
-        assert_eq!(claude["reasoning"], true);
+        assert!(claude.get("reasoning").is_none());
         assert_eq!(claude["contextWindow"], 1000000);
         assert_eq!(claude["maxTokens"], 64000);
         let gemini = entries

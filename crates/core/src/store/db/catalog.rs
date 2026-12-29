@@ -13,6 +13,7 @@ impl Database {
                 id: id.clone(),
                 context_window: None,
                 max_output_tokens: None,
+                capabilities: None,
             })
             .collect();
         self.replace_provider_catalog("", provider_id, "", "", &entries)
@@ -58,13 +59,14 @@ impl Database {
             let mut stmt = tx.prepare(
                 "INSERT OR REPLACE INTO provider_catalog
                     (tool, provider_id, base_url, protocol, model_id, context_window, max_output_tokens, capabilities, fetched_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )?;
             for m in models {
                 let trimmed = m.id.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
+                let capabilities_json = m.capabilities.as_ref().and_then(|c| c.to_catalog_json());
                 stmt.execute(params![
                     tool,
                     pid,
@@ -73,6 +75,7 @@ impl Database {
                     trimmed,
                     m.context_window.map(i64::from),
                     m.max_output_tokens.map(i64::from),
+                    capabilities_json,
                     now
                 ])?;
                 count += 1;
@@ -89,7 +92,7 @@ impl Database {
     ) -> Result<Vec<ModelCatalogEntry>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT model_id, context_window, max_output_tokens FROM provider_catalog
+            "SELECT model_id, context_window, max_output_tokens, capabilities FROM provider_catalog
              WHERE tool = ?1 AND provider_id = ?2 AND base_url = ?3 AND protocol = ?4
              ORDER BY model_id",
         )?;
@@ -106,6 +109,7 @@ impl Database {
                 provider.protocol.as_str(),
             ],
             |row| {
+                let raw_caps: Option<String> = row.get(3)?;
                 Ok(ModelCatalogEntry {
                     id: row.get(0)?,
                     context_window: row
@@ -116,6 +120,9 @@ impl Database {
                         .get::<_, Option<i64>>(2)?
                         .and_then(|v| u32::try_from(v).ok())
                         .filter(|v| *v > 0),
+                    capabilities: raw_caps
+                        .as_deref()
+                        .and_then(crate::model_capability::ReasoningCapability::from_catalog_json),
                 })
             },
         )?;
@@ -134,7 +141,8 @@ impl Database {
                 "SELECT provider_id, model_id,
                         CASE WHEN COUNT(DISTINCT context_window) = 1 THEN MIN(context_window) END,
                         CASE WHEN COUNT(DISTINCT max_output_tokens) = 1 THEN MIN(max_output_tokens) END,
-                        MAX(capabilities), MAX(fetched_at)
+                        CASE WHEN COUNT(DISTINCT capabilities) = 1 AND COUNT(capabilities) = COUNT(*) THEN MIN(capabilities) END,
+                        MAX(fetched_at)
                  FROM provider_catalog WHERE provider_id = ?1
                  GROUP BY provider_id, model_id ORDER BY model_id",
                 Some(p.trim().to_string()),
@@ -143,7 +151,8 @@ impl Database {
                 "SELECT provider_id, model_id,
                         CASE WHEN COUNT(DISTINCT context_window) = 1 THEN MIN(context_window) END,
                         CASE WHEN COUNT(DISTINCT max_output_tokens) = 1 THEN MIN(max_output_tokens) END,
-                        MAX(capabilities), MAX(fetched_at)
+                        CASE WHEN COUNT(DISTINCT capabilities) = 1 AND COUNT(capabilities) = COUNT(*) THEN MIN(capabilities) END,
+                        MAX(fetched_at)
                  FROM provider_catalog GROUP BY provider_id, model_id ORDER BY provider_id, model_id",
                 None,
             ),

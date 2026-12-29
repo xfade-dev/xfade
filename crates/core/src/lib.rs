@@ -8,6 +8,7 @@ pub mod fsutil;
 pub mod import_cc_switch;
 pub mod launch;
 pub mod model_alias;
+pub mod model_capability;
 pub mod model_map_templates;
 pub mod models;
 pub mod paths;

@@ -8,6 +8,9 @@ default:
 # Core quality gate (headless-safe)
 check: fmt-check clippy test
 
+# Core quality gate followed by target cleanup (for low-disk environments)
+check-clean: check clean
+
 fmt-check:
     cargo fmt --all -- --check
 

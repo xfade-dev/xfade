@@ -412,6 +412,7 @@ fn catalog_limits_do_not_cross_provider_scope() {
                     id: "shared".into(),
                     context_window: Some(limit),
                     max_output_tokens: Some(32_000),
+                    capabilities: None,
                 }],
             )
             .unwrap();
@@ -528,8 +529,9 @@ fn model_limits_do_not_survive_switch_to_another_provider() {
         let model = doc.pointer(pointer).unwrap();
         assert!(model.get("contextWindow").is_none(), "{tool}: {model}");
         assert!(model.get("maxTokens").is_none(), "{tool}: {model}");
+        assert!(model.get("reasoning").is_none(), "{tool}: {model}");
+        assert!(model.get("thinkingLevelMap").is_none(), "{tool}: {model}");
         assert_eq!(model["name"], "Friendly");
-        assert_eq!(model["reasoning"], true);
     }
 }
 
@@ -557,6 +559,7 @@ fn cline_active_limits_match_explicit_model_limits() {
                         id: "shared".into(),
                         context_window: Some(1_000_000),
                         max_output_tokens: Some(128_000),
+                        capabilities: None,
                     }],
                 )
                 .unwrap();
@@ -604,11 +607,13 @@ fn pi_use_provider_writes_catalog_limits_into_models_json() {
                     id: "claude-sonnet-5-5".into(),
                     context_window: Some(1_000_000),
                     max_output_tokens: Some(128_000),
+                    capabilities: None,
                 },
                 ModelCatalogEntry {
                     id: "gemini-4-hydrogen".into(),
                     context_window: Some(1_000_000),
                     max_output_tokens: Some(64_000),
+                    capabilities: None,
                 },
             ],
         )
@@ -637,11 +642,13 @@ fn use_provider_writes_catalog_limits_for_omp_openclaw_opencode_cline_and_codex(
             id: "claude-sonnet-5-5".into(),
             context_window: Some(1_000_000),
             max_output_tokens: Some(128_000),
+            capabilities: None,
         },
         ModelCatalogEntry {
             id: "gemini-4-hydrogen".into(),
             context_window: Some(512_000),
             max_output_tokens: Some(64_000),
+            capabilities: None,
         },
     ];
     for tool in [
@@ -1064,21 +1071,25 @@ fn parse_models_catalog_response_extracts_context_and_output_limits() {
                 id: "claude-sonnet-5-5".into(),
                 context_window: Some(1_000_000),
                 max_output_tokens: Some(128_000),
+                capabilities: None,
             },
             ModelCatalogEntry {
                 id: "local".into(),
                 context_window: Some(224_000),
                 max_output_tokens: Some(32_000),
+                capabilities: None,
             },
             ModelCatalogEntry {
                 id: "plain".into(),
                 context_window: None,
                 max_output_tokens: None,
+                capabilities: None,
             },
             ModelCatalogEntry {
                 id: "zero".into(),
                 context_window: None,
                 max_output_tokens: None,
+                capabilities: None,
             },
         ]
     );
@@ -1099,11 +1110,13 @@ fn provider_catalog_entries_persist_context_and_max_output_tokens() {
                     id: "claude-sonnet-5-5".into(),
                     context_window: Some(1_000_000),
                     max_output_tokens: Some(128_000),
+                    capabilities: None,
                 },
                 ModelCatalogEntry {
                     id: "plain".into(),
                     context_window: None,
                     max_output_tokens: None,
+                    capabilities: None,
                 },
             ],
         )
@@ -1120,6 +1133,524 @@ fn provider_catalog_entries_persist_context_and_max_output_tokens() {
     let plain = rows.iter().find(|r| r.model_id == "plain").unwrap();
     assert_eq!(plain.context_window, None);
     assert_eq!(plain.max_output_tokens, None);
+}
+
+#[test]
+fn parse_models_catalog_response_extracts_reasoning_capabilities() {
+    use crate::model_capability::{ReasoningBudget, ReasoningCapability};
+
+    let body = br#"{"data":[
+        {
+            "id": "claude-adaptive-only",
+            "max_output_tokens": 64000,
+            "capabilities": {
+                "thinking": {
+                    "supported": true,
+                    "types": {
+                        "adaptive": {"supported": true},
+                        "enabled": {"supported": false},
+                        "disabled": {"supported": false}
+                    }
+                },
+                "effort": {
+                    "low": {"supported": true},
+                    "medium": {"supported": false},
+                    "high": {"supported": true},
+                    "xhigh": {"supported": true},
+                    "max": {"supported": true}
+                }
+            }
+        },
+        {
+            "id": "claude-multi-type",
+            "capabilities": {
+                "thinking": {
+                    "supported": true,
+                    "types": {
+                        "adaptive": {"supported": true},
+                        "enabled": {"supported": true},
+                        "disabled": {"supported": true}
+                    }
+                }
+            }
+        },
+        {
+            "id": "openrouter-all-efforts",
+            "reasoning": {"supported_efforts": null, "mandatory": false, "default_effort": "medium"}
+        },
+        {
+            "id": "openrouter-params-only",
+            "supported_parameters": ["temperature", "reasoning_effort"]
+        },
+        {
+            "id": "models-dev-shape",
+            "max_output_tokens": 16000,
+            "reasoning": true,
+            "reasoning_options": [
+                {"type": "toggle"},
+                {"type": "effort", "values": ["high", "bogus", "low", "low"]},
+                {"type": "budget_tokens", "min": 1024, "max": 32000}
+            ]
+        },
+        {"id": "plain-unknown"}
+    ]}"#;
+
+    let parsed = parse_models_catalog_response(body).unwrap();
+    let by_id = |id: &str| parsed.iter().find(|m| m.id == id).unwrap();
+
+    assert_eq!(
+        by_id("claude-adaptive-only").capabilities,
+        Some(ReasoningCapability {
+            supported: Some(true),
+            toggle: Some(false),
+            efforts: Some(vec![
+                "low".into(),
+                "high".into(),
+                "xhigh".into(),
+                "max".into()
+            ]),
+            mandatory: Some(true),
+            thinking_types: Some(vec!["adaptive".into()]),
+            adaptive_only: Some(true),
+            ..Default::default()
+        })
+    );
+
+    let multi = by_id("claude-multi-type").capabilities.as_ref().unwrap();
+    assert_eq!(multi.toggle, Some(true));
+    assert_eq!(multi.adaptive_only, None);
+    assert!(!multi.is_adaptive_only());
+
+    let or_all = by_id("openrouter-all-efforts")
+        .capabilities
+        .as_ref()
+        .unwrap();
+    assert_eq!(or_all.supported, Some(true));
+    assert_eq!(or_all.efforts, None);
+    assert_eq!(or_all.mandatory, Some(false));
+    assert_eq!(or_all.default_effort.as_deref(), Some("medium"));
+
+    let or_params = by_id("openrouter-params-only")
+        .capabilities
+        .as_ref()
+        .unwrap();
+    assert_eq!(or_params.supported, Some(true));
+    assert_eq!(or_params.efforts, None);
+
+    assert_eq!(
+        by_id("models-dev-shape").capabilities,
+        Some(ReasoningCapability {
+            supported: Some(true),
+            toggle: Some(true),
+            efforts: Some(vec!["low".into(), "high".into()]),
+            budget: Some(ReasoningBudget {
+                min: Some(1024),
+                max: None
+            }),
+            ..Default::default()
+        })
+    );
+
+    assert_eq!(by_id("plain-unknown").capabilities, None);
+}
+
+#[test]
+fn pi_enrich_and_gateway_apply_preserve_origin_compat_and_user_overrides() {
+    use crate::adapters::adapter_for;
+    use crate::model_capability::ReasoningCapability;
+    use crate::store::db::ModelCatalogEntry;
+
+    let (dir, core) = setup();
+    let adapter = adapter_for(ToolKind::Pi, &dir.path().join("home"));
+
+    // 1. Known Chat host (DeepSeek) with NO catalog rows still gets minimal compat on loopback.
+    let mut ds = Provider::new(
+        "ds",
+        ToolKind::Pi,
+        Some("https://api.deepseek.com/v1".into()),
+    );
+    ds.extra = json!({"model": "deepseek-reasoner"});
+    core.add_provider(ds.clone(), Some("k")).unwrap();
+    let ds_enriched = core.enrich_model_metadata(ds.clone()).unwrap();
+    assert_eq!(ds_enriched.extra["compat"]["thinkingFormat"], "deepseek");
+    assert_eq!(ds_enriched.extra["compat"]["supportsStore"], false);
+    assert_eq!(ds_enriched.extra["compat"]["maxTokensField"], "max_tokens");
+    assert_eq!(
+        ds_enriched.extra["compat"]["requiresReasoningContentOnAssistantMessages"],
+        true
+    );
+    // enrich must not persist back to DB.
+    let stored_ds = core
+        .list(Some(ToolKind::Pi))
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == "ds")
+        .unwrap();
+    assert!(stored_ds.extra.get("compat").is_none());
+
+    adapter.apply_gateway(&ds_enriched, "tok", 24860).unwrap();
+    let models_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.path().join("home/.pi/agent/models.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        models_json["providers"]["xfade"]["baseUrl"],
+        "http://127.0.0.1:24860/v1"
+    );
+    assert_eq!(
+        models_json["providers"]["xfade"]["compat"]["thinkingFormat"],
+        "deepseek"
+    );
+
+    // 2. Switching to unknown host with no confirmed reasoning removes old compat.
+    let mut plain = Provider::new(
+        "plain",
+        ToolKind::Pi,
+        Some("https://relay.example/v1".into()),
+    );
+    plain.extra = json!({"model": "m1"});
+    let plain_enriched = core.enrich_model_metadata(plain).unwrap();
+    assert!(plain_enriched.extra.get("compat").is_none());
+    adapter
+        .apply_gateway(&plain_enriched, "tok", 24860)
+        .unwrap();
+    let models_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.path().join("home/.pi/agent/models.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(models_json["providers"]["xfade"].get("compat").is_none());
+
+    // 3. Unknown host with explicit user thinkingFormat keeps user choice without openai effort injection.
+    let mut relay = Provider::new(
+        "relay",
+        ToolKind::Pi,
+        Some("https://relay.example/v1".into()),
+    );
+    relay.extra = json!({
+        "model": "r1",
+        "compat": {"thinkingFormat": "qwen"}
+    });
+    core.db()
+        .upsert_provider_catalog_entries(
+            &relay,
+            &[ModelCatalogEntry {
+                id: "r1".into(),
+                context_window: None,
+                max_output_tokens: None,
+                capabilities: Some(ReasoningCapability {
+                    supported: Some(true),
+                    efforts: Some(vec!["low".into(), "high".into(), "max".into()]),
+                    ..Default::default()
+                }),
+            }],
+        )
+        .unwrap();
+    let relay_enriched = core.enrich_model_metadata(relay).unwrap();
+    assert_eq!(
+        relay_enriched.extra["compat"],
+        json!({"thinkingFormat": "qwen"})
+    );
+    assert_eq!(relay_enriched.extra["models"][0]["reasoning"], true);
+    assert_eq!(
+        relay_enriched.extra["models"][0]["thinkingLevelMap"]["max"],
+        "max"
+    );
+    assert!(relay_enriched.extra["models"][0]["thinkingLevelMap"]["medium"].is_null());
+
+    // 4. Adaptive-only Messages model sets forceAdaptiveThinking; user reasoning:false blocks it.
+    let mut ant = Provider::new(
+        "ant",
+        ToolKind::Pi,
+        Some("https://api.anthropic.com".into()),
+    );
+    ant.protocol = ProviderProtocol::Messages;
+    ant.extra = json!({
+        "model": "claude-x",
+        "model_list": ["claude-off"],
+        "models": [{"id": "claude-off", "reasoning": false}]
+    });
+    let adaptive_cap = ReasoningCapability {
+        supported: Some(true),
+        mandatory: Some(true),
+        thinking_types: Some(vec!["adaptive".into()]),
+        adaptive_only: Some(true),
+        ..Default::default()
+    };
+    core.db()
+        .upsert_provider_catalog_entries(
+            &ant,
+            &[
+                ModelCatalogEntry {
+                    id: "claude-x".into(),
+                    context_window: None,
+                    max_output_tokens: None,
+                    capabilities: Some(adaptive_cap.clone()),
+                },
+                ModelCatalogEntry {
+                    id: "claude-off".into(),
+                    context_window: None,
+                    max_output_tokens: None,
+                    capabilities: Some(adaptive_cap),
+                },
+            ],
+        )
+        .unwrap();
+    let ant_enriched = core.enrich_model_metadata(ant).unwrap();
+    assert!(ant_enriched.extra.get("compat").is_none());
+    let models = ant_enriched.extra["models"].as_array().unwrap();
+    let cx = models.iter().find(|m| m["id"] == "claude-x").unwrap();
+    assert_eq!(cx["reasoning"], true);
+    assert!(cx["thinkingLevelMap"]["off"].is_null());
+    assert_eq!(cx["compat"]["forceAdaptiveThinking"], true);
+    let coff = models.iter().find(|m| m["id"] == "claude-off").unwrap();
+    assert_eq!(coff["reasoning"], false);
+    assert!(coff.get("thinkingLevelMap").is_none());
+    assert!(coff.get("compat").is_none());
+
+    // 5. Provider-level user forceAdaptiveThinking: false blocks auto model-level true,
+    //    while explicit model-level true still wins over provider-level false.
+    let mut ant_no_adaptive = Provider::new(
+        "ant-no-adaptive",
+        ToolKind::Pi,
+        Some("https://api.anthropic.com".into()),
+    );
+    ant_no_adaptive.protocol = ProviderProtocol::Messages;
+    ant_no_adaptive.extra = json!({
+        "model": "claude-x",
+        "model_list": ["claude-force"],
+        "compat": {"forceAdaptiveThinking": false},
+        "models": [
+            {"id": "claude-force", "compat": {"forceAdaptiveThinking": true}}
+        ]
+    });
+    let adaptive_cap_provider_override = ReasoningCapability {
+        supported: Some(true),
+        mandatory: Some(true),
+        thinking_types: Some(vec!["adaptive".into()]),
+        adaptive_only: Some(true),
+        ..Default::default()
+    };
+    core.db()
+        .upsert_provider_catalog_entries(
+            &ant_no_adaptive,
+            &[
+                ModelCatalogEntry {
+                    id: "claude-x".into(),
+                    context_window: None,
+                    max_output_tokens: None,
+                    capabilities: Some(adaptive_cap_provider_override.clone()),
+                },
+                ModelCatalogEntry {
+                    id: "claude-force".into(),
+                    context_window: None,
+                    max_output_tokens: None,
+                    capabilities: Some(adaptive_cap_provider_override),
+                },
+            ],
+        )
+        .unwrap();
+    let ant_no_adaptive_enriched = core.enrich_model_metadata(ant_no_adaptive).unwrap();
+    assert_eq!(
+        ant_no_adaptive_enriched.extra["compat"]["forceAdaptiveThinking"],
+        false
+    );
+    let override_models = ant_no_adaptive_enriched.extra["models"].as_array().unwrap();
+    let cx_no_adaptive = override_models
+        .iter()
+        .find(|m| m["id"] == "claude-x")
+        .unwrap();
+    assert!(cx_no_adaptive.get("compat").is_none());
+    let c_force = override_models
+        .iter()
+        .find(|m| m["id"] == "claude-force")
+        .unwrap();
+    assert_eq!(c_force["compat"]["forceAdaptiveThinking"], true);
+
+    // 6. A -> DeepSeek switch strips stale model-level requiresReasoningContentOnAssistantMessages: false
+    //    so DeepSeek's provider-level true is not shadowed during multi-turn tool replay.
+    let mut prev = Provider::new(
+        "prev",
+        ToolKind::Pi,
+        Some("https://relay.example/v1".into()),
+    );
+    prev.extra = json!({
+        "model": "shared-ds",
+        "models": [{
+            "id": "shared-ds",
+            "compat": {
+                "requiresReasoningContentOnAssistantMessages": false,
+                "supportsStrictMode": true
+            }
+        }]
+    });
+    adapter.apply_gateway(&prev, "tok", 24860).unwrap();
+    let mut ds_switch = Provider::new(
+        "ds2",
+        ToolKind::Pi,
+        Some("https://api.deepseek.com/v1".into()),
+    );
+    ds_switch.extra = json!({"model": "shared-ds"});
+    let ds_switch_enriched = core.enrich_model_metadata(ds_switch).unwrap();
+    adapter
+        .apply_gateway(&ds_switch_enriched, "tok", 24860)
+        .unwrap();
+    let models_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.path().join("home/.pi/agent/models.json")).unwrap(),
+    )
+    .unwrap();
+    let xfade_prov = &models_json["providers"]["xfade"];
+    assert_eq!(
+        xfade_prov["compat"]["requiresReasoningContentOnAssistantMessages"],
+        true
+    );
+    let shared_model = xfade_prov["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "shared-ds")
+        .unwrap();
+    assert_eq!(shared_model["compat"], json!({"supportsStrictMode": true}));
+}
+
+#[test]
+fn opencode_enrich_projects_capabilities_and_respects_user_overrides() {
+    use crate::model_capability::{ReasoningBudget, ReasoningCapability};
+    use crate::store::db::ModelCatalogEntry;
+
+    let (_dir, core) = setup();
+    let mut oc = Provider::new(
+        "oc",
+        ToolKind::OpenCode,
+        Some("https://gw.example/v1".into()),
+    );
+    oc.extra = json!({
+        "model": "m-auto",
+        "model_list": ["m-off", "m-custom", "m-empty-efforts", "m-plain"],
+        "models": {
+            "m-off": {"name": "m-off", "reasoning": false},
+            "m-custom": {"name": "Custom", "reasoning_options": [{"type": "toggle"}]}
+        }
+    });
+    let cap = ReasoningCapability {
+        supported: Some(true),
+        toggle: Some(true),
+        efforts: Some(vec!["low".into(), "high".into()]),
+        budget: Some(ReasoningBudget {
+            min: Some(1024),
+            max: Some(8192),
+        }),
+        ..Default::default()
+    };
+    core.db()
+        .upsert_provider_catalog_entries(
+            &oc,
+            &[
+                ModelCatalogEntry {
+                    id: "m-auto".into(),
+                    context_window: None,
+                    max_output_tokens: None,
+                    capabilities: Some(cap.clone()),
+                },
+                ModelCatalogEntry {
+                    id: "m-off".into(),
+                    context_window: None,
+                    max_output_tokens: None,
+                    capabilities: Some(cap.clone()),
+                },
+                ModelCatalogEntry {
+                    id: "m-custom".into(),
+                    context_window: None,
+                    max_output_tokens: None,
+                    capabilities: Some(cap),
+                },
+                ModelCatalogEntry {
+                    id: "m-empty-efforts".into(),
+                    context_window: None,
+                    max_output_tokens: None,
+                    capabilities: Some(ReasoningCapability {
+                        supported: Some(true),
+                        efforts: Some(vec![]),
+                        ..Default::default()
+                    }),
+                },
+                ModelCatalogEntry {
+                    id: "m-plain".into(),
+                    context_window: None,
+                    max_output_tokens: None,
+                    capabilities: None,
+                },
+            ],
+        )
+        .unwrap();
+
+    let enriched = core.enrich_model_metadata(oc).unwrap();
+    let models = enriched.extra["models"].as_object().unwrap();
+    assert_eq!(models["m-auto"]["reasoning"], true);
+    assert!(models["m-auto"].get("limit").is_none());
+    assert_eq!(
+        models["m-auto"]["reasoning_options"],
+        json!([
+            {"type": "toggle"},
+            {"type": "effort", "values": ["low", "high"]},
+            {"type": "budget_tokens", "min": 1024, "max": 8192}
+        ])
+    );
+    assert_eq!(models["m-off"]["reasoning"], false);
+    assert!(models["m-off"].get("reasoning_options").is_none());
+    assert_eq!(
+        models["m-custom"]["reasoning_options"],
+        json!([{"type": "toggle"}])
+    );
+    assert_eq!(models["m-empty-efforts"]["reasoning"], true);
+    assert_eq!(
+        models["m-empty-efforts"]["reasoning_options"],
+        json!([{"type": "effort", "values": []}])
+    );
+    assert!(models.get("m-plain").is_none());
+}
+
+#[test]
+fn pi_omp_openclaw_read_current_apply_roundtrip_preserves_compat_and_models() {
+    use crate::adapters::adapter_for;
+
+    for tool in [ToolKind::Pi, ToolKind::OhMyPi, ToolKind::OpenClaw] {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = adapter_for(tool, dir.path());
+        let mut p = Provider::new("orig", tool, Some("https://api.deepseek.com/v1".into()));
+        p.extra = json!({
+            "model": "m1",
+            "compat": {"thinkingFormat": "deepseek", "supportsStore": false},
+            "models": [
+                {
+                    "id": "m1",
+                    "name": "Model One",
+                    "reasoning": true,
+                    "thinkingLevelMap": {"off": null, "max": "max"},
+                    "compat": {"forceAdaptiveThinking": false, "supportsStrictMode": true}
+                }
+            ]
+        });
+        adapter.apply(&p, Some("sk-1")).unwrap();
+        let (imported, key) = adapter.read_current().unwrap().unwrap();
+        assert_eq!(imported.extra["compat"], p.extra["compat"], "{tool}");
+        assert_eq!(imported.extra["models"][0]["reasoning"], true, "{tool}");
+        assert_eq!(
+            imported.extra["models"][0]["thinkingLevelMap"]["off"],
+            serde_json::Value::Null,
+            "{tool}"
+        );
+        assert_eq!(
+            imported.extra["models"][0]["compat"]["forceAdaptiveThinking"], false,
+            "{tool}"
+        );
+        adapter.apply(&imported, key.as_deref()).unwrap();
+        let (roundtripped, _) = adapter.read_current().unwrap().unwrap();
+        assert_eq!(roundtripped.extra["compat"], p.extra["compat"], "{tool}");
+        assert_eq!(
+            roundtripped.extra["models"][0]["compat"], p.extra["models"][0]["compat"],
+            "{tool}"
+        );
+    }
 }
 
 #[test]

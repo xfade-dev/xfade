@@ -29,6 +29,10 @@ fn provider_catalog_isolates_metadata_by_tool_endpoint_and_protocol() {
                 id: "shared".into(),
                 context_window: Some(limit),
                 max_output_tokens: Some(32_000 + index as u32),
+                capabilities: Some(crate::model_capability::ReasoningCapability {
+                    supported: Some(index % 2 == 0),
+                    ..Default::default()
+                }),
             }],
         )
         .unwrap();
@@ -38,6 +42,10 @@ fn provider_catalog_isolates_metadata_by_tool_endpoint_and_protocol() {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].context_window, Some(100_000 + index as u32));
         assert_eq!(rows[0].max_output_tokens, Some(32_000 + index as u32));
+        assert_eq!(
+            rows[0].capabilities.as_ref().and_then(|c| c.supported),
+            Some(index % 2 == 0)
+        );
     }
     let mut trailing_slash = p.clone();
     trailing_slash.base_url = Some("https://a.example/v1/".into());
@@ -49,6 +57,7 @@ fn provider_catalog_isolates_metadata_by_tool_endpoint_and_protocol() {
     assert_eq!(aggregate.len(), 1);
     assert_eq!(aggregate[0].context_window, None);
     assert_eq!(aggregate[0].max_output_tokens, None);
+    assert_eq!(aggregate[0].capabilities, None);
     db.upsert_provider_catalog_batch("office", &["id-only".into()])
         .unwrap();
     assert_eq!(db.list_provider_model_catalog(&p).unwrap()[0].id, "shared");
@@ -57,6 +66,84 @@ fn provider_catalog_isolates_metadata_by_tool_endpoint_and_protocol() {
     for provider in &providers[1..] {
         assert_eq!(db.list_provider_model_catalog(provider).unwrap().len(), 1);
     }
+}
+
+#[test]
+fn provider_catalog_capabilities_aggregate_requires_all_rows_to_match_including_null() {
+    use crate::model_capability::ReasoningCapability;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&dir.path().join("test.db")).unwrap();
+    let p1 = Provider::new("agg", ToolKind::Pi, Some("https://a.example/v1".into()));
+    let p2 = Provider::new(
+        "agg",
+        ToolKind::OpenCode,
+        Some("https://a.example/v1".into()),
+    );
+
+    let cap_a = ReasoningCapability {
+        supported: Some(true),
+        efforts: Some(vec!["max".into(), "low".into()]),
+        ..Default::default()
+    };
+    let cap_b = ReasoningCapability {
+        supported: Some(true),
+        efforts: Some(vec!["low".into(), "max".into()]),
+        ..Default::default()
+    };
+
+    // One non-NULL and one NULL must aggregate to None (SQLite COUNT(DISTINCT) ignores NULLs).
+    db.upsert_provider_catalog_entries(
+        &p1,
+        &[ModelCatalogEntry {
+            id: "m".into(),
+            context_window: None,
+            max_output_tokens: None,
+            capabilities: Some(cap_a.clone()),
+        }],
+    )
+    .unwrap();
+    db.upsert_provider_catalog_entries(
+        &p2,
+        &[ModelCatalogEntry {
+            id: "m".into(),
+            context_window: None,
+            max_output_tokens: None,
+            capabilities: None,
+        }],
+    )
+    .unwrap();
+    assert_eq!(
+        db.list_provider_catalog(Some("agg")).unwrap()[0].capabilities,
+        None
+    );
+
+    // Semantically identical capabilities with different input effort order agree.
+    db.upsert_provider_catalog_entries(
+        &p2,
+        &[ModelCatalogEntry {
+            id: "m".into(),
+            context_window: None,
+            max_output_tokens: None,
+            capabilities: Some(cap_b),
+        }],
+    )
+    .unwrap();
+    assert_eq!(
+        db.list_provider_catalog(Some("agg")).unwrap()[0].capabilities,
+        cap_a.to_catalog_json()
+    );
+
+    // Legacy non-JSON text returns None in list_provider_model_catalog without error.
+    db.conn()
+        .execute(
+            "UPDATE provider_catalog SET capabilities = 'kept' WHERE tool = ?1 AND provider_id = 'agg'",
+            params![p1.tool.as_str()],
+        )
+        .unwrap();
+    assert_eq!(
+        db.list_provider_model_catalog(&p1).unwrap()[0].capabilities,
+        None
+    );
 }
 
 #[test]

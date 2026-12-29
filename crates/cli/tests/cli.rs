@@ -852,11 +852,13 @@ fn codex_run_and_instant_launch_inject_scoped_catalog_limits() {
                 id: "shared".into(),
                 context_window: Some(200_000),
                 max_output_tokens: Some(32_000),
+                capabilities: None,
             },
             ModelCatalogEntry {
                 id: "alternate".into(),
                 context_window: Some(512_000),
                 max_output_tokens: Some(64_000),
+                capabilities: None,
             },
         ],
     )
@@ -945,6 +947,11 @@ fn opencode_run_and_instant_launch_inject_catalog_limits_without_writing_config(
             id: "shared".into(),
             context_window: Some(200_000),
             max_output_tokens: Some(32_000),
+            capabilities: Some(xfade_core::model_capability::ReasoningCapability {
+                supported: Some(true),
+                efforts: Some(vec!["low".into(), "high".into(), "max".into()]),
+                ..Default::default()
+            }),
         }],
     )
     .unwrap();
@@ -972,9 +979,15 @@ fn opencode_run_and_instant_launch_inject_catalog_limits_without_writing_config(
             .find_map(|line| line.strip_prefix("OPENCODE_CONFIG_CONTENT="))
             .unwrap();
         let cfg: serde_json::Value = serde_json::from_str(raw).unwrap();
-        let limit = &cfg["provider"]["office"]["models"]["shared"]["limit"];
+        let model = &cfg["provider"]["office"]["models"]["shared"];
+        let limit = &model["limit"];
         assert_eq!(limit["context"], 200_000);
         assert_eq!(limit["output"], 32_000);
+        assert_eq!(model["reasoning"], true);
+        assert_eq!(
+            model["reasoning_options"],
+            serde_json::json!([{"type": "effort", "values": ["low", "high", "max"]}])
+        );
         assert_eq!(fs::read_to_string(&config).unwrap(), original);
     }
 }

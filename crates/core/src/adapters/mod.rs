@@ -201,6 +201,40 @@ pub(crate) fn has_positive_u64(obj: &serde_json::Map<String, Value>, key: &str) 
         .is_some_and(|v| v.as_u64().is_some_and(|n| n > 0))
 }
 
+/// Thinking-related keys inside model-level `compat` that must be stripped
+/// when merging over an existing client config entry from a previous provider.
+pub(crate) const MODEL_THINKING_COMPAT_KEYS: &[&str] = &[
+    "thinkingFormat",
+    "supportsReasoningEffort",
+    "chatTemplateKwargs",
+    "chatTemplateArgs",
+    "thinkingTokenBudgetField",
+    "supportsThinkingTokenBudget",
+    "forceAdaptiveThinking",
+    "allowEmptySignature",
+    "supportsMidConvoEffort",
+    "thinkingConfig",
+    "supportsReasoningReplay",
+    "requiresReasoningContentOnAssistantMessages",
+];
+
+fn strip_thinking_fields(obj: &mut serde_json::Map<String, Value>) {
+    obj.remove("reasoning");
+    obj.remove("thinkingLevelMap");
+    let remove_compat = match obj.get_mut("compat").and_then(|v| v.as_object_mut()) {
+        Some(compat) => {
+            for key in MODEL_THINKING_COMPAT_KEYS {
+                compat.remove(*key);
+            }
+            compat.is_empty()
+        }
+        None => false,
+    };
+    if remove_compat {
+        obj.remove("compat");
+    }
+}
+
 pub(crate) fn merge_pi_style_model_entries(
     ids: &[String],
     native: Option<&Vec<Value>>,
@@ -218,8 +252,24 @@ pub(crate) fn merge_pi_style_model_entries(
             // The fixed xfade entry may belong to a different upstream provider.
             obj.remove("contextWindow");
             obj.remove("maxTokens");
+            strip_thinking_fields(obj);
             if let Some(extra_entry) = native_model_entry(native, id).filter(|v| v.is_object()) {
-                obj.extend(extra_entry.as_object().unwrap().clone());
+                let extra_obj = extra_entry.as_object().unwrap();
+                for (k, v) in extra_obj {
+                    if k == "compat" {
+                        if let Some(new_compat) = v.as_object() {
+                            let compat_entry =
+                                obj.entry("compat".to_string()).or_insert_with(|| json!({}));
+                            if let Some(existing_compat) = compat_entry.as_object_mut() {
+                                existing_compat.extend(new_compat.clone());
+                            } else {
+                                *compat_entry = v.clone();
+                            }
+                            continue;
+                        }
+                    }
+                    obj.insert(k.clone(), v.clone());
+                }
             }
             obj.insert("id".to_string(), json!(id));
             if include_name {
@@ -345,10 +395,20 @@ mod tests {
     #[test]
     fn model_entry_limits_use_only_current_provider_metadata() {
         let ids = vec!["shared".to_string()];
-        let existing = vec![
-            json!({"id": "shared", "name": "Friendly", "reasoning": true,
-            "contextWindow": 1_000_000, "maxTokens": 128_000}),
-        ];
+        let existing = vec![json!({
+            "id": "shared",
+            "name": "Friendly",
+            "reasoning": true,
+            "thinkingLevelMap": {"max": "max"},
+            "compat": {
+                "thinkingFormat": "deepseek",
+                "forceAdaptiveThinking": true,
+                "requiresReasoningContentOnAssistantMessages": false,
+                "supportsStrictMode": true
+            },
+            "contextWindow": 1_000_000,
+            "maxTokens": 128_000
+        })];
         for invalid in [Value::Null, json!(0), json!(-1), json!("bad")] {
             let native =
                 vec![json!({"id": "shared", "contextWindow": invalid, "maxTokens": invalid})];
@@ -362,7 +422,9 @@ mod tests {
                     true,
                 );
                 assert_eq!(merged[0]["name"], "Friendly");
-                assert_eq!(merged[0]["reasoning"], true);
+                assert!(merged[0].get("reasoning").is_none());
+                assert!(merged[0].get("thinkingLevelMap").is_none());
+                assert_eq!(merged[0]["compat"], json!({"supportsStrictMode": true}));
                 for key in ["contextWindow", "maxTokens"] {
                     match fallback {
                         Some(limit) => assert_eq!(merged[0][key], limit),
@@ -384,6 +446,8 @@ mod tests {
             );
             assert_eq!(merged[0]["contextWindow"], 200_000);
             assert_eq!(merged[0]["maxTokens"], 32_000);
+            assert!(merged[0].get("reasoning").is_none());
+            assert_eq!(merged[0]["compat"], json!({"supportsStrictMode": true}));
             existing = merged;
         }
     }

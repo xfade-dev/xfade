@@ -164,12 +164,20 @@ impl ToolAdapter for OpenClawAdapter {
                 extra_max_tokens,
                 true,
             );
-            let provider_meta = json!({
+            let mut provider_meta = json!({
                 "baseUrl": base_url,
                 "apiKey": api_key.unwrap_or_default(),
                 "api": api,
                 "models": models,
             });
+            if let Some(compat) = provider
+                .extra
+                .get("compat")
+                .and_then(|v| v.as_object())
+                .filter(|m| !m.is_empty())
+            {
+                provider_meta["compat"] = Value::Object(compat.clone());
+            }
 
             let path = self.config_path();
             let root = doc.as_object_mut().ok_or_else(|| CoreError::ConfigParse {
@@ -235,14 +243,23 @@ impl ToolAdapter for OpenClawAdapter {
         if let Some(api_str) = api {
             extra.insert("api".to_string(), json!(api_str));
         }
-        if let Some(m) = entry
-            .get("models")
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.first())
-            .and_then(|m| m.get("id"))
-            .and_then(|v| v.as_str())
+        if let Some(compat) = entry
+            .get("compat")
+            .and_then(|v| v.as_object())
+            .filter(|m| !m.is_empty())
         {
-            extra.insert("model".to_string(), json!(m));
+            extra.insert("compat".to_string(), Value::Object(compat.clone()));
+        }
+        if let Some(models) = entry.get("models") {
+            if let Some(m) = models
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|m| m.get("id"))
+                .and_then(|v| v.as_str())
+            {
+                extra.insert("model".to_string(), json!(m));
+            }
+            extra.insert("models".to_string(), models.clone());
         }
         if !extra.is_empty() {
             p.extra = Value::Object(extra);
@@ -559,7 +576,7 @@ mod tests {
             .find(|m| m["id"] == "claude-sonnet-5-5")
             .unwrap();
         assert_eq!(claude["name"], "Sonnet");
-        assert_eq!(claude["reasoning"], true);
+        assert!(claude.get("reasoning").is_none());
         assert_eq!(claude["contextWindow"], 1000000);
         assert_eq!(claude["maxTokens"], 128000);
 
